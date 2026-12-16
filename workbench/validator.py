@@ -582,66 +582,97 @@ def read_info(mod_dir: str) -> dict:
 
 
 def _mod_assets(path: str, rel: str, mod_name: str, mod_dir: str, issues: list[Issue]) -> None:
-    """Verify `__<mod_name>__/...` asset references in Lua files exist inside mod_dir."""
+    """Verify statically resolvable `__<mod_name>__/...` asset literals in Lua files exist inside mod_dir.
+
+    Skips dynamic format strings (`%s`) and concatenated path prefixes (`"__mod__/dir/" .. var`)."""
     raw = open(path, encoding="utf-8", errors="replace").read()
     raw_lines = raw.splitlines()
-    pat = re.compile(rf"__{re.escape(mod_name)}__/([^\"'\s\)\]]+)")
+    # Match complete quoted string literals starting with __<mod_name>__/
+    pat = re.compile(rf"""(?P<q>["'])__{re.escape(mod_name)}__/(?P<asset>[^"'\n]+?)(?P=q)(?P<tail>\s*\.\.)?""")
     mod_real = os.path.realpath(mod_dir)
     for i, line in enumerate(strip_lua(raw, keep_strings=True).splitlines(), 1):
         raw_line = raw_lines[i - 1] if i <= len(raw_lines) else ""
         if "lab:allow-asset-exists" in raw_line:
             continue
         for m in pat.finditer(line):
-            asset = m.group(1)
+            asset = m.group("asset")
+            if m.group("tail") or asset.endswith("/") or "%" in asset:
+                continue  # dynamic concatenation or string.format template
             if ".." in asset.split("/"):
-                issues.append(Issue("ERROR", "asset-exists", rel, i, f"'{m.group(0)}' escapes mod directory"))
+                issues.append(Issue("ERROR", "asset-exists", rel, i, f"'__{mod_name}__/{asset}' escapes mod directory"))
                 continue
             on_disk = os.path.join(mod_dir, asset)
-            if not os.path.splitext(asset)[1]:
-                if glob.glob(glob.escape(on_disk) + "*"):
-                    continue
-            if not os.path.exists(on_disk) or not os.path.realpath(on_disk).startswith(mod_real + os.sep):
-                issues.append(Issue("ERROR", "asset-exists", rel, i, f"'{m.group(0)}' does not exist"))
+            real = os.path.realpath(on_disk)
+            if not (real == mod_real or real.startswith(mod_real + os.sep)):
+                issues.append(Issue("ERROR", "asset-exists", rel, i, f"'__{mod_name}__/{asset}' escapes mod directory"))
+                continue
+            if not os.path.isfile(on_disk):
+                issues.append(Issue("ERROR", "asset-exists", rel, i, f"'__{mod_name}__/{asset}' does not exist"))
 
 
+# Complete Factorio 2.1 ItemPrototype and EntityPrototype typenames (fallback when doc-html is absent).
 _FALLBACK_ITEM_TYPES = (
-    "item", "tool", "capsule", "ammo", "armor", "gun", "module",
-    "item-with-entity-data", "repair-tool", "rail-planner",
+    "ammo", "armor", "blueprint", "blueprint-book", "capsule", "copy-paste-tool",
+    "deconstruction-item", "gun", "item", "item-with-entity-data", "item-with-inventory",
+    "item-with-label", "item-with-tags", "module", "rail-planner", "repair-tool",
+    "selection-tool", "space-platform-starter-pack", "spidertron-remote", "tool", "upgrade-item",
 )
 _FALLBACK_ENTITY_TYPES = (
-    "assembling-machine", "offshore-pump", "burner-generator", "electric-energy-interface",
-    "lab", "furnace", "mining-drill", "container", "inserter", "transport-belt",
-    "underground-belt", "splitter", "pipe", "pipe-to-ground", "storage-tank", "pump",
-    "boiler", "generator", "electric-pole", "solar-panel", "accumulator", "simple-entity",
+    "accumulator", "agricultural-tower", "ammo-turret", "arithmetic-combinator", "arrow",
+    "artillery-flare", "artillery-projectile", "artillery-turret", "artillery-wagon",
+    "assembling-machine", "asteroid", "asteroid-collector", "beacon", "beam", "boiler",
+    "burner-generator", "capture-robot", "car", "cargo-bay", "cargo-landing-pad", "cargo-pod",
+    "cargo-wagon", "character", "character-corpse", "cliff", "combat-robot", "constant-combinator",
+    "construction-robot", "container", "corpse", "curved-rail-a", "curved-rail-b",
+    "decider-combinator", "deconstructible-tile-proxy", "display-panel",
+    "electric-energy-interface", "electric-pole", "electric-turret", "elevated-curved-rail-a",
+    "elevated-curved-rail-b", "elevated-half-diagonal-rail", "elevated-straight-rail",
+    "entity-ghost", "explosion", "fire", "fish", "fluid-turret", "fluid-wagon", "furnace",
+    "fusion-generator", "fusion-reactor", "gate", "generator", "half-diagonal-rail",
+    "heat-interface", "heat-pipe", "highlight-box", "infinity-cargo-wagon", "infinity-container",
+    "infinity-pipe", "inserter", "item-entity", "item-request-proxy", "lab", "lamp", "land-mine",
+    "lane-splitter", "legacy-curved-rail", "legacy-straight-rail", "lightning",
+    "lightning-attractor", "linked-belt", "linked-container", "loader", "loader-1x1", "locomotive",
+    "logistic-container", "logistic-robot", "market", "mining-drill", "offshore-pump",
+    "particle-source", "pipe", "pipe-to-ground", "plant", "player-port", "power-switch",
+    "programmable-speaker", "projectile", "proxy-container", "pump", "radar", "rail-chain-signal",
+    "rail-ramp", "rail-remnants", "rail-signal", "rail-support", "reactor", "resource", "roboport",
+    "rocket-silo", "rocket-silo-rocket", "rocket-silo-rocket-shadow", "segment", "segmented-unit",
+    "selector-combinator", "simple-entity", "simple-entity-with-force", "simple-entity-with-owner",
+    "smoke-with-trigger", "solar-panel", "space-platform-hub", "speech-bubble", "spider-leg",
+    "spider-unit", "spider-vehicle", "splitter", "sticker", "storage-tank", "straight-rail",
+    "stream", "temporary-container", "thruster", "tile-ghost", "train-stop", "transport-belt",
+    "tree", "turret", "underground-belt", "unit", "unit-spawner", "valve", "wall",
 )
 
 
 def derive_proto_categories() -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Derive all ItemPrototype and EntityPrototype typenames from shipped prototype-api.json.
 
-    Falls back to a curated 2.1 list when Factorio's doc-html API JSON is not installed."""
+    Falls back to the checked-in Factorio 2.1 list when Factorio's doc-html API JSON is not installed."""
+    import api as api_mod
     try:
-        import api as api_mod
         pt = api_mod.load_api("prototype")
-        by_name = {p["name"]: p for p in pt["prototypes"]}
+    except (FileNotFoundError, OSError):
+        return _FALLBACK_ITEM_TYPES, _FALLBACK_ENTITY_TYPES
 
-        def inherits(p: dict, target: str) -> bool:
-            seen: set[str] = set()
-            cur = p
-            while cur and cur["name"] not in seen:
-                if cur["name"] == target:
-                    return True
-                seen.add(cur["name"])
-                cur = by_name.get(cur.get("parent")) if cur.get("parent") else None
-            return False
+    by_name = {p["name"]: p for p in pt["prototypes"]}
 
-        items = tuple(sorted({p["typename"] for p in pt["prototypes"] if p.get("typename") and inherits(p, "ItemPrototype")}))
-        entities = tuple(sorted({p["typename"] for p in pt["prototypes"] if p.get("typename") and inherits(p, "EntityPrototype")}))
-        if items and entities:
-            return items, entities
-    except Exception:  # noqa: BLE001 - doc-html absent in headless server installs
-        pass
-    return _FALLBACK_ITEM_TYPES, _FALLBACK_ENTITY_TYPES
+    def inherits(p: dict, target: str) -> bool:
+        seen: set[str] = set()
+        cur = p
+        while cur and cur["name"] not in seen:
+            if cur["name"] == target:
+                return True
+            seen.add(cur["name"])
+            cur = by_name.get(cur.get("parent")) if cur.get("parent") else None
+        return False
+
+    items = tuple(sorted({p["typename"] for p in pt["prototypes"] if p.get("typename") and inherits(p, "ItemPrototype")}))
+    entities = tuple(sorted({p["typename"] for p in pt["prototypes"] if p.get("typename") and inherits(p, "EntityPrototype")}))
+    if not items or not entities:
+        return _FALLBACK_ITEM_TYPES, _FALLBACK_ENTITY_TYPES
+    return items, entities
 
 
 def parse_locale_dir(mod_dir: str, lang: str = "en") -> dict[str, set[str]]:
@@ -678,42 +709,93 @@ def lint_locale_against_dump(
 
     Selects prototypes matching `prefix` when given, otherwise those present in `dump` but absent from
     `baseline_dump`."""
+    if prefix is not None and not prefix:
+        raise ValueError("prefix must be a non-empty string")
     if prefix is None and baseline_dump is None:
         raise ValueError("lint_locale_against_dump requires either prefix or baseline_dump")
     sections = parse_locale_dir(mod_dir, lang=lang)
     item_types, entity_types = derive_proto_categories()
-    item_type_set = set(item_types)
     issues: list[Issue] = []
     loc_label = f"locale/{lang}/*.cfg"
 
-    def check_bucket(proto_cat: str, locale_sec: str, fallback_secs: tuple[str, ...] = ()) -> None:
+    def is_owned(proto_cat: str, name: str) -> bool:
+        if prefix is not None:
+            return name.startswith(prefix)
         base_bucket = (baseline_dump.get(proto_cat) or {}) if baseline_dump is not None else {}
+        return name not in base_bucket
+
+    def find_proto(cats: tuple[str, ...], name: str) -> tuple[str | None, dict | None]:
+        for c in cats:
+            bucket = dump.get(c) or {}
+            if isinstance(bucket.get(name), dict):
+                return c, bucket[name]
+        return None, None
+
+    def entity_localized(name: str) -> bool:
+        cat, proto = find_proto(entity_types, name)
+        if proto is not None and (proto.get("localised_name") or not is_owned(cat, name)):
+            return True
+        return name in sections.get("entity-name", ())
+
+    def tile_localized(name: str) -> bool:
+        proto = (dump.get("tile") or {}).get(name)
+        if isinstance(proto, dict) and (proto.get("localised_name") or not is_owned("tile", name)):
+            return True
+        return name in sections.get("tile-name", ())
+
+    def fluid_localized(name: str) -> bool:
+        proto = (dump.get("fluid") or {}).get(name)
+        if isinstance(proto, dict) and (proto.get("localised_name") or not is_owned("fluid", name)):
+            return True
+        return name in sections.get("fluid-name", ())
+
+    def item_localized(name: str, proto_cat: str | None = None, proto: dict | None = None) -> bool:
+        if proto is None:
+            proto_cat, proto = find_proto(item_types, name)
+        if proto is not None:
+            if proto.get("localised_name") or (proto_cat and not is_owned(proto_cat, name)):
+                return True
+        if name in sections.get("item-name", ()):
+            return True
+        if proto is not None:
+            pr = proto.get("place_result")
+            if isinstance(pr, str) and pr and entity_localized(pr):
+                return True
+            pat = proto.get("place_as_tile")
+            if isinstance(pat, dict) and isinstance(pat.get("result"), str) and tile_localized(pat["result"]):
+                return True
+        return False
+
+    def product_localized(name: str, ptype: str | None = None) -> bool:
+        if ptype == "fluid":
+            return fluid_localized(name)
+        if ptype == "item":
+            return item_localized(name)
+        return item_localized(name) or fluid_localized(name)
+
+    def check_bucket(proto_cat: str, locale_sec: str) -> None:
         for name, proto in sorted((dump.get(proto_cat) or {}).items()):
-            if not isinstance(proto, dict):
-                continue
-            if prefix is not None:
-                if not name.startswith(prefix):
-                    continue
-            elif name in base_bucket:
+            if not isinstance(proto, dict) or not is_owned(proto_cat, name):
                 continue
             if proto.get("hidden") or proto.get("localised_name"):
                 continue
             if name in sections.get(locale_sec, ()):
                 continue
-            if any(name in sections.get(fs, ()) for fs in fallback_secs):
+            if proto_cat in item_types and item_localized(name, proto_cat, proto):
                 continue
-            if proto_cat in item_type_set:
-                if proto.get("place_result") in sections.get("entity-name", ()):
-                    continue
-                pat = proto.get("place_as_tile")
-                if isinstance(pat, dict) and pat.get("result") in sections.get("tile-name", ()):
-                    continue
             if proto_cat == "recipe":
                 mp = proto.get("main_product")
-                if not mp and len(proto.get("results") or []) == 1:
-                    r0 = proto["results"][0]
-                    mp = r0.get("name") if isinstance(r0, dict) else None
-                if mp and any(mp in sections.get(s, ()) for s in ("item-name", "fluid-name", "entity-name")):
+                mp_type = None
+                results = proto.get("results") or []
+                if mp:
+                    for r in results:
+                        if isinstance(r, dict) and r.get("name") == mp:
+                            mp_type = r.get("type")
+                            break
+                elif len(results) == 1 and isinstance(results[0], dict):
+                    mp = results[0].get("name")
+                    mp_type = results[0].get("type")
+                if isinstance(mp, str) and mp and product_localized(mp, mp_type):
                     continue
             issues.append(Issue("ERROR", "locale-complete", loc_label, 0,
                                 f"missing [{locale_sec}] entry for '{name}' ({proto_cat})"))
@@ -721,7 +803,7 @@ def lint_locale_against_dump(
     check_bucket("tile", "tile-name")
     check_bucket("fluid", "fluid-name")
     for it in item_types:
-        check_bucket(it, "item-name", ("entity-name",))
+        check_bucket(it, "item-name")
     check_bucket("recipe", "recipe-name")
     check_bucket("technology", "technology-name")
     for et in entity_types:

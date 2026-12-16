@@ -429,6 +429,16 @@ def cmd_mod_agents(a) -> int:
 def cmd_mod_check(a) -> int:
     import test_runner
 
+    prefix = getattr(a, "prefix", None)
+    locale = getattr(a, "locale", False)
+    if prefix is not None:
+        if not locale:
+            print("mod check: --prefix requires --locale")
+            return 2
+        if not prefix:
+            print("mod check: --prefix must not be empty")
+            return 2
+
     mods = _mods_from(a)
     if mods is None:
         return 2
@@ -444,7 +454,7 @@ def cmd_mod_check(a) -> int:
         load_mods = _apply_settings(mods, overrides, work)
         load = test_runner.load_data_stage(load_mods, a.factorio, disabled=_disabled(a))
         baseline_dump = None
-        if load.ok and getattr(a, "locale", False) and not getattr(a, "prefix", None):
+        if load.ok and locale and prefix is None:
             base_mods = {k: v for k, v in mods.items() if k != main_name}
             base_work = os.path.join(work, "base")
             os.makedirs(base_work, exist_ok=True)

@@ -340,24 +340,36 @@ def test_notes_may_quote_slug_placeholder(tmp_path):
 
 
 def test_mod_assets_checks_and_suppression(tmp_path):
+    outside = tmp_path / "outside.png"
+    Image.new("RGBA", (64, 64)).save(outside)
     mod = tmp_path / "demo-mod"
     (mod / "graphics").mkdir(parents=True)
     Image.new("RGBA", (64, 64)).save(mod / "graphics" / "ok.png")
+    Image.new("RGBA", (64, 64)).save(mod / "graphics" / "foobar.png")
+    os.symlink(str(outside), str(mod / "graphics" / "escape-link.png"))
     (mod / "info.json").write_text(json.dumps({"name": "demo-mod", "version": "0.1.0", "factorio_version": "2.1"}))
     (mod / "data.lua").write_text("\n".join([
         'local a = "__demo-mod__/graphics/ok.png"',
         'local b = "__demo-mod__/graphics/missing.png"',
         'local c = "__demo-mod__/graphics/ignored.png" -- lab:allow-asset-exists',
         'local d = "__demo-mod__/../escape.png"',
+        'local e = "__demo-mod__/graphics/escape-link.png"',
+        'local f = "__demo-mod__/graphics/foo"',  # extensionless complete literal must NOT match foobar.png
+        'local dyn1 = "__demo-mod__/graphics/v1.0/" .. name',
+        'local dyn2 = string.format("__demo-mod__/graphics/%s.png", name)',
+        'local dyn3 = "__demo-mod__/graphics/icon-" .. tier .. ".png"',
         '-- "__demo-mod__/graphics/in-comment.png"',
     ]) + "\n")
     asset_errs = [i for i in validator.lint_mod(str(mod)) if i.rule == "asset-exists"]
-    assert len(asset_errs) == 2, asset_errs
-    assert any("missing.png" in i.message for i in asset_errs)
-    assert any("escape.png" in i.message for i in asset_errs)
+    msgs = [i.message for i in asset_errs]
+    assert len(asset_errs) == 4, msgs
+    assert any("missing.png" in m for m in msgs)
+    assert any("escape.png" in m for m in msgs)
+    assert any("escape-link.png" in m for m in msgs)
+    assert any("graphics/foo'" in m for m in msgs)
 
 
-def test_lint_locale_against_dump_prefix_and_baseline(tmp_path):
+def test_lint_locale_against_dump_prefix_and_baseline(tmp_path, monkeypatch):
     mod = tmp_path / "demo-mod"
     (mod / "locale" / "en").mkdir(parents=True)
     (mod / "locale" / "en" / "locale.cfg").write_text(
@@ -365,22 +377,29 @@ def test_lint_locale_against_dump_prefix_and_baseline(tmp_path):
         "dm-paving=Demo paving\n"
         "[entity-name]\n"
         "dm-assembler=Demo assembler\n"
+        "dm-shared-name=Shared entity\n"
         "[item-name]\n"
         "dm-widget=Demo widget\n"
     )
     dump = {
         "tile": {"dm-paving": {}, "dm-missing-tile": {}, "water": {}},
-        "assembling-machine": {"dm-assembler": {}},
+        "assembling-machine": {"dm-assembler": {}, "dm-shared-name": {}},
         "storage-tank": {"dm-tank": {}},
+        "car": {"dm-buggy": {}},
         "tool": {"dm-pack": {}},
         "item": {
+            "iron-plate": {},
             "dm-assembler": {"place_result": "dm-assembler"},
+            "dm-shared-name": {},  # no place_result -> must NOT inherit [entity-name]
             "dm-widget": {},
             "dm-hidden": {"hidden": True},
             "dm-custom-loc": {"localised_name": ["item-name.dm-widget"]},
         },
         "recipe": {
             "dm-widget-recipe": {"results": [{"name": "dm-widget", "amount": 1}]},
+            "dm-smelt-vanilla": {"results": [{"name": "iron-plate", "amount": 2}]},
+            "dm-craft-assembler": {"results": [{"name": "dm-assembler", "amount": 1}]},
+            "dm-craft-custom": {"results": [{"name": "dm-custom-loc", "amount": 1}]},
             "dm-multi-out": {"results": [{"name": "dm-a"}, {"name": "dm-b"}]},
         },
     }
@@ -388,20 +407,46 @@ def test_lint_locale_against_dump_prefix_and_baseline(tmp_path):
     msgs = [i.format() for i in issues]
     assert any("dm-missing-tile" in m for m in msgs), msgs
     assert any("dm-tank" in m for m in msgs), msgs
+    assert any("dm-buggy" in m for m in msgs), msgs
     assert any("dm-pack" in m for m in msgs), msgs
     assert any("dm-multi-out" in m for m in msgs), msgs
+    assert any("dm-shared-name" in m for m in msgs), msgs
+    # Inherited / external / hidden / explicit localised_name cases pass:
     assert not any("'dm-assembler'" in m for m in msgs), msgs
     assert not any("'dm-widget-recipe'" in m for m in msgs), msgs
+    assert not any("'dm-smelt-vanilla'" in m for m in msgs), msgs
+    assert not any("'dm-craft-assembler'" in m for m in msgs), msgs
+    assert not any("'dm-craft-custom'" in m for m in msgs), msgs
     assert not any("dm-hidden" in m for m in msgs), msgs
     assert not any("dm-custom-loc" in m for m in msgs), msgs
     assert not any("'water'" in m for m in msgs), msgs
 
-    # Baseline-diff mode: water is in baseline so ignored; dm-missing-tile is new so caught.
-    baseline = {"tile": {"water": {}, "dm-paving": {}}, "assembling-machine": {"dm-assembler": {}},
-                "item": {"dm-assembler": {}, "dm-widget": {}}, "recipe": {"dm-widget-recipe": {}}}
+    # Baseline-diff mode: water and iron-plate are in baseline; dm-missing-tile is new.
+    baseline = {
+        "tile": {"water": {}, "dm-paving": {}},
+        "assembling-machine": {"dm-assembler": {}, "dm-shared-name": {}},
+        "item": {"iron-plate": {}, "dm-assembler": {}, "dm-widget": {}},
+        "recipe": {"dm-widget-recipe": {}},
+    }
     diff_msgs = [i.format() for i in validator.lint_locale_against_dump(dump, str(mod), baseline_dump=baseline)]
     assert any("dm-missing-tile" in m for m in diff_msgs), diff_msgs
+    assert not any("'dm-smelt-vanilla'" in m for m in diff_msgs), diff_msgs
     assert not any("'water'" in m for m in diff_msgs), diff_msgs
 
-    items, entities = validator.derive_proto_categories()
-    assert "tool" in items and "storage-tank" in entities
+    # Prove API-loaded path is exercised (type absent from fallback) AND fallback path works when docs missing.
+    import api as api_mod
+    monkeypatch.setattr(api_mod, "load_api", lambda kind: {"prototypes": [
+        {"name": "ItemPrototype", "typename": "item"},
+        {"name": "CustomItem", "parent": "ItemPrototype", "typename": "synthetic-item-type"},
+        {"name": "EntityPrototype", "typename": "entity"},
+        {"name": "CustomEntity", "parent": "EntityPrototype", "typename": "synthetic-entity-type"},
+    ]})
+    api_items, api_entities = validator.derive_proto_categories()
+    assert "synthetic-item-type" in api_items and "synthetic-entity-type" in api_entities
+
+    def missing_docs(_kind):
+        raise FileNotFoundError("no docs")
+
+    monkeypatch.setattr(api_mod, "load_api", missing_docs)
+    fb_items, fb_entities = validator.derive_proto_categories()
+    assert "tool" in fb_items and "car" in fb_entities and "roboport" in fb_entities and "logistic-container" in fb_entities

@@ -510,3 +510,9 @@ def test_engine_api_version_and_mod_check_strict_and_locale(tmp_path, monkeypatc
     assert lab.main(["mod", "check", str(d), "--locale"]) == 0
     assert lab.main(["mod", "check", str(d), "--locale", "--strict"]) == 1
     assert "locale-baseline" in capsys.readouterr().out
+
+    # --prefix requires --locale, and empty --prefix is rejected.
+    assert lab.main(["mod", "check", str(d), "--prefix", "my-"]) == 2
+    assert "--prefix requires --locale" in capsys.readouterr().out
+    assert lab.main(["mod", "check", str(d), "--locale", "--prefix", ""]) == 2
+    assert "must not be empty" in capsys.readouterr().out
