@@ -25,7 +25,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 
-from common import BASELINE, DLC_MODS, MOD_NAME, find_factorio
+from common import factorio_root, BASELINE, DLC_MODS, MOD_NAME, find_factorio
 
 _RESULT = re.compile(r"LAB-TEST (PASS|FAIL) (\S+) ?(.*)")
 _DONE = re.compile(r"LAB-TEST DONE passes=(\d+) fails=(\d+)")
@@ -72,7 +72,9 @@ class Instance:
         self.set_enabled({m: True for m in mods}, disabled if disabled is not None else DLC_MODS)
         self.config = os.path.join(self.work, "config.ini")
         with open(self.config, "w") as f:
-            f.write(f"[path]\nread-data=__PATH__system-read-data__\nwrite-data={self.data}\n")
+            # Explicit read-data: the placeholder __PATH__system-read-data__ means /usr/share/factorio on Linux
+            # unless the install's config-path.cfg says otherwise, which a -c config does not inherit.
+            f.write(f"[path]\nread-data={os.path.join(factorio_root(self.factorio), 'data')}\nwrite-data={self.data}\n")
 
     def set_enabled(self, enabled: dict[str, bool], disabled: list[str] | None = None) -> None:
         entries = [{"name": "base", "enabled": True}]
