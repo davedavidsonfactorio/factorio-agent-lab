@@ -337,3 +337,71 @@ def test_notes_may_quote_slug_placeholder(tmp_path):
     notes = d / "NOTES.md"
     notes.write_text(notes.read_text() + "\nRun `lab.py test <slug>` from the repo root.\n")
     assert "placeholder" not in errors(validator.lint_scenario(str(d)))
+
+
+def test_mod_assets_checks_and_suppression(tmp_path):
+    mod = tmp_path / "demo-mod"
+    (mod / "graphics").mkdir(parents=True)
+    Image.new("RGBA", (64, 64)).save(mod / "graphics" / "ok.png")
+    (mod / "info.json").write_text(json.dumps({"name": "demo-mod", "version": "0.1.0", "factorio_version": "2.1"}))
+    (mod / "data.lua").write_text("\n".join([
+        'local a = "__demo-mod__/graphics/ok.png"',
+        'local b = "__demo-mod__/graphics/missing.png"',
+        'local c = "__demo-mod__/graphics/ignored.png" -- lab:allow-asset-exists',
+        'local d = "__demo-mod__/../escape.png"',
+        '-- "__demo-mod__/graphics/in-comment.png"',
+    ]) + "\n")
+    asset_errs = [i for i in validator.lint_mod(str(mod)) if i.rule == "asset-exists"]
+    assert len(asset_errs) == 2, asset_errs
+    assert any("missing.png" in i.message for i in asset_errs)
+    assert any("escape.png" in i.message for i in asset_errs)
+
+
+def test_lint_locale_against_dump_prefix_and_baseline(tmp_path):
+    mod = tmp_path / "demo-mod"
+    (mod / "locale" / "en").mkdir(parents=True)
+    (mod / "locale" / "en" / "locale.cfg").write_text(
+        "[tile-name]\n"
+        "dm-paving=Demo paving\n"
+        "[entity-name]\n"
+        "dm-assembler=Demo assembler\n"
+        "[item-name]\n"
+        "dm-widget=Demo widget\n"
+    )
+    dump = {
+        "tile": {"dm-paving": {}, "dm-missing-tile": {}, "water": {}},
+        "assembling-machine": {"dm-assembler": {}},
+        "storage-tank": {"dm-tank": {}},
+        "tool": {"dm-pack": {}},
+        "item": {
+            "dm-assembler": {"place_result": "dm-assembler"},
+            "dm-widget": {},
+            "dm-hidden": {"hidden": True},
+            "dm-custom-loc": {"localised_name": ["item-name.dm-widget"]},
+        },
+        "recipe": {
+            "dm-widget-recipe": {"results": [{"name": "dm-widget", "amount": 1}]},
+            "dm-multi-out": {"results": [{"name": "dm-a"}, {"name": "dm-b"}]},
+        },
+    }
+    issues = validator.lint_locale_against_dump(dump, str(mod), prefix="dm-")
+    msgs = [i.format() for i in issues]
+    assert any("dm-missing-tile" in m for m in msgs), msgs
+    assert any("dm-tank" in m for m in msgs), msgs
+    assert any("dm-pack" in m for m in msgs), msgs
+    assert any("dm-multi-out" in m for m in msgs), msgs
+    assert not any("'dm-assembler'" in m for m in msgs), msgs
+    assert not any("'dm-widget-recipe'" in m for m in msgs), msgs
+    assert not any("dm-hidden" in m for m in msgs), msgs
+    assert not any("dm-custom-loc" in m for m in msgs), msgs
+    assert not any("'water'" in m for m in msgs), msgs
+
+    # Baseline-diff mode: water is in baseline so ignored; dm-missing-tile is new so caught.
+    baseline = {"tile": {"water": {}, "dm-paving": {}}, "assembling-machine": {"dm-assembler": {}},
+                "item": {"dm-assembler": {}, "dm-widget": {}}, "recipe": {"dm-widget-recipe": {}}}
+    diff_msgs = [i.format() for i in validator.lint_locale_against_dump(dump, str(mod), baseline_dump=baseline)]
+    assert any("dm-missing-tile" in m for m in diff_msgs), diff_msgs
+    assert not any("'water'" in m for m in diff_msgs), diff_msgs
+
+    items, entities = validator.derive_proto_categories()
+    assert "tool" in items and "storage-tank" in entities

@@ -49,12 +49,15 @@ import validator  # noqa: E402
 CORE_TRIGGERS = ("workbench/", "sandbox/mod/", ".github/workflows/", "tests/", "examples/", "bin/", "action.yml")
 
 
-def _print_issues(issues) -> int:
+def _print_issues(issues, strict: bool = False) -> int:
     errors = [i for i in issues if i.severity == "ERROR"]
+    warns = [i for i in issues if i.severity != "ERROR"]
     for i in issues:
         print(i.format())
-    print(f"lint: {len(errors)} error(s), {len(issues) - len(errors)} warning(s)")
-    return 1 if errors else 0
+    print(f"lint: {len(errors)} error(s), {len(warns)} warning(s)")
+    if errors or (strict and warns):
+        return 1
+    return 0
 
 
 def changed_files(ref: str) -> list[str]:
@@ -432,6 +435,7 @@ def cmd_mod_check(a) -> int:
     overrides = _settings_from(a)
     if overrides is None:
         return 2
+    main_name = next(iter(mods))
     issues = []
     for d in mods.values():
         issues += validator.lint_mod(d)
@@ -439,16 +443,34 @@ def cmd_mod_check(a) -> int:
     try:
         load_mods = _apply_settings(mods, overrides, work)
         load = test_runner.load_data_stage(load_mods, a.factorio, disabled=_disabled(a))
+        baseline_dump = None
+        if load.ok and getattr(a, "locale", False) and not getattr(a, "prefix", None):
+            base_mods = {k: v for k, v in mods.items() if k != main_name}
+            base_work = os.path.join(work, "base")
+            os.makedirs(base_work, exist_ok=True)
+            base_load_mods = _apply_settings(base_mods, overrides, base_work) if base_mods else {}
+            base_load = test_runner.load_data_stage(base_load_mods, a.factorio, disabled=_disabled(a), check_unused=False)
+            if base_load.ok:
+                baseline_dump = base_load.dump
+            else:
+                issues.append(validator.Issue(
+                    "WARN", "locale-baseline", main_name, 0,
+                    f"could not build baseline dump without '{main_name}' ({base_load.reason}); pass --prefix to check locale",
+                ))
     finally:
         shutil.rmtree(work, ignore_errors=True)
     if not load.ok:
-        _print_issues(issues)
+        _print_issues(issues, strict=getattr(a, "strict", False))
         print(f"FAIL data stage: {', '.join(mods)} did not load: {load.reason}\n{load.tail(30)}")
         return 1
     for name, d in mods.items():
         issues += validator.check_sprite_specs(load.dump, d, name)
+    if getattr(a, "locale", False):
+        prefix = getattr(a, "prefix", None)
+        if prefix is not None or baseline_dump is not None:
+            issues += validator.lint_locale_against_dump(load.dump, mods[main_name], prefix=prefix, baseline_dump=baseline_dump)
     issues += validator.check_unused_prototype_data(load.log)
-    rc = _print_issues(issues)
+    rc = _print_issues(issues, strict=getattr(a, "strict", False))
     if rc == 0:
         print(f"check: {', '.join(mods)} load(s) in headless Factorio; sprite specs match their PNGs")
     return rc
@@ -817,6 +839,9 @@ def _add_mod_parsers(sub) -> None:
 
     p = msub.add_parser("check", help="static checks, load in headless Factorio, sprite specs vs PNGs, unused data")
     common_args(p)
+    p.add_argument("--strict", action="store_true", help="treat warnings as errors")
+    p.add_argument("--locale", action="store_true", help="verify owned prototypes have locale/en/*.cfg entries")
+    p.add_argument("--prefix", help="prototype name prefix for --locale (omit to diff against baseline without your mod)")
     p.set_defaults(fn=cmd_mod_check)
 
     p = msub.add_parser("inspect", help="inspect resolved data.raw prototypes or diff against vanilla")

@@ -581,6 +581,154 @@ def read_info(mod_dir: str) -> dict:
     return info
 
 
+def _mod_assets(path: str, rel: str, mod_name: str, mod_dir: str, issues: list[Issue]) -> None:
+    """Verify `__<mod_name>__/...` asset references in Lua files exist inside mod_dir."""
+    raw = open(path, encoding="utf-8", errors="replace").read()
+    raw_lines = raw.splitlines()
+    pat = re.compile(rf"__{re.escape(mod_name)}__/([^\"'\s\)\]]+)")
+    mod_real = os.path.realpath(mod_dir)
+    for i, line in enumerate(strip_lua(raw, keep_strings=True).splitlines(), 1):
+        raw_line = raw_lines[i - 1] if i <= len(raw_lines) else ""
+        if "lab:allow-asset-exists" in raw_line:
+            continue
+        for m in pat.finditer(line):
+            asset = m.group(1)
+            if ".." in asset.split("/"):
+                issues.append(Issue("ERROR", "asset-exists", rel, i, f"'{m.group(0)}' escapes mod directory"))
+                continue
+            on_disk = os.path.join(mod_dir, asset)
+            if not os.path.splitext(asset)[1]:
+                if glob.glob(glob.escape(on_disk) + "*"):
+                    continue
+            if not os.path.exists(on_disk) or not os.path.realpath(on_disk).startswith(mod_real + os.sep):
+                issues.append(Issue("ERROR", "asset-exists", rel, i, f"'{m.group(0)}' does not exist"))
+
+
+_FALLBACK_ITEM_TYPES = (
+    "item", "tool", "capsule", "ammo", "armor", "gun", "module",
+    "item-with-entity-data", "repair-tool", "rail-planner",
+)
+_FALLBACK_ENTITY_TYPES = (
+    "assembling-machine", "offshore-pump", "burner-generator", "electric-energy-interface",
+    "lab", "furnace", "mining-drill", "container", "inserter", "transport-belt",
+    "underground-belt", "splitter", "pipe", "pipe-to-ground", "storage-tank", "pump",
+    "boiler", "generator", "electric-pole", "solar-panel", "accumulator", "simple-entity",
+)
+
+
+def derive_proto_categories() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Derive all ItemPrototype and EntityPrototype typenames from shipped prototype-api.json.
+
+    Falls back to a curated 2.1 list when Factorio's doc-html API JSON is not installed."""
+    try:
+        import api as api_mod
+        pt = api_mod.load_api("prototype")
+        by_name = {p["name"]: p for p in pt["prototypes"]}
+
+        def inherits(p: dict, target: str) -> bool:
+            seen: set[str] = set()
+            cur = p
+            while cur and cur["name"] not in seen:
+                if cur["name"] == target:
+                    return True
+                seen.add(cur["name"])
+                cur = by_name.get(cur.get("parent")) if cur.get("parent") else None
+            return False
+
+        items = tuple(sorted({p["typename"] for p in pt["prototypes"] if p.get("typename") and inherits(p, "ItemPrototype")}))
+        entities = tuple(sorted({p["typename"] for p in pt["prototypes"] if p.get("typename") and inherits(p, "EntityPrototype")}))
+        if items and entities:
+            return items, entities
+    except Exception:  # noqa: BLE001 - doc-html absent in headless server installs
+        pass
+    return _FALLBACK_ITEM_TYPES, _FALLBACK_ENTITY_TYPES
+
+
+def parse_locale_dir(mod_dir: str, lang: str = "en") -> dict[str, set[str]]:
+    """Read `locale/<lang>/*.cfg` files under mod_dir into `{section: {keys}}`."""
+    locale_dir = os.path.join(mod_dir, "locale", lang)
+    sections: dict[str, set[str]] = {}
+    if not os.path.isdir(locale_dir):
+        return sections
+    for fn in sorted(os.listdir(locale_dir)):
+        if not fn.endswith(".cfg"):
+            continue
+        section: str | None = None
+        for raw in open(os.path.join(locale_dir, fn), encoding="utf-8", errors="replace"):
+            s = raw.strip()
+            if not s or s.startswith(("#", ";")):
+                continue
+            if s.startswith("[") and s.endswith("]"):
+                section = s[1:-1].strip()
+                sections.setdefault(section, set())
+                continue
+            if "=" in s and section is not None:
+                sections[section].add(s.split("=", 1)[0].strip())
+    return sections
+
+
+def lint_locale_against_dump(
+    dump: dict,
+    mod_dir: str,
+    prefix: str | None = None,
+    baseline_dump: dict | None = None,
+    lang: str = "en",
+) -> list[Issue]:
+    """Verify every owned non-hidden prototype in `dump` has a locale key under `locale/<lang>/*.cfg`.
+
+    Selects prototypes matching `prefix` when given, otherwise those present in `dump` but absent from
+    `baseline_dump`."""
+    if prefix is None and baseline_dump is None:
+        raise ValueError("lint_locale_against_dump requires either prefix or baseline_dump")
+    sections = parse_locale_dir(mod_dir, lang=lang)
+    item_types, entity_types = derive_proto_categories()
+    item_type_set = set(item_types)
+    issues: list[Issue] = []
+    loc_label = f"locale/{lang}/*.cfg"
+
+    def check_bucket(proto_cat: str, locale_sec: str, fallback_secs: tuple[str, ...] = ()) -> None:
+        base_bucket = (baseline_dump.get(proto_cat) or {}) if baseline_dump is not None else {}
+        for name, proto in sorted((dump.get(proto_cat) or {}).items()):
+            if not isinstance(proto, dict):
+                continue
+            if prefix is not None:
+                if not name.startswith(prefix):
+                    continue
+            elif name in base_bucket:
+                continue
+            if proto.get("hidden") or proto.get("localised_name"):
+                continue
+            if name in sections.get(locale_sec, ()):
+                continue
+            if any(name in sections.get(fs, ()) for fs in fallback_secs):
+                continue
+            if proto_cat in item_type_set:
+                if proto.get("place_result") in sections.get("entity-name", ()):
+                    continue
+                pat = proto.get("place_as_tile")
+                if isinstance(pat, dict) and pat.get("result") in sections.get("tile-name", ()):
+                    continue
+            if proto_cat == "recipe":
+                mp = proto.get("main_product")
+                if not mp and len(proto.get("results") or []) == 1:
+                    r0 = proto["results"][0]
+                    mp = r0.get("name") if isinstance(r0, dict) else None
+                if mp and any(mp in sections.get(s, ()) for s in ("item-name", "fluid-name", "entity-name")):
+                    continue
+            issues.append(Issue("ERROR", "locale-complete", loc_label, 0,
+                                f"missing [{locale_sec}] entry for '{name}' ({proto_cat})"))
+
+    check_bucket("tile", "tile-name")
+    check_bucket("fluid", "fluid-name")
+    for it in item_types:
+        check_bucket(it, "item-name", ("entity-name",))
+    check_bucket("recipe", "recipe-name")
+    check_bucket("technology", "technology-name")
+    for et in entity_types:
+        check_bucket(et, "entity-name")
+    return issues
+
+
 def lint_mod(mod_dir: str) -> list[Issue]:
     """Static checks for any mod folder: info.json, Lua 5.2 and 2.x API traps in every .lua, locale syntax,
     readable PNGs without local paths in their metadata. No sandbox contract (prefixes, scope, budgets)."""
@@ -613,6 +761,7 @@ def lint_mod(mod_dir: str) -> list[Issue]:
             parts = os.path.relpath(full, mod_dir).split(os.sep)
             if fn.endswith(".lua"):
                 lint_lua(full, rel, issues, warn_rules=MOD_WARN_RULES)
+                _mod_assets(full, rel, info["name"], mod_dir, issues)
             elif fn.endswith(".cfg") and parts[0] == "locale" and len(parts) == 3:
                 _locale(full, rel, issues, forbid_title_keys=False)
             elif fn.lower().endswith(".png") and Image is not None:

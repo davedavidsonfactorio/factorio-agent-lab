@@ -67,7 +67,8 @@ The Factorio behaviours this relies on are listed, with the version they were ve
 | `lab test`, `lab lint`, `lab render`, `lab api`, the harness API (`at`, `check`, `done`, `player`) | stable |
 | `lab mod check/test/bench/new/render/agents`, `agent-lab-harness` mod name, `lab-tests/` convention | new in 0.2, may still change |
 | `run_mod`, `benchmark_scenario` (Python only) | kept for scripts; prefer the `lab mod` commands |
-| `validator`/`test_runner` function signatures | internal: callable, but no promise yet |
+| Documented Python surface (`common.ENGINE_API_VERSION`, `test_runner.{Instance,load_data_stage,run_mod,benchmark_mod,benchmark_paired}`, `validator.{lint_mod,check_sprite_specs,derive_proto_categories,lint_locale_against_dump}`) | versioned via `ENGINE_API_VERSION` for external pytest suites |
+| Other `validator`/`test_runner` helpers | internal: callable, but no promise yet |
 
 ## Tests
 

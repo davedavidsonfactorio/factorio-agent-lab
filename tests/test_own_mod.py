@@ -465,3 +465,48 @@ def test_action_yml_has_no_unquoted_input_interpolation_in_run():
             in_run = False
         if in_run:
             assert "${{ inputs." not in line, f"action.yml:{i} interpolates inputs directly in shell run block"
+
+
+def test_engine_api_version_and_mod_check_strict_and_locale(tmp_path, monkeypatch, capsys):
+    assert isinstance(common.ENGINE_API_VERSION, int) and common.ENGINE_API_VERSION >= 1
+    d = _mod(tmp_path)
+    (d / "control.lua").write_text("local x = math.random()\n")
+    (d / "locale" / "en").mkdir(parents=True)
+    (d / "locale" / "en" / "locale.cfg").write_text("[entity-name]\nmy-box=My box\n")
+
+    mod_dump = {"container": {"my-box": {}, "my-untranslated": {}, "wooden-chest": {}}}
+    base_dump = {"container": {"wooden-chest": {}}}
+
+    def fake_load(mods, factorio=None, disabled=None, check_unused=True):
+        return test_runner.Result(ok=True, dump=mod_dump if mods else base_dump)
+
+    monkeypatch.setattr(test_runner, "load_data_stage", fake_load)
+
+    # Without --strict, math.random warning exits 0; with --strict it exits 1.
+    assert lab.main(["mod", "check", str(d)]) == 0
+    assert lab.main(["mod", "check", str(d), "--strict"]) == 1
+
+    # Remove warning, verify --locale catches untranslated prototype via both --prefix and baseline diff.
+    (d / "control.lua").write_text("local x = 1\n")
+    capsys.readouterr()
+    assert lab.main(["mod", "check", str(d), "--locale", "--prefix", "my-"]) == 1
+    assert "my-untranslated" in capsys.readouterr().out
+
+    assert lab.main(["mod", "check", str(d), "--locale"]) == 1
+    assert "my-untranslated" in capsys.readouterr().out
+
+    # Adding the missing locale makes --locale --strict pass.
+    (d / "locale" / "en" / "locale.cfg").write_text("[entity-name]\nmy-box=My box\nmy-untranslated=Box 2\n")
+    assert lab.main(["mod", "check", str(d), "--locale", "--strict"]) == 0
+    assert lab.main(["mod", "check", str(d), "--locale", "--prefix", "my-", "--strict"]) == 0
+
+    # If baseline load fails (e.g. dependency coupling), emit WARN [locale-baseline] -> fails under --strict.
+    def fail_base(mods, factorio=None, disabled=None, check_unused=True):
+        if not mods:
+            return test_runner.Result(ok=False, reason="baseline failed")
+        return test_runner.Result(ok=True, dump=mod_dump)
+
+    monkeypatch.setattr(test_runner, "load_data_stage", fail_base)
+    assert lab.main(["mod", "check", str(d), "--locale"]) == 0
+    assert lab.main(["mod", "check", str(d), "--locale", "--strict"]) == 1
+    assert "locale-baseline" in capsys.readouterr().out
