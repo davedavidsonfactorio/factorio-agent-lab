@@ -53,18 +53,20 @@ jobs:
         id: cache
         uses: actions/cache@v6
         with:
-          path: ~/factorio
-          key: factorio-headless-${{ env.FACTORIO_VERSION }}
+          path: ~/factorio-${{ env.FACTORIO_VERSION }}
+          key: factorio-headless-v2-${{ env.FACTORIO_VERSION }}
       - name: Download Factorio headless (free, base game only)
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
+          mkdir -p "$HOME/factorio-${FACTORIO_VERSION}"
           curl -fsSL --retry 3 -o /tmp/factorio.tar.xz \
             "https://factorio.com/get-download/${FACTORIO_VERSION}/headless/linux64"
-          tar -xJf /tmp/factorio.tar.xz -C ~
+          tar -xJf /tmp/factorio.tar.xz --strip-components=1 -C "$HOME/factorio-${FACTORIO_VERSION}"
+          rm -f /tmp/factorio.tar.xz
       - name: Factorio version
         run: |
-          echo "FACTORIO_BIN=$HOME/factorio/bin/x64/factorio" >> "$GITHUB_ENV"
-          ~/factorio/bin/x64/factorio --version | head -1
+          echo "FACTORIO_BIN=$HOME/factorio-${FACTORIO_VERSION}/bin/x64/factorio" >> "$GITHUB_ENV"
+          "$HOME/factorio-${FACTORIO_VERSION}/bin/x64/factorio" --version | head -1
       - name: Engine tests (harness + isolation guard)
         run: python3 -m pytest -q tests/test_engine.py
       - name: Scenario tests + UPS (all)

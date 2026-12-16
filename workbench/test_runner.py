@@ -375,8 +375,10 @@ def test_save(mod_dirs: dict[str, str], save: str | None = None, ticks: int = 36
             inst.set_enabled(pre_enabled, disabled)
             save_path = os.path.join(inst.work, "base.zip")
             mgs = os.path.join(inst.work, "map-gen-settings.json")
+            # Merge seed as default; an explicit "seed" inside map_gen_settings takes precedence.
+            merged_mgs = {"seed": seed, **(map_gen_settings or {})}
             with open(mgs, "w", encoding="utf-8") as f:
-                json.dump(map_gen_settings if map_gen_settings is not None else {"seed": seed}, f)
+                json.dump(merged_mgs, f)
             rc1, create_log = inst.run(["--create", save_path, "--map-gen-settings", mgs], timeout)
             if rc1 != 0 or not os.path.isfile(save_path):
                 return Result(ok=False, rc=rc1, log=create_log,

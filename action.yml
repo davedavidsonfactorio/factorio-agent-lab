@@ -84,23 +84,36 @@ runs:
       id: cache
       uses: actions/cache@v6
       with:
-        path: ~/factorio
-        key: factorio-headless-${{ inputs.factorio-version }}
+        path: ~/factorio-${{ inputs.factorio-version }}
+        key: factorio-headless-v2-${{ inputs.factorio-version }}
 
     - name: Download Factorio headless (free, base game only)
-      if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
       env:
         FACTORIO_VERSION: ${{ inputs.factorio-version }}
+        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
       run: |
-        if [ ! -x "$HOME/factorio/bin/x64/factorio" ]; then
-          if ! [[ "$FACTORIO_VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+|stable)$ ]]; then
-            echo "::error::Invalid factorio-version: $FACTORIO_VERSION"
-            exit 2
+        set -euo pipefail
+        if ! [[ "$FACTORIO_VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+|stable)$ ]]; then
+          echo "::error::Invalid factorio-version: $FACTORIO_VERSION"
+          exit 2
+        fi
+        INSTALL_DIR="$HOME/factorio-${FACTORIO_VERSION}"
+        BIN="$INSTALL_DIR/bin/x64/factorio"
+        NEED_DL=1
+        if [ -x "$BIN" ]; then
+          if [ "$FACTORIO_VERSION" = "stable" ] && [ "$CACHE_HIT" = "true" ]; then
+            NEED_DL=0
+          elif "$BIN" --version | head -1 | grep -q "Version: ${FACTORIO_VERSION} "; then
+            NEED_DL=0
           fi
+        fi
+        if [ "$NEED_DL" -eq 1 ]; then
+          rm -rf "$INSTALL_DIR"
+          mkdir -p "$INSTALL_DIR"
           curl -fsSL --retry 3 -o /tmp/factorio.tar.xz \
             "https://factorio.com/get-download/${FACTORIO_VERSION}/headless/linux64"
-          tar -xJf /tmp/factorio.tar.xz -C "$HOME"
+          tar -xJf /tmp/factorio.tar.xz --strip-components=1 -C "$INSTALL_DIR"
           rm -f /tmp/factorio.tar.xz
         fi
 
@@ -108,7 +121,7 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
-        FACTORIO_BIN: ${{ env.FACTORIO_BIN }}
+        FACTORIO_VERSION: ${{ inputs.factorio-version }}
         IN_MOD_PATH: ${{ inputs.mod-path }}
         IN_WITH_MODS: ${{ inputs.with-mods }}
         IN_CHECK: ${{ inputs.check }}
@@ -124,9 +137,7 @@ runs:
         IN_SUMMARY: ${{ inputs.summary }}
       run: |
         set -euo pipefail
-        if [ -z "${FACTORIO_BIN:-}" ]; then
-          export FACTORIO_BIN="$HOME/factorio/bin/x64/factorio"
-        fi
+        export FACTORIO_BIN="$HOME/factorio-${FACTORIO_VERSION}/bin/x64/factorio"
         "$FACTORIO_BIN" --version | head -1
 
         LAB="$ACTION_PATH/bin/lab"

@@ -164,23 +164,32 @@ end)
     import lab
     assert lab.main(["mod", "test", str(d)]) == 0
 
-    # Failure formatting on eq/near + wait_until timeout
+    # Failure formatting on eq/near + 1-tick wait_until timeout consistency (module scope and inside t.at)
     t.write_text('''
 local t = require("__agent-lab-harness__.harness")
+local mod_polls, step_polls = 0, 0
+t.wait_until("mod_one_tick", function() mod_polls = mod_polls + 1; return false end, 1)
 t.at(1, function()
   t.eq("bad_eq", { x = 1 }, { x = 2 })
   t.near("bad_near", 5.0, 1.0, 0.1)
-  t.wait_until("never_ready", function() return false end, 5)
+  t.wait_until("step_one_tick", function() step_polls = step_polls + 1; return false end, 1)
+end)
+t.at(3, function()
+  t.eq("mod_polls_count", mod_polls, 1)
+  t.eq("step_polls_count", step_polls, 1)
+  t.done()
 end)
 ''')
     tmod = own_mod.make_tests_mod(str(d / "lab-tests"), str(tmp_path / "tmod"), ["harness-extras"])
     r = test_runner.test_scenario(tmod, "smoke", 120, mod_name="agent-lab-tests",
                                   extra_mods={"harness-extras": str(d)})
     assert not r.ok
+    assert "mod_polls_count" in r.passes and "step_polls_count" in r.passes, (r.passes, r.fails)
     joined = "\n".join(r.fails)
     assert "bad_eq expected" in joined and "got" in joined
     assert "bad_near expected" in joined
-    assert "never_ready timed out after 5 ticks" in joined
+    assert "mod_one_tick timed out after 1 ticks" in joined
+    assert "step_one_tick timed out after 1 ticks" in joined
 
 
 def test_mod_check_flags_unused_prototype_data_and_inspect_diffs(tmp_path, capsys):
@@ -268,11 +277,52 @@ end)
     assert lab.main(["mod", "test", str(d), "--only", "migration", "--setting", "cfg-mig-mult=9"]) == 1
     assert "expected 5, got 9" in capsys.readouterr().out
 
-    # Create a vanilla save and run both `mod test --save` and `mod bench --save` on it
-    save = str(tmp_path / "vanilla.zip")
-    with test_runner.Instance({}) as inst:
-        rc, log = inst.run(["--create", save])
+    # Create a save that ALREADY has cfg-mig enabled and has advanced past tick 200 (persists cfg-mig-flag=false).
+    import signal
+    import subprocess
+    adv_helper = tmp_path / "adv-helper"
+    adv_helper.mkdir()
+    (adv_helper / "info.json").write_text(json.dumps({
+        "name": "adv-helper", "version": "0.0.1", "title": "t", "author": "t",
+        "factorio_version": "2.1", "dependencies": ["base >= 2.1", "cfg-mig"],
+    }))
+    (adv_helper / "control.lua").write_text(
+        'script.on_event(defines.events.on_tick, function(ev)\n'
+        '  if ev.tick == 1 then game.speed = 50 end\n'
+        '  if ev.tick >= 220 then log("ADV_READY_" .. ev.tick) end\n'
+        'end)\n'
+    )
+    ss = tmp_path / "server-settings.json"
+    ss.write_text(json.dumps({
+        "name": "t", "description": "", "tags": [], "max_players": 1,
+        "visibility": {"public": False, "lan": False},
+        "username": "", "password": "", "token": "", "game_password": "",
+        "require_user_verification": False, "auto_pause": False,
+    }))
+    adv_save = str(tmp_path / "advanced.zip")
+    with test_runner.Instance({"cfg-mig": str(d), "adv-helper": str(adv_helper)}) as inst:
+        rc, log = inst.run(["--create", adv_save])
         assert rc == 0, log
-    assert lab.main(["mod", "test", str(d), "--save", save]) == 0, capsys.readouterr().out
-    assert lab.main(["mod", "bench", str(d), "--save", save, "--ticks", "60", "--runs", "1"]) == 0, capsys.readouterr().out
-    assert lab.main(["mod", "bench", str(d), "--save", save, "--no-baseline", "--ticks", "60", "--runs", "1"]) == 0, capsys.readouterr().out
+        cmd = [inst.factorio, "-c", inst.config, "--mod-directory", inst.mods,
+               "--start-server", adv_save, "--server-settings", str(ss), "--bind", "127.0.0.1:0"]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        reached = False
+        for line in proc.stdout:
+            if "ADV_READY_" in line:
+                reached = True
+                proc.send_signal(signal.SIGINT)
+                break
+        proc.wait(timeout=30)
+        assert reached, "server did not reach tick 220"
+
+    # Built-in --save smoke test works on an advanced save (> tick 200) that already had cfg-mig active.
+    assert lab.main(["mod", "test", str(d), "--save", adv_save]) == 0, capsys.readouterr().out
+    # Startup setting override succeeds on an existing save.
+    assert lab.main(["mod", "test", str(d), "--save", adv_save, "--setting", "cfg-mig-mult=7"]) == 0, capsys.readouterr().out
+    # Conflicting persisted runtime-global setting fails loudly instead of silently using the saved value.
+    assert lab.main(["mod", "test", str(d), "--save", adv_save, "--setting", "cfg-mig-flag=true"]) == 1
+    assert "persisted in the save" in capsys.readouterr().out
+
+    # Bench against an existing save (both paired and --no-baseline).
+    assert lab.main(["mod", "bench", str(d), "--save", adv_save, "--ticks", "60", "--runs", "1"]) == 0, capsys.readouterr().out
+    assert lab.main(["mod", "bench", str(d), "--save", adv_save, "--no-baseline", "--ticks", "60", "--runs", "1"]) == 0, capsys.readouterr().out

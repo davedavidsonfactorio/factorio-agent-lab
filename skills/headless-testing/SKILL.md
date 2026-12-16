@@ -55,7 +55,7 @@ t.wait_until("goal_reached", function() return storage.won_tick ~= nil end, 600,
 end)
 ```
 
-- Harness API: `t.at(tick, fn)`, `t.after(delay, fn)`, `t.wait_until(name, cond, max_ticks, fn?)`, `t.check(name, cond, detail?)`, `t.eq(name, actual, expected, detail?)` (deep-compares tables and prints expected vs got), `t.near(name, actual, expected, tol?, detail?)`, `t.fail(name, detail?)`, `t.done()`, `t.player()`.
+- Harness API: `t.at(tick, fn)`, `t.after(delay, fn)` (works both inside handlers and at module scope, relative to the first tick after load — use this for `--save` tests on saves at arbitrary ticks), `t.wait_until(name, cond, max_ticks, fn?)`, `t.check(name, cond, detail?)`, `t.eq(name, actual, expected, detail?)` (deep-compares tables and prints expected vs got), `t.near(name, actual, expected, tol?, detail?)`, `t.fail(name, detail?)`, `t.done()`, `t.player()`.
 - Assert real game state (entities, inventories, tiles, production stats), not your own flags only.
 - Drive the game from the test when waiting would take too long: place entities with `create_entity`,
   insert items, or add production with `get_item_production_statistics(surface).on_flow(item, n)`.

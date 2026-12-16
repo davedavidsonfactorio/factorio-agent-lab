@@ -264,17 +264,37 @@ def test_check_unused_prototype_data_parses_and_deduplicates():
 
 
 def test_parse_settings_and_make_settings_mod(tmp_path):
+    import subprocess
     sf = tmp_path / "settings.json"
-    sf.write_text(json.dumps({"my-mod-mult": 3, "my-mod-name": "base"}))
+    sf.write_text(json.dumps({"my-mod-mult": 3, "my-mod-name": "café\nline2", "my-mod-ctrl": "a\x00b"}))
     parsed = own_mod.parse_settings(str(sf), ["my-mod-mult=7", "my-mod-flag=true", "my-mod-mode=fast"])
-    assert parsed == {"my-mod-mult": 7, "my-mod-name": "base", "my-mod-flag": True, "my-mod-mode": "fast"}
+    assert parsed == {
+        "my-mod-mult": 7, "my-mod-name": "café\nline2", "my-mod-ctrl": "a\x00b",
+        "my-mod-flag": True, "my-mod-mode": "fast",
+    }
     smod = own_mod.make_settings_mod(parsed, str(tmp_path / "out"), ["my-mod"])
     info = json.load(open(os.path.join(smod, "info.json")))
     assert info["name"] == common.SETTINGS_MOD_NAME and "my-mod" in info["dependencies"]
-    lua = open(os.path.join(smod, "settings-final-fixes.lua")).read()
+    lua = open(os.path.join(smod, "settings-final-fixes.lua"), encoding="utf-8").read()
     assert '["my-mod-mult"] = 7' in lua and '["my-mod-flag"] = true' in lua and '["my-mod-mode"] = "fast"' in lua
+    assert "café\\nline2" in lua and "\\u" not in lua and "\\000" in lua
+    luac, is_52, _ = validator._luac_info()
+    if luac and is_52:
+        for fn in ("settings-final-fixes.lua", "control.lua"):
+            p = subprocess.run([luac, "-p", os.path.join(smod, fn)], capture_output=True, text=True)
+            assert p.returncode == 0, f"{fn} failed luac5.2: {p.stderr}"
+    for bad in (["missing_equals"], ["k=null"], ["k=NaN"], ["k=Infinity"]):
+        with pytest.raises(ValueError):
+            own_mod.parse_settings(None, bad)
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text('{"x": null}')
     with pytest.raises(ValueError):
-        own_mod.parse_settings(None, ["missing_equals"])
+        own_mod.parse_settings(str(bad_json), None)
+    tcfg_dir = tmp_path / "tcfg"
+    tcfg_dir.mkdir()
+    (tcfg_dir / "test.json").write_text('{"settings": {"x": null}}')
+    with pytest.raises(ValueError):
+        own_mod.load_test_config(str(tcfg_dir))
 
 
 def test_prototype_resolve_and_diffs():
@@ -360,14 +380,43 @@ def test_save_test_discovery_and_test_json(tmp_path, monkeypatch):
     assert kw["ticks"] == 240 and set(kw["added_later"]) == set(mod_names)
 
 
-def test_mod_test_added_later_builtin_smoke(tmp_path, monkeypatch):
+def test_mod_test_added_later_builtin_smoke(tmp_path, monkeypatch, capsys):
     d = _mod(tmp_path)
+    # A mode:"save" test must NOT suppress --added-later's migration check.
+    save_file = tmp_path / "existing.zip"
+    save_file.write_bytes(b"zip")
+    st = d / "lab-tests" / "loaded"
+    st.mkdir(parents=True)
+    (st / "test.lua").write_text("")
+    (st / "test.json").write_text(json.dumps({"mode": "save", "save": str(save_file)}))
+
     seen = []
     monkeypatch.setattr(test_runner, "test_save", lambda mods, **k: seen.append((mods, k)) or
                         test_runner.Result(ok=True, passes=["mod_active"]))
     assert lab.main(["mod", "test", str(d), "--added-later"]) == 0
     assert len(seen) == 1 and common.TESTS_MOD_NAME in seen[0][0]
-    assert set(seen[0][1]["added_later"]) == set(seen[0][0])
+    assert seen[0][1]["save"] is None and set(seen[0][1]["added_later"]) == set(seen[0][0])
+
+    # --added-later and --save are mutually exclusive.
+    assert lab.main(["mod", "test", str(d), "--added-later", "--save", str(save_file)]) == 2
+    assert "cannot be used together" in capsys.readouterr().out
+
+
+def test_test_save_merges_seed_into_map_gen_settings(tmp_path, monkeypatch):
+    FakeModInstance.tmp = str(tmp_path)
+    monkeypatch.setattr(test_runner, "Instance", FakeModInstance)
+    monkeypatch.setattr(test_runner, "parse_test", lambda rc, log: test_runner.Result(ok=True, passes=["ok"]))
+
+    test_runner.test_save({"my-mod": "x"}, added_later=["my-mod"], seed=777,
+                          map_gen_settings={"width": 64})
+    mgs = json.load(open(tmp_path / "map-gen-settings.json"))
+    assert mgs == {"seed": 777, "width": 64}
+
+    # Explicit seed inside map_gen_settings takes precedence over seed arg.
+    test_runner.test_save({"my-mod": "x"}, added_later=["my-mod"], seed=777,
+                          map_gen_settings={"seed": 999, "width": 64})
+    mgs = json.load(open(tmp_path / "map-gen-settings.json"))
+    assert mgs == {"seed": 999, "width": 64}
 
 
 def test_mod_bench_save_and_no_baseline(tmp_path, monkeypatch, capsys):

@@ -582,6 +582,10 @@ def cmd_mod_test(a) -> int:
     cli_settings = _settings_from(a)
     if cli_settings is None:
         return 2
+    if a.added_later and a.save:
+        print("mod test: --added-later and --save cannot be used together (use --save to load an existing save, "
+              "or --added-later to create a fresh vanilla save first)")
+        return 2
     if a.save and not os.path.isfile(a.save):
         print(f"mod test: save file not found: {a.save}")
         return 2
@@ -631,23 +635,22 @@ def cmd_mod_test(a) -> int:
             runs = [r for r in runs if r[3] in a.only]
 
         if a.added_later or a.save:
-            save_runs = [r for r in runs if r[0] == "save"]
+            target_mode = "save" if a.save else "added-later"
+            matching = [r for r in runs if r[0] == "save" and r[4].get("mode") == target_mode]
             if a.only:
-                # Explicit --only with --added-later / --save runs the selected tests against the save.
+                # Explicit --only with --added-later / --save runs the selected tests in that mode.
                 runs = [
                     ("save", common.TESTS_MOD_NAME,
                      r[2] if r[0] == "save" else os.path.join(tests_dir if r[1] == common.TESTS_MOD_NAME else os.path.join(main_dir, "scenarios"), r[3]),
-                     r[3], {**r[4], "mode": "save" if a.save else "added-later"})
+                     r[3], {**r[4], "mode": target_mode})
                     for r in runs
                 ]
-            elif save_runs:
-                runs = [
-                    (r[0], r[1], r[2], r[3], {**r[4], "mode": "save" if a.save else r[4].get("mode", "added-later")})
-                    for r in save_runs
-                ]
+            elif matching:
+                runs = matching
             else:
-                runs = [("save", common.TESTS_MOD_NAME, None, "added-later" if a.added_later else "save-smoke",
-                         {"mode": "save" if a.save else "added-later"})]
+                runs = [("save", common.TESTS_MOD_NAME, None,
+                         "added-later" if a.added_later else "save-smoke",
+                         {"mode": target_mode})]
 
         if not runs:
             print(f"mod test: no test scenarios found. Add {os.path.join(a.dir, own_mod.TESTS_DIR)}/<name>/"
@@ -669,7 +672,10 @@ def cmd_mod_test(a) -> int:
                     if not os.path.isfile(save_file):
                         print(f"mod test: {slug}: save file not found: {save_file}")
                         return 2
-                smod = own_mod.make_save_test_mod(sub_work, list(mods), test_dir=d, builtin_mod_name=main_name)
+                smod = own_mod.make_save_test_mod(
+                    sub_work, list(mods), test_dir=d, builtin_mod_name=main_name,
+                    require_cfg_change=(mode == "added-later"),
+                )
                 run_mods = _apply_settings({**mods, common.TESTS_MOD_NAME: smod}, merged_settings, sub_work)
                 later = list(run_mods) if (mode == "added-later" and not save_file) else None
                 r = test_runner.test_save(

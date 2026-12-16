@@ -81,7 +81,10 @@ but they make the download bigger.
   `--json`).
 - **Mod settings (`--settings FILE`, `--setting KEY=VALUE`)**: works on `check`, `inspect`, `test`, and `bench`.
   Overrides setting defaults via a throwaway `agent-lab-settings` mod (`settings-final-fixes.lua`), so startup,
-  runtime-global and runtime-per-user settings are all tested with Factorio's own validation.
+  runtime-global and runtime-per-user settings are all tested with Factorio's own validation on fresh maps and
+  `--added-later` runs. On an existing `--save`, `startup` overrides apply as usual; Factorio only allows the
+  owning mod to mutate runtime settings already persisted in the save, so a conflicting `runtime-global` or
+  `runtime-per-user` override fails loudly instead of silently using the saved value.
 - **Migrations & existing saves (`--added-later`, `--save FILE`, `test.json`)**:
   - `lab mod test my-mod --added-later` creates a vanilla save with your mod off, then enables your mod and runs
     `--test-save` to verify `migrations/` and `on_configuration_changed` don't crash.
@@ -91,7 +94,8 @@ but they make the download bigger.
     { "mode": "added-later", "settings": { "my-mod-rate": 5 }, "ticks": 600 }
     ```
   - Pass `--save path/to/factory.zip` on `lab mod test` or `lab mod bench` (add `--no-baseline` on `bench` if
-    the save depends on your mod's entities).
+    the save depends on your mod's entities). In tests loaded against an existing save, use `t.after(1, fn)`
+    rather than `t.at(1, fn)` so steps schedule relative to the save's current tick.
 - `--with ../other-mod`: enable another mod alongside (a dependency, or a companion test mod); repeatable.
 - `--space-age`: load the DLC mods too. Local only: the free headless server CI uses is base game only.
 - `lab mod test my-mod --only smoke --keep`: one test, and keep the throwaway instance for its log.

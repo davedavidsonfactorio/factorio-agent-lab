@@ -14,6 +14,7 @@ Either way a test scenario is a control.lua whose last line is
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 
@@ -41,8 +42,10 @@ def load_test_config(path: str) -> dict:
     mode = cfg.get("mode", "scenario")
     if mode not in VALID_TEST_MODES:
         raise ValueError(f"{cfg_path}: mode must be one of {', '.join(VALID_TEST_MODES)}")
-    if "settings" in cfg and not isinstance(cfg["settings"], dict):
-        raise ValueError(f"{cfg_path}: 'settings' must be a JSON object")
+    if "settings" in cfg:
+        if not isinstance(cfg["settings"], dict):
+            raise ValueError(f"{cfg_path}: 'settings' must be a JSON object")
+        validate_settings(cfg["settings"], cfg_path)
     if "ticks" in cfg and (not isinstance(cfg["ticks"], int) or isinstance(cfg["ticks"], bool) or cfg["ticks"] < 1):
         raise ValueError(f"{cfg_path}: 'ticks' must be a positive integer")
     if "seed" in cfg and (not isinstance(cfg["seed"], int) or isinstance(cfg["seed"], bool)):
@@ -112,12 +115,13 @@ def make_tests_mod(tests_dir: str, out_root: str, depends: list[str], names: lis
 
 
 def make_save_test_mod(out_root: str, depends: list[str], test_dir: str | None = None,
-                       builtin_mod_name: str | None = None) -> str:
+                       builtin_mod_name: str | None = None, require_cfg_change: bool = True) -> str:
     """Build a throwaway agent-lab-tests mod whose root control.lua runs a --test-save test.
 
     If test_dir is given, copies its files into the mod root (writing a thin control.lua if absent).
-    If test_dir is None, writes a built-in migration smoke test checking that `builtin_mod_name` loads
-    onto an existing save, fires on_configuration_changed, and runs for 60 ticks without errors."""
+    If test_dir is None, writes a built-in smoke test using save-relative scheduling (`t.after`), so it
+    works on both fresh saves and saves that have already advanced thousands of ticks. `require_cfg_change`
+    asserts `on_configuration_changed` saw `builtin_mod_name` (true for --added-later, false for --save)."""
     mod_dir = os.path.join(out_root, TESTS_MOD_NAME)
     if os.path.exists(mod_dir):
         shutil.rmtree(mod_dir)
@@ -128,22 +132,25 @@ def make_save_test_mod(out_root: str, depends: list[str], test_dir: str | None =
                 f.write('if script.test_arg == "test" then require("test") end\n')
     else:
         os.makedirs(mod_dir)
-        mod_lit = json.dumps(builtin_mod_name or "")
+        mod_lit = to_lua(builtin_mod_name or "")
+        cfg_check = '  t.check("on_configuration_changed_fired", saw_cfg)\n' if require_cfg_change else ""
         with open(os.path.join(mod_dir, "control.lua"), "w", encoding="utf-8", newline="\n") as f:
             f.write('if script.test_arg == "test" then require("test") end\n')
         with open(os.path.join(mod_dir, "test.lua"), "w", encoding="utf-8", newline="\n") as f:
             f.write(
                 'local t = require("__agent-lab-harness__.harness")\n'
                 'local saw_cfg = false\n'
+                'local start_tick = nil\n'
                 'script.on_configuration_changed(function(ev)\n'
                 f'  saw_cfg = ev.mod_changes ~= nil and ev.mod_changes[{mod_lit}] ~= nil\n'
                 'end)\n'
-                't.at(1, function()\n'
+                't.after(1, function()\n'
+                '  start_tick = game.tick\n'
                 f'  t.check("mod_active", script.active_mods[{mod_lit}] ~= nil)\n'
-                '  t.check("on_configuration_changed_fired", saw_cfg)\n'
+                + cfg_check +
                 'end)\n'
-                't.at(60, function()\n'
-                '  t.check("survived_60_ticks", game.tick >= 60)\n'
+                't.after(60, function()\n'
+                '  t.check("survived_60_ticks", start_tick ~= nil and (game.tick - start_tick) >= 59)\n'
                 '  t.done()\n'
                 'end)\n'
             )
@@ -157,6 +164,29 @@ def make_save_test_mod(out_root: str, depends: list[str], test_dir: str | None =
 # ---------------------------------------------------------------- mod settings overrides
 
 
+def _lua_string(s: str) -> str:
+    """Lua 5.2 double-quoted string literal (UTF-8 preserved directly; no Lua 5.3 \\u escapes)."""
+    out = ['"']
+    for ch in s:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 0x20 or code == 0x7F:
+            out.append(f"\\{code:03d}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
 def to_lua(value) -> str:
     """Serialize a Python primitive/dict/list to a Lua 5.2 literal."""
     if value is None:
@@ -164,15 +194,42 @@ def to_lua(value) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"non-finite numeric value not allowed in Lua literal: {value!r}")
         return repr(value)
     if isinstance(value, str):
-        return json.dumps(value)
+        return _lua_string(value)
     if isinstance(value, list):
         return "{" + ", ".join(to_lua(v) for v in value) + "}"
     if isinstance(value, dict):
         parts = [f"[{to_lua(k)}] = {to_lua(v)}" for k, v in value.items()]
         return "{" + ", ".join(parts) + "}"
     raise TypeError(f"unsupported Lua literal value: {value!r}")
+
+
+def _validate_setting_value(key: str, val, source: str) -> None:
+    if val is None:
+        raise ValueError(f"{source}: setting '{key}' cannot be null")
+    if isinstance(val, bool) or isinstance(val, str):
+        return
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and not math.isfinite(val):
+            raise ValueError(f"{source}: setting '{key}' must be a finite number, got {val!r}")
+        return
+    if isinstance(val, dict):
+        for ck, cv in val.items():
+            if not isinstance(ck, str) or isinstance(cv, bool) or not isinstance(cv, (int, float)) or not math.isfinite(cv):
+                raise ValueError(f"{source}: color setting '{key}' field {ck!r} must be a finite number")
+        return
+    raise ValueError(f"{source}: setting '{key}' has unsupported type {type(val).__name__}")
+
+
+def validate_settings(overrides: dict, source: str = "settings") -> dict:
+    for k, v in overrides.items():
+        if not isinstance(k, str) or not k:
+            raise ValueError(f"{source}: setting names must be non-empty strings")
+        _validate_setting_value(k, v, source)
+    return overrides
 
 
 def parse_settings(settings_file: str | None = None, pairs: list[str] | None = None) -> dict:
@@ -185,6 +242,7 @@ def parse_settings(settings_file: str | None = None, pairs: list[str] | None = N
             raise ValueError(f"settings file {settings_file}: {e}") from e
         if not isinstance(data, dict):
             raise ValueError(f"settings file {settings_file}: must be a JSON object")
+        validate_settings(data, f"settings file {settings_file}")
         out.update(data)
     for item in pairs or []:
         if "=" not in item:
@@ -197,6 +255,7 @@ def parse_settings(settings_file: str | None = None, pairs: list[str] | None = N
             val = json.loads(raw)
         except json.JSONDecodeError:
             val = raw
+        _validate_setting_value(k, val, "--setting")
         out[k] = val
     return out
 
@@ -205,7 +264,10 @@ def make_settings_mod(overrides: dict, out_root: str, depends: list[str]) -> str
     """Create a tiny agent-lab-settings mod that overrides setting default_values in settings-final-fixes.lua.
 
     Factorio applies default_value to every startup, runtime-global and runtime-per-user setting when no
-    mod-settings.dat exists, and validates types/bounds automatically."""
+    mod-settings.dat exists, and validates types/bounds automatically. Its control.lua also verifies that
+    runtime-global / runtime-per-user overrides took effect on loaded saves (Factorio only lets the owning
+    mod mutate persisted runtime settings on an existing save, so conflicting overrides fail loudly)."""
+    validate_settings(overrides, "settings")
     mod_dir = os.path.join(out_root, SETTINGS_MOD_NAME)
     if os.path.exists(mod_dir):
         shutil.rmtree(mod_dir)
@@ -214,8 +276,9 @@ def make_settings_mod(overrides: dict, out_root: str, depends: list[str]) -> str
         json.dump({"name": SETTINGS_MOD_NAME, "version": "0.0.1", "title": "Factorio Agent Lab: settings overrides",
                    "author": "factorio-agent-lab", "factorio_version": "2.1",
                    "dependencies": ["base >= 2.1", *depends]}, f, indent=2)
+    overrides_lua = to_lua(overrides)
     lua = (
-        f"local overrides = {to_lua(overrides)}\n"
+        f"local overrides = {overrides_lua}\n"
         'local setting_types = {"bool-setting", "int-setting", "double-setting", "string-setting", "color-setting"}\n'
         "for name, val in pairs(overrides) do\n"
         "  local found = false\n"
@@ -232,6 +295,37 @@ def make_settings_mod(overrides: dict, out_root: str, depends: list[str]) -> str
     )
     with open(os.path.join(mod_dir, "settings-final-fixes.lua"), "w", encoding="utf-8", newline="\n") as f:
         f.write(lua)
+    ctrl = (
+        f"local overrides = {overrides_lua}\n"
+        "local function eq(a, b)\n"
+        "  if a == b then return true end\n"
+        '  if type(a) == "number" and type(b) == "number" then return math.abs(a - b) <= 1e-6 end\n'
+        '  if type(a) ~= "table" or type(b) ~= "table" then return false end\n'
+        "  for k, v in pairs(b) do if not eq(a[k], v) then return false end end\n"
+        "  return true\n"
+        "end\n"
+        "local function verify()\n"
+        "  for name, want in pairs(overrides) do\n"
+        "    local cur = settings.global[name]\n"
+        "    if cur ~= nil and not eq(cur.value, want) then\n"
+        '      error("agent-lab-settings: runtime-global setting \'" .. name .. "\' is persisted in the save as " ..\n'
+        '        tostring(cur.value) .. " (requested " .. tostring(want) .. "); Factorio only allows the owning mod " ..\n'
+        '        "to change persisted runtime settings on an existing save")\n'
+        "    end\n"
+        "    for _, p in pairs(game.players) do\n"
+        "      local pcur = p.mod_settings[name]\n"
+        "      if pcur ~= nil and not eq(pcur.value, want) then\n"
+        '        error("agent-lab-settings: runtime-per-user setting \'" .. name .. "\' is persisted in the save as " ..\n'
+        '          tostring(pcur.value) .. " (requested " .. tostring(want) .. ")")\n'
+        "      end\n"
+        "    end\n"
+        "  end\n"
+        "end\n"
+        "script.on_init(verify)\n"
+        "script.on_configuration_changed(verify)\n"
+    )
+    with open(os.path.join(mod_dir, "control.lua"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(ctrl)
     return mod_dir
 
 

@@ -19,6 +19,7 @@
 local harness = { passes = 0, fails = 0 }
 
 local steps = {}
+local pending_after = {}
 local waiters = {}
 local installed = false
 local finished = false
@@ -87,6 +88,15 @@ end
 
 local function run_steps(tick)
   if finished then return end
+  if #pending_after > 0 then
+    local queued = pending_after
+    pending_after = {}
+    for _, item in ipairs(queued) do
+      local target = tick + item.delay - 1
+      steps[target] = steps[target] or {}
+      table.insert(steps[target], item.fn)
+    end
+  end
   local due = steps[tick]
   if due then
     steps[tick] = nil
@@ -118,22 +128,28 @@ function harness.at(tick, fn)
   install()
 end
 
--- Run fn `delay` ticks after the current game.tick (must be called at runtime when game exists).
+-- Run fn `delay` ticks from now. At runtime schedules at game.tick + delay; at module scope (before game
+-- exists, e.g. in --test-save on a save at tick 100000) schedules relative to the first tick after load
+-- (delay = 1 runs on the first tick after load).
 function harness.after(delay, fn)
   assert(type(delay) == "number" and delay >= 1 and delay % 1 == 0, "harness.after: delay must be a whole number >= 1")
-  assert(game ~= nil, "harness.after: can only be called at runtime (inside a handler or t.at)")
-  harness.at(game.tick + delay, fn)
+  assert(type(fn) == "function", "harness.after: fn must be a function")
+  if game ~= nil then
+    harness.at(game.tick + delay, fn)
+  else
+    table.insert(pending_after, { delay = delay, fn = fn })
+    install()
+  end
 end
 
--- Poll cond() each tick for up to max_ticks. Records PASS `name` and invokes optional fn(val) as soon as cond()
--- returns truthy; records FAIL `name` if max_ticks elapses first (or cond errors).
+-- Poll cond() each tick for up to max_ticks attempts (starting on the next poll). Records PASS `name` and
+-- invokes optional fn(val) as soon as cond() returns truthy; records FAIL `name` if max_ticks elapses first.
 function harness.wait_until(name, cond, max_ticks, fn)
   assert(type(cond) == "function", "harness.wait_until: cond must be a function")
   assert(type(max_ticks) == "number" and max_ticks >= 1 and max_ticks % 1 == 0,
     "harness.wait_until: max_ticks must be a whole number >= 1")
   assert(fn == nil or type(fn) == "function", "harness.wait_until: fn must be a function or nil")
-  local deadline = game and (game.tick + max_ticks) or nil
-  table.insert(waiters, { name = name, cond = cond, max_ticks = max_ticks, deadline = deadline, fn = fn })
+  table.insert(waiters, { name = name, cond = cond, max_ticks = max_ticks, deadline = nil, fn = fn })
   install()
 end
 
