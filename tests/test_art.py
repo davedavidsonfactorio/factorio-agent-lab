@@ -114,4 +114,33 @@ def test_cycles_gpu_sprite_bounces_and_persistent_data(monkeypatch):
     assert scene.render.use_persistent_data is True
     assert scene.render.film_transparent is True
     assert scene.cycles.denoising_input_passes == "RGB_ALBEDO_NORMAL"
-    assert scene.cycles.max_bounces == 4 and scene.cycles.diffuse_bounces == 2 and scene.cycles.glossy_bounces == 2
+    assert scene.cycles.max_bounces == 8 and scene.cycles.diffuse_bounces == 2 and scene.cycles.glossy_bounces == 2
+    assert scene.cycles.transmission_bounces == 8 and scene.cycles.transparent_max_bounces == 8
+
+
+def test_cycles_gpu_explicit_cpu_prefer_empty(monkeypatch):
+    from types import SimpleNamespace
+
+    dev_gpu = SimpleNamespace(type="OPTIX", name="RTX", use=False)
+    dev_cpu = SimpleNamespace(type="CPU", name="CPU", use=True)
+    prefs = SimpleNamespace(compute_device_type="", devices=[dev_gpu, dev_cpu], get_devices=lambda: None)
+    fake_bpy = SimpleNamespace(
+        context=SimpleNamespace(preferences=SimpleNamespace(addons={"cycles": SimpleNamespace(preferences=prefs)}))
+    )
+    monkeypatch.setitem(sys.modules, "bpy", fake_bpy)
+    monkeypatch.delenv("LAB_CYCLES_DEVICE", raising=False)
+
+    scene = SimpleNamespace(
+        render=SimpleNamespace(engine="", film_transparent=False, use_persistent_data=False),
+        cycles=SimpleNamespace(
+            samples=0, use_adaptive_sampling=False, adaptive_threshold=0.0,
+            use_denoising=False, denoising_input_passes="", device="", denoiser="",
+            max_bounces=12, diffuse_bounces=4, glossy_bounces=4,
+            transmission_bounces=12, transparent_max_bounces=8, volume_bounces=0,
+        ),
+    )
+    # gpu=False in camera.setup passes prefer=(); must stay CPU even when OPTIX is available.
+    chosen = cycles_gpu.configure_cycles(scene, samples=32, prefer=(), persistent_data=True, sprite_bounces=True)
+    assert chosen == "CPU"
+    assert scene.cycles.device == "CPU"
+    assert dev_gpu.use is False

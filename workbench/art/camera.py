@@ -34,12 +34,14 @@ def setup(scene, tiles, px_per_tile, cfg=None, samples=96, gpu=True):
     import bpy
     from mathutils import Vector
     cfg = cfg or load()
-    if gpu:
-        import cycles_gpu as lab_gpu
-        backend = lab_gpu.configure_cycles(scene, samples=samples, persistent_data=True, sprite_bounces=True)
-    else:
-        import cycles_gpu as lab_gpu
-        backend = lab_gpu.configure_cycles(scene, samples=samples, prefer=(), persistent_data=True, sprite_bounces=True)
+    import cycles_gpu as lab_gpu
+    backend = lab_gpu.configure_cycles(
+        scene,
+        samples=samples,
+        prefer=None if gpu else (),
+        persistent_data=True,
+        sprite_bounces=True,
+    )
     print("cycles device:", backend)
     scene.render.film_transparent = True
     scene.render.resolution_x = scene.render.resolution_y = int(tiles * px_per_tile)

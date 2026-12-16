@@ -149,3 +149,64 @@ def test_runner_first_error_preserves_lua_traceback():
     assert "__factorio-agent-lab__/scenarios/demo/control.lua:42" in err
     assert "stack traceback:" in err
     assert "Goodbye" not in err
+
+    # Must stop before STDOUT_MARK even when error is the last line of the logfile section
+    log2 = "   1.000 Error ModManager.cpp:1: boom" + test_runner.STDOUT_MARK + "extra stdout"
+    err2 = test_runner._first_error(log2)
+    assert "boom" in err2 and "--- stdout ---" not in err2 and "extra stdout" not in err2
+
+
+def test_md_row_flattens_multiline_errors():
+    import lab
+
+    row = lab._md_row("demo", "FAIL", 0, 0, "-", "-", 2.0, "line1\nline2 | pipe")
+    assert "\n" not in row
+    assert "line1<br>line2 \\| pipe" in row
+
+
+def test_run_process_reraises_sigint_and_kills_child():
+    import signal
+    import sys
+    import threading
+    import time
+    import pytest
+    import test_runner
+
+    if os.name != "posix":
+        pytest.skip("POSIX signal delivery test")
+
+    def send_int():
+        time.sleep(0.15)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    t = threading.Thread(target=send_int, daemon=True)
+    t.start()
+    with pytest.raises(KeyboardInterrupt):
+        test_runner.run_process([sys.executable, "-c", "import time; time.sleep(10)"], timeout=5)
+    t.join(timeout=2)
+
+
+def test_luac_non_52_warns_once_and_still_checks_syntax(monkeypatch, tmp_path):
+    fake_luac = tmp_path / "luac"
+    fake_luac.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-v" ]; then echo "Lua 5.4.7  Copyright (C) Lua.org"; exit 0; fi\n'
+        'echo "luac: syntax error near end" >&2; exit 1\n'
+    )
+    fake_luac.chmod(0o755)
+    monkeypatch.setattr(validator, "_LUAC_CACHE", None)
+    monkeypatch.setattr(validator.shutil, "which", lambda name: str(fake_luac) if name == "luac" else None)
+
+    lua_a = tmp_path / "a.lua"
+    lua_b = tmp_path / "b.lua"
+    lua_a.write_text("local x =\n")
+    lua_b.write_text("local y =\n")
+    issues = []
+    validator.lint_lua(str(lua_a), "a.lua", issues)
+    validator.lint_lua(str(lua_b), "b.lua", issues)
+
+    warns = [i for i in issues if i.rule == "luac-version" and i.severity == "WARN"]
+    syntax_errs = [i for i in issues if i.rule == "lua-syntax" and i.severity == "ERROR"]
+    assert len(warns) == 1
+    assert "Lua 5.4.7" in warns[0].message
+    assert len(syntax_errs) == 2

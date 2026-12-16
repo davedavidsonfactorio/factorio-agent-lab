@@ -102,35 +102,60 @@ class Instance:
 _FACTORIO_TS = re.compile(r"^\s*\d+\.\d+\s+")
 
 
-def _kill_group(proc: subprocess.Popen, sig: int) -> None:
+def _kill_group(proc: subprocess.Popen, sig: int, hard: bool = False) -> None:
     if os.name == "posix":
         try:
             os.killpg(proc.pid, sig)
             return
+        except (OSError, ValueError):
+            pass
+        try:
+            proc.send_signal(sig)
+        except (OSError, ValueError):
+            pass
+        return
+    # Windows: SIGINT is unsupported by Popen.send_signal; map to CTRL_BREAK_EVENT / terminate / kill.
+    try:
+        if hard:
+            proc.kill()
+        elif sig == signal.SIGINT and hasattr(signal, "CTRL_BREAK_EVENT"):
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            proc.terminate()
+    except (OSError, ValueError):
+        try:
+            proc.kill()
         except OSError:
             pass
-    try:
-        proc.send_signal(sig)
-    except OSError:
-        pass
 
 
 def run_process(cmd: list[str], timeout: int | None = 600, env: dict | None = None) -> tuple[int, str]:
-    """Run a child command in its own process group (on POSIX) with escalating SIGINT/SIGTERM/SIGKILL forwarding."""
-    kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True, "env": env}
+    """Run a child command in its own process group with escalating SIGINT/SIGTERM/SIGKILL forwarding.
+
+    After reaping the child and restoring prior handlers, re-raises KeyboardInterrupt on SIGINT
+    and re-delivers SIGTERM so outer loops stop instead of starting the next run.
+    """
+    kwargs: dict = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True, "env": env}
     if os.name == "posix":
         kwargs["start_new_session"] = True
-    proc = subprocess.Popen(cmd, **kwargs)
+    elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+
+    proc: subprocess.Popen | None = None
     sig_count = [0]
+    received_sig = [0]
 
     def _forward(signum, _frame):
         sig_count[0] += 1
+        received_sig[0] = signum
+        if proc is None:
+            return
         if sig_count[0] == 1:
             _kill_group(proc, signum)
         elif sig_count[0] == 2:
             _kill_group(proc, signal.SIGTERM)
         else:
-            _kill_group(proc, signal.SIGKILL if os.name == "posix" else signal.SIGTERM)
+            _kill_group(proc, signal.SIGKILL if os.name == "posix" else signal.SIGTERM, hard=True)
 
     install_sigs = hasattr(signal, "SIGINT") and hasattr(signal, "SIGTERM")
     prev_int = signal.getsignal(signal.SIGINT) if install_sigs else None
@@ -141,23 +166,25 @@ def run_process(cmd: list[str], timeout: int | None = 600, env: dict | None = No
             signal.signal(signal.SIGTERM, _forward)
         except ValueError:  # non-main thread
             install_sigs = False
+
+    result: tuple[int, str] | None = None
     try:
-        try:
-            out, _ = proc.communicate(timeout=timeout if (timeout and timeout > 0) else None)
-            if sig_count[0] > 0:
-                return 130, (out or "") + "\nINTERRUPTED\n"
-            return proc.returncode, out or ""
-        except subprocess.TimeoutExpired:
-            _kill_group(proc, signal.SIGTERM)
+        if not received_sig[0]:
+            proc = subprocess.Popen(cmd, **kwargs)
             try:
-                out, _ = proc.communicate(timeout=5)
+                out, _ = proc.communicate(timeout=timeout if (timeout and timeout > 0) else None)
+                result = (proc.returncode, out or "")
             except subprocess.TimeoutExpired:
-                _kill_group(proc, signal.SIGKILL if os.name == "posix" else signal.SIGTERM)
-                out, _ = proc.communicate()
-            return -1, f"TIMEOUT after {timeout}s\n{out or ''}"
+                _kill_group(proc, signal.SIGTERM)
+                try:
+                    out, _ = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    _kill_group(proc, signal.SIGKILL if os.name == "posix" else signal.SIGTERM, hard=True)
+                    out, _ = proc.communicate()
+                result = (-1, f"TIMEOUT after {timeout}s\n{out or ''}")
     finally:
-        if proc.poll() is None:
-            _kill_group(proc, signal.SIGKILL if os.name == "posix" else signal.SIGTERM)
+        if proc is not None and proc.poll() is None:
+            _kill_group(proc, signal.SIGKILL if os.name == "posix" else signal.SIGTERM, hard=True)
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
@@ -166,16 +193,27 @@ def run_process(cmd: list[str], timeout: int | None = 600, env: dict | None = No
             signal.signal(signal.SIGINT, prev_int)
             signal.signal(signal.SIGTERM, prev_term)
 
+    if received_sig[0]:
+        if received_sig[0] == signal.SIGINT:
+            raise KeyboardInterrupt
+        if os.name == "posix":
+            os.kill(os.getpid(), received_sig[0])
+        raise SystemExit(128 + received_sig[0])
+
+    assert result is not None
+    return result
+
 
 def _first_error(log: str, max_follow: int = 6) -> str:
     """Return the first error line plus up to `max_follow` lines of Lua stack traceback."""
+    stdout_sep = STDOUT_MARK.strip()
     lines = log.splitlines()
     for i, ln in enumerate(lines):
         if _ERROR_LINE.search(ln):
             chunk = [ln.strip()]
             for nxt in lines[i + 1:i + 1 + max_follow]:
                 s_nxt = nxt.strip()
-                if not s_nxt:
+                if not s_nxt or s_nxt == stdout_sep:
                     break
                 if _FACTORIO_TS.match(nxt) and not _ERROR_LINE.search(nxt):
                     break

@@ -104,44 +104,56 @@ LUA_RULES = [
 ]
 
 
-_LUAC_CACHE: tuple[str | None, str | None] | None = None
+_LUAC_CACHE: tuple[str | None, bool, str | None] | None = None
 
 
-def _luac() -> str | None:
-    """Return a Lua 5.2 `luac` binary path, or None if only non-5.2 `luac` (or none) is installed."""
+def _luac_info() -> tuple[str | None, bool, str | None]:
+    """Return (luac_path, is_lua_52, warning_msg). Prefers luac5.2; falls back to generic luac with a warning."""
     global _LUAC_CACHE
     if _LUAC_CACHE is not None:
-        return _LUAC_CACHE[0]
+        return _LUAC_CACHE
     exe = shutil.which("luac5.2")
     if exe:
-        _LUAC_CACHE = (exe, None)
-        return exe
+        _LUAC_CACHE = (exe, True, None)
+        return _LUAC_CACHE
     generic = shutil.which("luac")
     if generic:
+        v0 = "unknown"
         try:
             r = subprocess.run([generic, "-v"], capture_output=True, text=True, timeout=5)
             ver = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
             v0 = ver[0] if ver else "unknown"
             if "Lua 5.2" in v0:
-                _LUAC_CACHE = (generic, None)
-                return generic
-            _LUAC_CACHE = (None, f"luac5.2 not installed (system luac is {v0}; install lua5.2 for full 5.2 compile checks)")
-            return None
+                _LUAC_CACHE = (generic, True, None)
+                return _LUAC_CACHE
         except (OSError, subprocess.SubprocessError):
             pass
-    _LUAC_CACHE = (None, None)
-    return None
+        _LUAC_CACHE = (
+            generic,
+            False,
+            f"luac5.2 not installed (using {v0} for syntax checks; install lua5.2 for exact Factorio 5.2 checks)",
+        )
+        return _LUAC_CACHE
+    _LUAC_CACHE = (None, False, "luac not installed; Lua syntax compilation checks skipped (install lua5.2)")
+    return _LUAC_CACHE
+
+
+def _luac() -> str | None:
+    return _luac_info()[0]
 
 
 def lint_lua(path: str, rel: str, issues: list[Issue]) -> None:
     raw = open(path, encoding="utf-8", errors="replace").read()
     raw_lines = raw.splitlines()
-    luac = _luac()
+    luac, is_52, warn = _luac_info()
+    if warn and not any(i.rule == "luac-version" for i in issues):
+        issues.append(Issue("WARN", "luac-version", "toolchain", 0, warn))
     if luac:
         p = subprocess.run([luac, "-p", path], capture_output=True, text=True)
         if p.returncode != 0:
             err = ((p.stderr or p.stdout).strip().splitlines() or ["syntax error"])[0]
-            issues.append(Issue("ERROR", "lua-syntax", rel, 0, err))
+            if not (not is_52 and "const variable" in err):  # Lua 5.5-only complaint about valid 5.2
+                issues.append(Issue("ERROR", "lua-syntax", rel, 0, err))
     for i, line in enumerate(strip_lua(raw).splitlines(), 1):
         raw_line = raw_lines[i - 1] if i <= len(raw_lines) else ""
         for rule, pat, msg in LUA_RULES:
@@ -316,8 +328,14 @@ def lint_host_mod() -> list[Issue]:
 
 def lint_all(slugs: list[str] | None = None) -> list[Issue]:
     issues = lint_host_mod()
+    seen_luac_warn = any(i.rule == "luac-version" for i in issues)
     for slug in slugs if slugs is not None else list_scenarios(include_template=True):
-        issues += lint_scenario(os.path.join(SCENARIOS, slug), slug)
+        for item in lint_scenario(os.path.join(SCENARIOS, slug), slug):
+            if item.rule == "luac-version":
+                if seen_luac_warn:
+                    continue
+                seen_luac_warn = True
+            issues.append(item)
     return issues
 
 

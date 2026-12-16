@@ -122,7 +122,8 @@ def cmd_build(a) -> int:
 
 
 def _md_row(*cells) -> str:
-    return "| " + " | ".join(str(c) for c in cells) + " |"
+    clean = [str(c).replace("|", "\\|").replace("\r\n", "<br>").replace("\n", "<br>") for c in cells]
+    return "| " + " | ".join(clean) + " |"
 
 
 def cmd_test(a) -> int:

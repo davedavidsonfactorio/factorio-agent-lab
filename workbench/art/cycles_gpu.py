@@ -37,8 +37,8 @@ def configure_cycles(
     """Configure `scene` for fast Cycles rendering. Returns chosen backend name (e.g. 'OPTIX', 'CUDA', 'CPU').
 
     - `persistent_data=True`: keeps BVH & textures in VRAM across multi-frame / multi-direction renders.
-    - `sprite_bounces=True`: trims ray bounces to Factorio-optimal limits (4 max / 2 diffuse / 2 glossy)
-      and enables transparent film for 2x-3x faster sprite sheet renders.
+    - `sprite_bounces=True`: enables transparent film and trims diffuse/glossy bounces (2/2) while keeping
+      max/transmission/transparent bounces at 8 so glass and stacked alpha layers render accurately.
     """
     import bpy
 
@@ -58,18 +58,23 @@ def configure_cycles(
 
     if sprite_bounces:
         scene.render.film_transparent = True
-        scene.cycles.max_bounces = 4
+        scene.cycles.max_bounces = 8
         scene.cycles.diffuse_bounces = 2
         scene.cycles.glossy_bounces = 2
-        scene.cycles.transmission_bounces = 2
-        scene.cycles.transparent_max_bounces = 4
+        scene.cycles.transmission_bounces = 8
+        scene.cycles.transparent_max_bounces = 8
         scene.cycles.volume_bounces = 0
 
     prefs = bpy.context.preferences.addons["cycles"].preferences
     forced = os.environ.get("LAB_CYCLES_DEVICE", "").upper()
-    backends = prefer or ((forced,) if forced and forced != "CPU" else preferred_backends())
     if forced == "CPU":
-        backends = ()
+        backends: Tuple[str, ...] = ()
+    elif prefer is not None:
+        backends = prefer
+    elif forced:
+        backends = (forced,)
+    else:
+        backends = preferred_backends()
 
     for backend in backends:
         try:

@@ -39,8 +39,9 @@ It runs `blender -b -P art/<thing>.py -- <out_dir> [--quick]`, which writes `idl
 
 `workbench/art/cycles_gpu.py` picks OptiX, then CUDA, HIP, oneAPI on Linux/Windows and Metal on macOS, with only
 GPU devices enabled; otherwise CPU. `camera.setup()` enables `persistent_data=True` (keeps BVH/textures in VRAM
-across animation frames), `RGB_ALBEDO_NORMAL` denoising, and trimmed sprite ray bounces (`max_bounces = 4`) for
-2x-3x faster multi-frame renders. The render log prints `cycles device: <name>`. Force one with
+across animation frames), `RGB_ALBEDO_NORMAL` denoising, and trimmed diffuse/glossy bounces (`diffuse_bounces = 2`,
+`glossy_bounces = 2`, keeping `max_bounces = 8`, `transmission_bounces = 8`, `transparent_max_bounces = 8` for
+glass/alpha). The render log prints `cycles device: <name>` and elapsed time. Force one with
 `LAB_CYCLES_DEVICE=CPU` (or `OPTIX`, `CUDA`, ...).
 
 ## Wiring into prototypes
