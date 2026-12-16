@@ -275,8 +275,11 @@ def cmd_package(a) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] and argv[0].startswith("--factorio="):
+        argv = ["--factorio", argv[0].split("=", 1)[1]] + argv[1:]
     if argv[:1] == ["--factorio"] and len(argv) >= 3 and argv[2] in ("api", "pack"):
         os.environ["FACTORIO_BIN"] = argv[1]
+        os.environ.pop("FACTORIO_ROOT", None)  # an explicit binary wins over an inherited root
         argv = argv[2:]
     if argv[:1] == ["api"]:
         import api

@@ -102,6 +102,19 @@ local okt = pcall(guard.load, "demo", function()
 end, rt)
 check("tampering with guard table does not bypass", not okt)
 
+local rf = raw()
+local okf = pcall(guard.load, "demo", function()
+  guard.FORBIDDEN_TYPES.technology = nil
+  rf.technology = { ["demo-tech"] = { type = "technology", name = "demo-tech" } }
+end, rf)
+check("clearing FORBIDDEN_TYPES does not bypass", not okf)
+local rm = raw()
+local okm = pcall(guard.load, "demo", function()
+  guard.MOD_PATH = "__no-such-mod__/"
+  rm.item["demo-z"] = { type = "item", name = "demo-z", icon = "__factorio-agent-lab__/scenarios/other/i.png" }
+end, rm)
+check("changing MOD_PATH does not bypass", not okm)
+
 local ok, err = pcall(guard.load, "demo", function() end, raw())
 check("load passes when nothing changes", ok)
 local r = raw()

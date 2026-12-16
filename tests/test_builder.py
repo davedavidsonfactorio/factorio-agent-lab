@@ -94,15 +94,19 @@ def test_test_stages_whole_anthology(tmp_path, monkeypatch):
     assert seen.get("slugs") is None and seen.get("include_test_assets") is True
 
 
-def test_lab_forwards_global_factorio_flag(monkeypatch, capsys):
-    import lab
-    monkeypatch.delenv("FACTORIO_BIN", raising=False)
-    monkeypatch.setenv("FACTORIO_ROOT", "/nonexistent-factorio")
-    rc = lab.main(["--factorio", "/nonexistent/factorio", "api", "class", "LuaEntity"])
-    assert rc != 0
+def test_lab_forwards_global_factorio_flag(monkeypatch, tmp_path, capsys):
     import os
-    assert os.environ["FACTORIO_BIN"] == "/nonexistent/factorio"
-    assert "not found" in capsys.readouterr().err
+    import lab
+    fake = tmp_path / "fx" / "bin" / "x64" / "factorio"
+    fake.parent.mkdir(parents=True)
+    fake.write_text("")
+    monkeypatch.setenv("FACTORIO_BIN", "placeholder")  # monkeypatch restores both after lab.main rewrites them
+    monkeypatch.setenv("FACTORIO_ROOT", "/stale-root-must-be-ignored")
+    rc = lab.main(["--factorio", str(fake), "api", "class", "LuaEntity"])
+    assert rc != 0
+    err = capsys.readouterr().err
+    assert str(tmp_path / "fx") in err and "stale-root" not in err, err
+    assert os.environ["FACTORIO_BIN"] == str(fake)
 
 
 def test_instance_keeps_dlc_when_asked(tmp_path):

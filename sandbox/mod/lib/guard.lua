@@ -12,9 +12,10 @@
 
 local guard = {}
 
-guard.MOD_PATH = "__factorio-agent-lab__/"
+local MOD_PATH = "__factorio-agent-lab__/"
+guard.MOD_PATH = MOD_PATH -- informational copy; the checks use the local
 
-guard.FORBIDDEN_TYPES = {
+local FORBIDDEN_TYPES = {
   ["technology"] = true,
   ["map-gen-presets"] = true,
   ["map-settings"] = true,
@@ -35,6 +36,9 @@ guard.FORBIDDEN_TYPES = {
   ["ambient-sound"] = true,
   ["item-group"] = true,
 }
+-- informational copy for tools and tests; the checks read the local table
+guard.FORBIDDEN_TYPES = {}
+for k, v in pairs(FORBIDDEN_TYPES) do guard.FORBIDDEN_TYPES[k] = v end
 
 local function key_less(a, b)
   local ta, tb = type(a), type(b)
@@ -116,7 +120,7 @@ guard.extend = extend
 local function collect_paths(v, out, seen)
   local t = type(v)
   if t == "string" then
-    if string.find(v, guard.MOD_PATH, 1, true) then out[#out + 1] = v end
+    if string.find(v, MOD_PATH, 1, true) then out[#out + 1] = v end
   elseif t == "table" and not seen[v] then
     seen[v] = true
     for k, x in pairs(v) do
@@ -135,7 +139,7 @@ end
 local function check(slug, before, raw)
   local problems = {}
   local prefix = slug .. "-"
-  local own_dir = guard.MOD_PATH .. "scenarios/" .. slug .. "/"
+  local own_dir = MOD_PATH .. "scenarios/" .. slug .. "/"
 
   for ptype, names in pairs(before) do
     local now = raw[ptype]
@@ -158,7 +162,7 @@ local function check(slug, before, raw)
           if type(name) ~= "string" or string.sub(name, 1, #prefix) ~= prefix then
             problems[#problems + 1] = "new prototype " .. id .. " must be named '" .. prefix .. "*'"
           end
-          if guard.FORBIDDEN_TYPES[ptype] then
+          if FORBIDDEN_TYPES[ptype] then
             problems[#problems + 1] = "new prototype " .. id .. " has a type scenarios may not add"
           end
           if type(proto) == "table" then
