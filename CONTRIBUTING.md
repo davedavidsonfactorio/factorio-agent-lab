@@ -54,12 +54,10 @@ Rules of thumb:
 
 Good first changes (comment on or open an issue before you start, so two people do not build the same one):
 
-- `lab mod test --settings FILE`: pass mod settings into a test run (write them into the instance).
-- `lab mod test --added-later`: create the map without your mod, then enable it, to test migrations and
-  adding the mod to an existing save.
-- A reusable GitHub Action wrapping the headless download, cache and `lab mod check/test/bench`.
-- `lab mod bench --save FILE`: benchmark a save made in the game instead of a fresh map.
-- A `lab api` mode that prints the prototype fields an existing data.raw entry sets, for diffing against vanilla.
+- `lab mod preview <dir>`: wrap `--generate-map-preview` and `--report-quantities` so mapgen/planet mods can inspect generated maps headlessly.
+- `lab mod check --locale`: use `--dump-prototype-locale` to warn when a mod's entities, items or recipes have missing locale strings.
+- `lab mod bench --verbose`: parse `--benchmark-verbose` timings (scriptUpdate vs entityUpdate) so agents see where UPS went when a budget fails.
+- `pyproject.toml` / `pipx install` packaging while keeping `skills/` discoverable for agents.
 - Windows: run the test suite there and fix what breaks (symlinks fall back to copies; paths untested).
 
 ### The sandbox host mod

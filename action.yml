@@ -1,0 +1,188 @@
+name: Factorio Agent Lab
+description: Check, test, and benchmark a Factorio 2.1 mod in a throwaway headless Factorio instance.
+branding:
+  icon: check-circle
+  color: orange
+
+inputs:
+  mod-path:
+    description: Path to the mod folder (containing info.json)
+    required: false
+    default: "."
+  with-mods:
+    description: Extra mod folders to enable alongside (whitespace- or newline-separated)
+    required: false
+    default: ""
+  factorio-version:
+    description: Factorio Linux headless version to download and cache (base game only)
+    required: false
+    default: "2.1.25"
+  check:
+    description: Run `lab mod check` (static lint, headless data-stage load, sprite specs, unused data)
+    required: false
+    default: "true"
+  test:
+    description: Run `lab mod test` (in-engine test scenarios and migration/save tests)
+    required: false
+    default: "true"
+  added-later:
+    description: Also run `lab mod test --added-later` (migration smoke check on a vanilla save)
+    required: false
+    default: "false"
+  bench:
+    description: Run `lab mod bench` (automatically enabled when budget-ms is set)
+    required: false
+    default: "false"
+  ticks:
+    description: Max ticks per test (omit to use test.json or 3600)
+    required: false
+    default: ""
+  only:
+    description: Space-separated test names to run (--only)
+    required: false
+    default: ""
+  settings:
+    description: Path to a JSON file of mod setting overrides (--settings)
+    required: false
+    default: ""
+  budget-ms:
+    description: Fail when UPS delta over vanilla exceeds this many ms/tick (enables bench)
+    required: false
+    default: ""
+  bench-ticks:
+    description: Ticks per benchmark run
+    required: false
+    default: "600"
+  bench-runs:
+    description: Alternating vanilla/mod rounds for bench
+    required: false
+    default: "3"
+  summary:
+    description: Append markdown test/bench tables to $GITHUB_STEP_SUMMARY
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.12"
+
+    - name: Install Python dependencies and Lua 5.2
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        python3 -m pip install -q -r "$ACTION_PATH/requirements.txt"
+        if ! command -v luac5.2 >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+          sudo apt-get update -q && sudo apt-get install -y -q lua5.2
+        fi
+
+    - name: Cache Factorio headless
+      id: cache
+      uses: actions/cache@v6
+      with:
+        path: ~/factorio
+        key: factorio-headless-${{ inputs.factorio-version }}
+
+    - name: Download Factorio headless (free, base game only)
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        FACTORIO_VERSION: ${{ inputs.factorio-version }}
+      run: |
+        if [ ! -x "$HOME/factorio/bin/x64/factorio" ]; then
+          if ! [[ "$FACTORIO_VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+|stable)$ ]]; then
+            echo "::error::Invalid factorio-version: $FACTORIO_VERSION"
+            exit 2
+          fi
+          curl -fsSL --retry 3 -o /tmp/factorio.tar.xz \
+            "https://factorio.com/get-download/${FACTORIO_VERSION}/headless/linux64"
+          tar -xJf /tmp/factorio.tar.xz -C "$HOME"
+          rm -f /tmp/factorio.tar.xz
+        fi
+
+    - name: Run Factorio Agent Lab
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        FACTORIO_BIN: ${{ env.FACTORIO_BIN }}
+        IN_MOD_PATH: ${{ inputs.mod-path }}
+        IN_WITH_MODS: ${{ inputs.with-mods }}
+        IN_CHECK: ${{ inputs.check }}
+        IN_TEST: ${{ inputs.test }}
+        IN_ADDED_LATER: ${{ inputs.added-later }}
+        IN_BENCH: ${{ inputs.bench }}
+        IN_TICKS: ${{ inputs.ticks }}
+        IN_ONLY: ${{ inputs.only }}
+        IN_SETTINGS: ${{ inputs.settings }}
+        IN_BUDGET_MS: ${{ inputs.budget-ms }}
+        IN_BENCH_TICKS: ${{ inputs.bench-ticks }}
+        IN_BENCH_RUNS: ${{ inputs.bench-runs }}
+        IN_SUMMARY: ${{ inputs.summary }}
+      run: |
+        set -euo pipefail
+        if [ -z "${FACTORIO_BIN:-}" ]; then
+          export FACTORIO_BIN="$HOME/factorio/bin/x64/factorio"
+        fi
+        "$FACTORIO_BIN" --version | head -1
+
+        LAB="$ACTION_PATH/bin/lab"
+        COMMON_ARGS=()
+        if [ -n "$IN_WITH_MODS" ]; then
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            [ -z "$line" ] && continue
+            if [ -e "$line" ]; then
+              COMMON_ARGS+=(--with "$line")
+            else
+              read -r -a PARTS <<< "$line"
+              for m in "${PARTS[@]}"; do
+                [ -n "$m" ] && COMMON_ARGS+=(--with "$m")
+              done
+            fi
+          done <<< "$IN_WITH_MODS"
+        fi
+        if [ -n "$IN_SETTINGS" ]; then
+          COMMON_ARGS+=(--settings "$IN_SETTINGS")
+        fi
+
+        SUMMARY_ARGS=()
+        if [ "$IN_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          SUMMARY_ARGS+=(--summary "$GITHUB_STEP_SUMMARY")
+        fi
+
+        if [ "$IN_CHECK" = "true" ]; then
+          "$LAB" mod check "$IN_MOD_PATH" "${COMMON_ARGS[@]}"
+        fi
+
+        if [ "$IN_TEST" = "true" ]; then
+          TEST_ARGS=("${COMMON_ARGS[@]}" "${SUMMARY_ARGS[@]}")
+          if [ -n "$IN_TICKS" ]; then
+            TEST_ARGS+=(--ticks "$IN_TICKS")
+          fi
+          if [ -n "$IN_ONLY" ]; then
+            read -r -a ONLY_LIST <<< "$IN_ONLY"
+            TEST_ARGS+=(--only "${ONLY_LIST[@]}")
+          fi
+          "$LAB" mod test "$IN_MOD_PATH" "${TEST_ARGS[@]}"
+        fi
+
+        if [ "$IN_ADDED_LATER" = "true" ]; then
+          LATER_ARGS=("${COMMON_ARGS[@]}" "${SUMMARY_ARGS[@]}" --added-later)
+          if [ -n "$IN_TICKS" ]; then
+            LATER_ARGS+=(--ticks "$IN_TICKS")
+          fi
+          "$LAB" mod test "$IN_MOD_PATH" "${LATER_ARGS[@]}"
+        fi
+
+        if [ "$IN_BENCH" = "true" ] || [ -n "$IN_BUDGET_MS" ]; then
+          BENCH_ARGS=("${COMMON_ARGS[@]}" "${SUMMARY_ARGS[@]}" --ticks "$IN_BENCH_TICKS" --runs "$IN_BENCH_RUNS")
+          if [ -n "$IN_BUDGET_MS" ]; then
+            BENCH_ARGS+=(--budget-ms "$IN_BUDGET_MS")
+          fi
+          "$LAB" mod bench "$IN_MOD_PATH" "${BENCH_ARGS[@]}"
+        fi

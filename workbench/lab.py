@@ -3,9 +3,10 @@
 
 Your own mod (any folder with an info.json):
   python3 workbench/lab.py mod new <dir> [--name N] [--title T]
-  python3 workbench/lab.py mod check <dir> [--with DIR ...] [--space-age]
-  python3 workbench/lab.py mod test <dir> [--tests DIR] [--with DIR ...] [--space-age] [--ticks N]
-  python3 workbench/lab.py mod bench <dir> [--with DIR ...] [--budget-ms X] [--ticks N] [--runs R]
+  python3 workbench/lab.py mod check <dir> [--with DIR ...] [--space-age] [--settings FILE] [--setting K=V]
+  python3 workbench/lab.py mod inspect <dir> [type/name] [--diff vanilla|BASE] [--filter PAT] [--json]
+  python3 workbench/lab.py mod test <dir> [--tests DIR] [--with DIR ...] [--added-later] [--save FILE] [--settings FILE]
+  python3 workbench/lab.py mod bench <dir> [--save FILE] [--no-baseline] [--budget-ms X] [--ticks N] [--runs R]
   python3 workbench/lab.py mod render <dir> <art/script.py> [--name N] [--footprint 2x2] [--quick]
   python3 workbench/lab.py mod agents          (the AGENTS.md block for your mod: lab mod agents >> AGENTS.md)
 
@@ -45,7 +46,7 @@ import common  # noqa: E402
 import mod_builder  # noqa: E402
 import validator  # noqa: E402
 
-CORE_TRIGGERS = ("workbench/", "sandbox/mod/", ".github/workflows/", "tests/", "examples/", "bin/")
+CORE_TRIGGERS = ("workbench/", "sandbox/mod/", ".github/workflows/", "tests/", "examples/", "bin/", "action.yml")
 
 
 def _print_issues(issues) -> int:
@@ -375,6 +376,25 @@ def _disabled(a) -> list[str] | None:
     return [] if a.space_age else None
 
 
+def _settings_from(a) -> dict | None:
+    import own_mod
+
+    try:
+        return own_mod.parse_settings(getattr(a, "settings", None), getattr(a, "setting", None))
+    except ValueError as e:
+        print(f"mod: {e}")
+        return None
+
+
+def _apply_settings(mods: dict[str, str], overrides: dict, work_dir: str) -> dict[str, str]:
+    import own_mod
+
+    if not overrides:
+        return mods
+    smod = own_mod.make_settings_mod(overrides, work_dir, list(mods))
+    return {**mods, common.SETTINGS_MOD_NAME: smod}
+
+
 def cmd_mod_new(a) -> int:
     import own_mod
 
@@ -409,20 +429,147 @@ def cmd_mod_check(a) -> int:
     mods = _mods_from(a)
     if mods is None:
         return 2
+    overrides = _settings_from(a)
+    if overrides is None:
+        return 2
     issues = []
     for d in mods.values():
         issues += validator.lint_mod(d)
-    load = test_runner.load_data_stage(mods, a.factorio, disabled=_disabled(a))
+    work = tempfile.mkdtemp(prefix="lab-check-")
+    try:
+        load_mods = _apply_settings(mods, overrides, work)
+        load = test_runner.load_data_stage(load_mods, a.factorio, disabled=_disabled(a))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     if not load.ok:
         _print_issues(issues)
         print(f"FAIL data stage: {', '.join(mods)} did not load: {load.reason}\n{load.tail(30)}")
         return 1
     for name, d in mods.items():
         issues += validator.check_sprite_specs(load.dump, d, name)
+    issues += validator.check_unused_prototype_data(load.log)
     rc = _print_issues(issues)
     if rc == 0:
         print(f"check: {', '.join(mods)} load(s) in headless Factorio; sprite specs match their PNGs")
     return rc
+
+
+def _fmt_val(v, limit: int = 120) -> str:
+    s = json.dumps(v, ensure_ascii=False, sort_keys=True)
+    return s if len(s) <= limit else s[:limit - 3] + "..."
+
+
+def cmd_mod_inspect(a) -> int:
+    import own_mod
+    import test_runner
+
+    mods = _mods_from(a)
+    if mods is None:
+        return 2
+    overrides = _settings_from(a)
+    if overrides is None:
+        return 2
+    work = tempfile.mkdtemp(prefix="lab-inspect-")
+    try:
+        load_mods = _apply_settings(mods, overrides, work)
+        mod_load = test_runner.load_data_stage(load_mods, a.factorio, disabled=_disabled(a), check_unused=False)
+        if not mod_load.ok:
+            print(f"FAIL data stage: {', '.join(mods)} did not load: {mod_load.reason}\n{mod_load.tail(30)}")
+            return 1
+
+        need_vanilla = (a.target is None) or (a.diff == "vanilla")
+        base_dump = None
+        if need_vanilla:
+            base_load = test_runner.load_data_stage({}, a.factorio, disabled=_disabled(a), check_unused=False)
+            if not base_load.ok:
+                print(f"FAIL vanilla data stage: {base_load.reason}\n{base_load.tail(30)}")
+                return 1
+            base_dump = base_load.dump
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    pat = None
+    if a.filter:
+        try:
+            pat = re.compile(a.filter, re.I)
+        except re.error as e:
+            print(f"inspect: invalid --filter regex: {e}")
+            return 2
+
+    if a.target is None:
+        summary = own_mod.diff_dumps(base_dump, mod_load.dump)
+        if pat:
+            summary = {
+                "added": [k for k in summary["added"] if pat.search(k)],
+                "removed": [k for k in summary["removed"] if pat.search(k)],
+                "modified": {k: v for k, v in summary["modified"].items() if pat.search(k)},
+            }
+        if a.json_out:
+            print(json.dumps(summary, indent=2))
+            return 0
+        print(f"prototypes ({', '.join(mods)} vs vanilla): "
+              f"{len(summary['added'])} added, {len(summary['modified'])} modified, {len(summary['removed'])} removed")
+        for k in summary["added"]:
+            print(f"  + {k}")
+        for k, keys in summary["modified"].items():
+            print(f"  ~ {k} ({', '.join(keys[:8])}{', ...' if len(keys) > 8 else ''})")
+        for k in summary["removed"]:
+            print(f"  - {k}")
+        return 0
+
+    key, proto, ambig = own_mod.resolve_prototype(mod_load.dump, a.target)
+    if ambig:
+        print(f"inspect: '{a.target}' matches multiple prototypes: {', '.join(ambig)} (use type/name)")
+        return 2
+    if proto is None:
+        print(f"inspect: prototype '{a.target}' not found in data.raw")
+        return 1
+
+    if a.diff:
+        if a.diff == "vanilla":
+            bkey, bproto, _ = own_mod.resolve_prototype(base_dump, key)
+            if bproto is None:
+                print(f"inspect: '{key}' does not exist in vanilla data.raw")
+                return 1
+        else:
+            ref = a.diff if "/" in a.diff else f"{key.split('/', 1)[0]}/{a.diff}"
+            bkey, bproto, bambig = own_mod.resolve_prototype(mod_load.dump, ref)
+            if bambig:
+                print(f"inspect: '{a.diff}' matches multiple prototypes: {', '.join(bambig)} (use type/name)")
+                return 2
+            if bproto is None:
+                print(f"inspect: diff base '{ref}' not found in data.raw")
+                return 1
+        changes = own_mod.diff_prototypes(proto, bproto)
+        if pat:
+            changes = [c for c in changes if pat.search(c[1])]
+        if a.json_out:
+            out = {"target": key, "base": f"vanilla:{bkey}" if a.diff == "vanilla" else bkey,
+                   "added": {p: nv for op, p, _, nv in changes if op == "+"},
+                   "removed": {p: ov for op, p, ov, _ in changes if op == "-"},
+                   "changed": {p: {"from": ov, "to": nv} for op, p, ov, nv in changes if op == "~"}}
+            print(json.dumps(out, indent=2))
+            return 0
+        base_label = f"vanilla {bkey}" if a.diff == "vanilla" else bkey
+        print(f"diff {key} vs {base_label} ({len(changes)} change(s)):")
+        for op, path, ov, nv in changes:
+            if op == "+":
+                print(f"  + {path} = {_fmt_val(nv)}")
+            elif op == "-":
+                print(f"  - {path} = {_fmt_val(ov)}")
+            else:
+                print(f"  ~ {path}: {_fmt_val(ov)} -> {_fmt_val(nv)}")
+        return 0
+
+    shown = proto
+    if pat:
+        shown = {k: v for k, v in proto.items() if pat.search(k)}
+    if a.json_out:
+        print(json.dumps(shown, indent=2))
+    else:
+        print(f"# {key}")
+        print(json.dumps(shown, indent=2))
+    return 0
 
 
 def cmd_mod_test(a) -> int:
@@ -432,35 +579,112 @@ def cmd_mod_test(a) -> int:
     mods = _mods_from(a)
     if mods is None:
         return 2
+    cli_settings = _settings_from(a)
+    if cli_settings is None:
+        return 2
+    if a.save and not os.path.isfile(a.save):
+        print(f"mod test: save file not found: {a.save}")
+        return 2
     tests_dir = own_mod.tests_dir_for(a.dir, a.tests)
     if a.tests and not os.path.isdir(a.tests):
         print(f"mod test: no such tests folder: {a.tests}")
         return 2
     # Only the mod under test: --with mods are enabled alongside, their own tests are theirs to run.
     main_name, main_dir = next(iter(mods.items()))
-    runs = [(main_name, main_dir, slug) for slug in own_mod.shipped_tests(main_dir)]
-    extra = own_mod.extra_tests(tests_dir)
+    # Each entry: (kind, owner, dir_or_test_dir, slug, cfg)
+    # kind == "scenario": owner is main_name or TESTS_MOD_NAME, dir is mod_dir
+    # kind == "save": dir is test_dir (or None for built-in --added-later smoke test)
+    runs: list[tuple[str, str, str | None, str, dict]] = []
+    try:
+        for slug in own_mod.shipped_tests(main_dir):
+            cfg = own_mod.load_test_config(os.path.join(main_dir, "scenarios", slug))
+            runs.append(("scenario", main_name, main_dir, slug, cfg))
+        extra = own_mod.extra_tests(tests_dir)
+        scenario_extra: list[tuple[str, dict]] = []
+        save_extra: list[tuple[str, str, dict]] = []
+        for slug in extra:
+            tpath = os.path.join(tests_dir, slug)
+            cfg = own_mod.load_test_config(tpath)
+            if own_mod.is_save_test(tpath):
+                save_extra.append((slug, tpath, cfg))
+            else:
+                scenario_extra.append((slug, cfg))
+    except ValueError as e:
+        print(f"mod test: {e}")
+        return 2
+
     work = tempfile.mkdtemp(prefix="lab-tests-")
     try:
-        if extra:
-            tmod = own_mod.make_tests_mod(tests_dir, work, list(mods), extra)
-            runs += [(common.TESTS_MOD_NAME, tmod, slug) for slug in extra]
+        if scenario_extra:
+            tmod = own_mod.make_tests_mod(tests_dir, work, list(mods), [s for s, _ in scenario_extra])
+            for slug, cfg in scenario_extra:
+                runs.append(("scenario", common.TESTS_MOD_NAME, tmod, slug, cfg))
+        for slug, tpath, cfg in save_extra:
+            runs.append(("save", common.TESTS_MOD_NAME, tpath, slug, cfg))
+
         if a.only:
-            unknown = sorted(set(a.only) - {r[2] for r in runs})
+            unknown = sorted(set(a.only) - {r[3] for r in runs})
             if unknown:
-                have = ", ".join(sorted({r[2] for r in runs})) or "none"
+                have = ", ".join(sorted({r[3] for r in runs})) or "none"
                 print(f"mod test: no test scenario named {', '.join(unknown)}; have: {have}")
                 return 2
-            runs = [r for r in runs if r[2] in a.only]
+            runs = [r for r in runs if r[3] in a.only]
+
+        if a.added_later or a.save:
+            save_runs = [r for r in runs if r[0] == "save"]
+            if a.only:
+                # Explicit --only with --added-later / --save runs the selected tests against the save.
+                runs = [
+                    ("save", common.TESTS_MOD_NAME,
+                     r[2] if r[0] == "save" else os.path.join(tests_dir if r[1] == common.TESTS_MOD_NAME else os.path.join(main_dir, "scenarios"), r[3]),
+                     r[3], {**r[4], "mode": "save" if a.save else "added-later"})
+                    for r in runs
+                ]
+            elif save_runs:
+                runs = [
+                    (r[0], r[1], r[2], r[3], {**r[4], "mode": "save" if a.save else r[4].get("mode", "added-later")})
+                    for r in save_runs
+                ]
+            else:
+                runs = [("save", common.TESTS_MOD_NAME, None, "added-later" if a.added_later else "save-smoke",
+                         {"mode": "save" if a.save else "added-later"})]
+
         if not runs:
             print(f"mod test: no test scenarios found. Add {os.path.join(a.dir, own_mod.TESTS_DIR)}/<name>/"
                   "{control.lua,test.lua} (lab mod new shows the shape) or scenarios/<name>/test.lua")
             return 1
+
         rows, failed = [], 0
-        for owner, d, slug in runs:
-            others = {n: p for n, p in mods.items() if n != owner}
-            r = test_runner.test_scenario(d, slug, a.ticks, a.factorio, keep=a.keep, mod_name=owner,
-                                          extra_mods=others, disabled=_disabled(a))
+        for idx, (kind, owner, d, slug, cfg) in enumerate(runs):
+            merged_settings = {**(cfg.get("settings") or {}), **cli_settings}
+            run_ticks = a.ticks if a.ticks is not None else cfg.get("ticks", 3600)
+            sub_work = os.path.join(work, f"run-{idx}")
+            os.makedirs(sub_work, exist_ok=True)
+            if kind == "save":
+                mode = cfg.get("mode", "added-later")
+                save_file = a.save
+                if not save_file and mode == "save":
+                    rel_save = cfg.get("save", "")
+                    save_file = rel_save if os.path.isabs(rel_save) else os.path.join(d or a.dir, rel_save)
+                    if not os.path.isfile(save_file):
+                        print(f"mod test: {slug}: save file not found: {save_file}")
+                        return 2
+                smod = own_mod.make_save_test_mod(sub_work, list(mods), test_dir=d, builtin_mod_name=main_name)
+                run_mods = _apply_settings({**mods, common.TESTS_MOD_NAME: smod}, merged_settings, sub_work)
+                later = list(run_mods) if (mode == "added-later" and not save_file) else None
+                r = test_runner.test_save(
+                    run_mods, save=save_file, ticks=run_ticks, factorio=a.factorio, keep=a.keep,
+                    disabled=_disabled(a), added_later=later,
+                    seed=cfg.get("seed", test_runner.BENCH_SEED),
+                    map_gen_settings=cfg.get("map_gen_settings"),
+                )
+            else:
+                others = {n: p for n, p in mods.items() if n != owner}
+                if merged_settings:
+                    smod = own_mod.make_settings_mod(merged_settings, sub_work, list(mods))
+                    others = {**others, common.SETTINGS_MOD_NAME: smod}
+                r = test_runner.test_scenario(d, slug, run_ticks, a.factorio, keep=a.keep, mod_name=owner,
+                                              extra_mods=others, disabled=_disabled(a))
             status = "PASS" if r.ok else "FAIL"
             failed += not r.ok
             label = slug if owner == common.TESTS_MOD_NAME else f"{owner}/{slug}"
@@ -487,21 +711,46 @@ def cmd_mod_bench(a) -> int:
     mods = _mods_from(a)
     if mods is None:
         return 2
+    overrides = _settings_from(a)
+    if overrides is None:
+        return 2
+    if a.save and not os.path.isfile(a.save):
+        print(f"mod bench: save file not found: {a.save}")
+        return 2
     if a.seed is None:
         a.seed = test_runner.BENCH_SEED
-    r = test_runner.benchmark_mod(mods, a.ticks, a.runs, a.factorio, disabled=_disabled(a), seed=a.seed)
+    baseline = not a.no_baseline
+    work = tempfile.mkdtemp(prefix="lab-bench-")
+    try:
+        bench_mods = _apply_settings(mods, overrides, work)
+        kwargs = {"disabled": _disabled(a), "seed": a.seed}
+        if a.save is not None:
+            kwargs["save"] = a.save
+        if not baseline:
+            kwargs["baseline"] = False
+        r = test_runner.benchmark_mod(bench_mods, a.ticks, a.runs, a.factorio, **kwargs)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     if not r.ok:
         print(f"bench failed: {r.reason}\n{r.tail()}")
         return 1
-    over = a.budget_ms is not None and r.delta_ms > a.budget_ms
+    metric = r.delta_ms if baseline else r.ms_per_tick
+    over = a.budget_ms is not None and metric is not None and metric > a.budget_ms
     verdict = "" if a.budget_ms is None else (f"; OVER budget {a.budget_ms}" if over else f"; within budget {a.budget_ms}")
-    print(f"{', '.join(mods)}: {r.ms_per_tick:.3f} ms/tick, vanilla {r.baseline_ms:.3f}, delta {r.delta_ms:+.3f} "
-          f"(median of {a.runs} alternating rounds, {a.ticks} ticks, seed {a.seed}){verdict}")
+    where = f"save {os.path.basename(a.save)}" if a.save else f"seed {a.seed}"
+    if baseline:
+        print(f"{', '.join(mods)}: {r.ms_per_tick:.3f} ms/tick, vanilla {r.baseline_ms:.3f}, delta {r.delta_ms:+.3f} "
+              f"(median of {a.runs} alternating rounds, {a.ticks} ticks, {where}){verdict}")
+    else:
+        print(f"{', '.join(mods)}: {r.ms_per_tick:.3f} ms/tick (no baseline; median of {a.runs} run(s), "
+              f"{a.ticks} ticks, {where}){verdict}")
     if a.summary:
         with open(a.summary, "a") as f:
             f.write(f"### Mod UPS: {', '.join(mods)}\n\n")
             f.write(_md_row("ms/tick", "vanilla", "delta", "budget", "result") + "\n" + _md_row(*["---"] * 5) + "\n")
-            f.write(_md_row(f"{r.ms_per_tick:.3f}", f"{r.baseline_ms:.3f}", f"{r.delta_ms:+.3f}",
+            f.write(_md_row(f"{r.ms_per_tick:.3f}",
+                            f"{r.baseline_ms:.3f}" if r.baseline_ms is not None else "-",
+                            f"{r.delta_ms:+.3f}" if r.delta_ms is not None else "-",
                             a.budget_ms if a.budget_ms is not None else "-", "FAIL" if over else "PASS") + "\n\n")
     return 1 if over else 0
 
@@ -533,7 +782,7 @@ def _render_args(p) -> None:
 
 
 def _add_mod_parsers(sub) -> None:
-    mod = sub.add_parser("mod", help="your own mod: new, check, test, bench, render (see lab.py mod -h)")
+    mod = sub.add_parser("mod", help="your own mod: new, check, inspect, test, bench, render (see lab.py mod -h)")
     msub = mod.add_subparsers(dest="mod_cmd", required=True)
 
     def common_args(p):
@@ -542,6 +791,10 @@ def _add_mod_parsers(sub) -> None:
                        help="another mod folder to enable alongside (a dependency, a companion mod); repeatable")
         p.add_argument("--space-age", action="store_true", help="load the DLC mods too (local only: the free "
                        "headless server is base game only)")
+        p.add_argument("--settings", metavar="FILE",
+                       help="JSON file of mod setting overrides ({name: value}), applied via settings-final-fixes")
+        p.add_argument("--setting", action="append", metavar="KEY=VALUE",
+                       help="override one mod setting (JSON value or string); repeatable")
 
     p = msub.add_parser("new", help="scaffold a 2.1 mod with a test scenario and an AGENTS.md block")
     p.add_argument("dir")
@@ -553,25 +806,40 @@ def _add_mod_parsers(sub) -> None:
     p = msub.add_parser("agents", help="print the AGENTS.md block that tells your agent how to use the engine")
     p.set_defaults(fn=cmd_mod_agents)
 
-    p = msub.add_parser("check", help="static checks, load in headless Factorio, sprite specs vs PNGs")
+    p = msub.add_parser("check", help="static checks, load in headless Factorio, sprite specs vs PNGs, unused data")
     common_args(p)
     p.set_defaults(fn=cmd_mod_check)
 
-    p = msub.add_parser("test", help="run every test scenario in a throwaway headless Factorio")
+    p = msub.add_parser("inspect", help="inspect resolved data.raw prototypes or diff against vanilla")
+    common_args(p)
+    p.add_argument("target", nargs="?", help="prototype type/name (or bare name); omit to list all changes vs vanilla")
+    p.add_argument("--diff", metavar="BASE",
+                   help="diff target against 'vanilla' (same prototype in vanilla) or another prototype ([type/]name)")
+    p.add_argument("--filter", help="regex filter on prototype names or field paths")
+    p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
+    p.set_defaults(fn=cmd_mod_inspect)
+
+    p = msub.add_parser("test", help="run every test scenario (and migration/save tests) in a throwaway Factorio")
     common_args(p)
     p.add_argument("--tests", help="folder of test-only scenarios (default: <dir>/lab-tests if it exists)")
-    p.add_argument("--only", nargs="+", metavar="NAME", help="run only these test scenarios")
-    p.add_argument("--ticks", type=int, default=3600, help="max ticks per test before it counts as never finishing")
+    p.add_argument("--only", nargs="+", metavar="NAME", help="run only these tests")
+    p.add_argument("--ticks", type=int, default=None, help="max ticks per test (default: test.json ticks or 3600)")
+    p.add_argument("--added-later", action="store_true",
+                   help="test adding the mod to an existing vanilla save (runs migrations / on_configuration_changed)")
+    p.add_argument("--save", metavar="FILE", help="run tests against an existing .zip save via --test-save")
     p.add_argument("--keep", action="store_true", help="keep each throwaway instance for inspection")
     p.add_argument("--summary", help="append a markdown results table here (e.g. $GITHUB_STEP_SUMMARY)")
     p.set_defaults(fn=cmd_mod_test)
 
-    p = msub.add_parser("bench", help="UPS cost over the same fixed-seed map without your mod")
+    p = msub.add_parser("bench", help="UPS cost over the same fixed-seed map (or --save) without your mod")
     common_args(p)
     p.add_argument("--ticks", type=int, default=600)
     p.add_argument("--runs", type=int, default=3, help="alternating vanilla/mod rounds (median delta)")
-    p.add_argument("--budget-ms", type=float, help="fail when the delta exceeds this many ms/tick")
+    p.add_argument("--budget-ms", type=float, help="fail when the delta (or ms/tick with --no-baseline) exceeds this")
     p.add_argument("--seed", type=int, default=None, help="map seed (default: a fixed one)")
+    p.add_argument("--save", metavar="FILE", help="benchmark an existing .zip save instead of a fresh map")
+    p.add_argument("--no-baseline", action="store_true",
+                   help="skip vanilla baseline runs (for saves that depend on your mod's entities)")
     p.add_argument("--summary", help="append a markdown result here (e.g. $GITHUB_STEP_SUMMARY)")
     p.set_defaults(fn=cmd_mod_bench)
 

@@ -27,8 +27,9 @@ mod repo stays free of engine code.
 This mod is built and checked with the Factorio Agent Lab engine
 (https://github.com/davedavidsonfactorio/factorio-agent-lab). `lab` is `bin/lab` in that checkout.
 
-lab mod check .        # static checks + loads the mod in headless Factorio + checks every sprite spec
-lab mod test .         # runs every test scenario (lab-tests/<name>/, scenarios/<name>/test.lua)
+lab mod check .        # static checks + loads the mod in headless Factorio + checks every sprite spec + unused data
+lab mod inspect .      # diff your data.raw prototypes against vanilla (or inspect a single type/name)
+lab mod test .         # runs every test scenario + migration tests (lab-tests/<name>/, scenarios/<name>/test.lua)
 lab mod bench .        # UPS cost over the same map without this mod (add --budget-ms 1.0 to enforce)
 lab api search <term>  # the 2.1 API reference that ships with the game: check before you call
 ```
@@ -74,6 +75,23 @@ but they make the download bigger.
 
 ## Options you will want
 
+- **`lab mod inspect my-mod`**: list every prototype your mod added, modified or removed vs vanilla. Pass a
+  prototype (`lab mod inspect my-mod container/my-chest`) to dump its resolved `data.raw` fields after
+  `data-final-fixes`, or `--diff wooden-chest` / `--diff vanilla` for a field-level diff (`--filter PAT`,
+  `--json`).
+- **Mod settings (`--settings FILE`, `--setting KEY=VALUE`)**: works on `check`, `inspect`, `test`, and `bench`.
+  Overrides setting defaults via a throwaway `agent-lab-settings` mod (`settings-final-fixes.lua`), so startup,
+  runtime-global and runtime-per-user settings are all tested with Factorio's own validation.
+- **Migrations & existing saves (`--added-later`, `--save FILE`, `test.json`)**:
+  - `lab mod test my-mod --added-later` creates a vanilla save with your mod off, then enables your mod and runs
+    `--test-save` to verify `migrations/` and `on_configuration_changed` don't crash.
+  - For custom migration assertions that run automatically under `lab mod test my-mod`, add
+    `lab-tests/migration/test.lua` plus `lab-tests/migration/test.json`:
+    ```json
+    { "mode": "added-later", "settings": { "my-mod-rate": 5 }, "ticks": 600 }
+    ```
+  - Pass `--save path/to/factory.zip` on `lab mod test` or `lab mod bench` (add `--no-baseline` on `bench` if
+    the save depends on your mod's entities).
 - `--with ../other-mod`: enable another mod alongside (a dependency, or a companion test mod); repeatable.
 - `--space-age`: load the DLC mods too. Local only: the free headless server CI uses is base game only.
 - `lab mod test my-mod --only smoke --keep`: one test, and keep the throwaway instance for its log.
@@ -81,24 +99,28 @@ but they make the download bigger.
 
 ## In CI (GitHub Actions)
 
-Copy the engine job from this repo's [ci.yml](../.github/workflows/ci.yml): it caches the free headless server
-and sets `FACTORIO_BIN`. Then clone the engine and run the same commands:
+Use the composite action at the root of this repo (caches the free Linux headless server, base game only):
 
 ```yaml
-      - run: git clone --depth 1 https://github.com/davedavidsonfactorio/factorio-agent-lab "$HOME/lab"
-      - run: pip install -r "$HOME/lab/requirements.txt"
-      - run: |
-          "$HOME/lab/bin/lab" mod check .
-          "$HOME/lab/bin/lab" mod test . --summary "$GITHUB_STEP_SUMMARY"
-          "$HOME/lab/bin/lab" mod bench . --budget-ms 1.0 --summary "$GITHUB_STEP_SUMMARY"
+jobs:
+  factorio:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: davedavidsonfactorio/factorio-agent-lab@main
+        with:
+          mod-path: .
+          added-later: "true"
+          budget-ms: "1.0"
 ```
 
-There is no reusable action yet. The commands may still change, so pin a commit with `git checkout <sha>`.
+Pin to a commit SHA or release tag when you want reproducible CI. Inputs: `mod-path`, `with-mods`,
+`factorio-version`, `check`, `test`, `added-later`, `bench`, `ticks`, `only`, `settings`, `budget-ms`,
+`bench-ticks`, `bench-runs`, `summary`.
 
 ## What it does not do yet
 
-- Test adding your mod to an existing save (migrations), or pass settings into a test run.
-- Load a save you made in the game as a test map.
+- Space Age in free GitHub Actions CI (Wube's free headless download is base game only; `--space-age` works locally).
 - Tell you whether the mod is fun. A human still has to play it.
 
 Ideas and friction reports are welcome: open an issue with the "Tried it on my mod" template.

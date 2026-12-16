@@ -4,13 +4,19 @@ Every call gets its own temp dir with a config.ini (write-data inside it), a mod
 mod and a mod-list.json with the DLC mods off, so the user's saves, mods and settings are never touched
 and runs can happen while the game is open.
 
-Behaviour verified on Factorio 2.1.25:
+Behaviour verified on Factorio 2.1.25 / 2.1.28:
   --test-scenario MOD/NAME --test-ticks N --test-arg S
       script.finish_test(true)  -> exit 0, log "Test passed at tick T"
       script.finish_test(false) -> exit 1, log "Test failed at tick T"
       Lua error                 -> exit 1
       N ticks without finishing -> exit 0 (!), log "Ran N ticks without the test finishing"
     so a pass needs exit 0 AND the "Test passed" line AND LAB-TEST passes >= 1 and fails == 0.
+  --test-save FILE --test-ticks N --test-arg S
+      same exit/pass contract as --test-scenario, loading an existing save (runs migrations and
+      on_configuration_changed when newly enabled mods are present; script.test_arg is set throughout).
+  --dump-data --check-unused-prototype-data
+      dumps data.raw JSON and logs "Warning PrototypeLoader.cpp:...: Value ROOT.<path> was not used."
+      for any unread prototype key (0 warnings on vanilla base 2.1.28).
   --scenario2map MOD/NAME  -> <write-data>/saves/MOD/NAME.zip (runs the scenario's on_init)
   --benchmark SAVE --benchmark-ticks N --benchmark-runs R  -> one "avg: X ms" line per run
 """
@@ -34,6 +40,8 @@ _PASSED = re.compile(r"Test passed at tick (\d+)")
 _AVG = re.compile(r"avg:\s*([\d.]+)\s*ms")
 STDOUT_MARK = "\n--- stdout ---\n"
 _ERROR_LINE = re.compile(r"^.*\b(Error|error while|non-recoverable|Failed to load mods?)\b.*$", re.M)
+# Fixed so the with-mod and without-mod maps are the same world, and runs compare across machines.
+BENCH_SEED = 123456789
 
 
 @dataclass
@@ -348,12 +356,51 @@ def benchmark_paired(mod_dir: str, slug: str, ticks: int = 600, rounds: int = 3,
         return res
 
 
+def test_save(mod_dirs: dict[str, str], save: str | None = None, ticks: int = 3600,
+              factorio: str | None = None, timeout: int = 600, keep: bool = False,
+              disabled: list[str] | None = None, added_later: list[str] | None = None,
+              seed: int = BENCH_SEED, map_gen_settings: dict | None = None) -> Result:
+    """Run --test-save with harness enabled and --test-arg test.
+
+    When `save` is None, creates a fresh map first (with any `added_later` mods disabled, plus the harness
+    disabled), then enables every mod in `mod_dirs` (and the harness) and runs --test-save on that save.
+    Use this to test migrations, on_configuration_changed, and adding a mod to an existing save."""
+    with Instance(mod_dirs, factorio, keep=keep, disabled=disabled, harness=True) as inst:
+        create_log = ""
+        if save is None:
+            later = set(added_later or [])
+            # Leave added_later mods and the harness off while creating the initial save.
+            pre_enabled = {m: (m not in later) for m in mod_dirs}
+            pre_enabled[HARNESS_NAME] = False
+            inst.set_enabled(pre_enabled, disabled)
+            save_path = os.path.join(inst.work, "base.zip")
+            mgs = os.path.join(inst.work, "map-gen-settings.json")
+            with open(mgs, "w", encoding="utf-8") as f:
+                json.dump(map_gen_settings if map_gen_settings is not None else {"seed": seed}, f)
+            rc1, create_log = inst.run(["--create", save_path, "--map-gen-settings", mgs], timeout)
+            if rc1 != 0 or not os.path.isfile(save_path):
+                return Result(ok=False, rc=rc1, log=create_log,
+                              reason=f"--create failed (exit {rc1}): {_first_error(create_log) or 'no save written'}")
+            all_on = {m: True for m in mod_dirs}
+            all_on[HARNESS_NAME] = True
+            inst.set_enabled(all_on, disabled)
+        else:
+            save_path = os.path.abspath(save)
+        rc, log = inst.run(["--test-save", save_path, "--test-ticks", str(ticks), "--test-arg", "test"], timeout)
+        res = parse_test(rc, log)
+        if create_log:
+            res.log = "=== create ===\n" + create_log + "\n=== test-save ===\n" + res.log
+        return res
+
+
 def load_data_stage(mod_dirs: dict[str, str], factorio: str | None = None, timeout: int = 300,
-                    disabled: list[str] | None = None) -> Result:
+                    disabled: list[str] | None = None, check_unused: bool = True) -> Result:
     """Load the data stage only (--dump-data). ok means every mod loaded; the parsed data.raw dump is in .dump.
-    disabled: mods to switch off (default: the DLC mods; pass [] to load Space Age and friends)."""
+    disabled: mods to switch off (default: the DLC mods; pass [] to load Space Age and friends).
+    check_unused: pass --check-unused-prototype-data so typos and deprecated prototype keys are logged."""
+    args = ["--dump-data"] + (["--check-unused-prototype-data"] if check_unused else [])
     with Instance(mod_dirs, factorio, disabled=disabled) as inst:
-        rc, log = inst.run(["--dump-data"], timeout)
+        rc, log = inst.run(args, timeout)
         dump = os.path.join(inst.data, "script-output", "data-raw-dump.json")
         res = Result(rc=rc, log=log, ok=rc == 0 and os.path.isfile(dump))
         if not res.ok:
@@ -405,52 +452,67 @@ def run_mod(mod_dirs: dict[str, str], ticks: int = 0, runs: int = 1, factorio: s
         return res
 
 
-# Fixed so the with-mod and without-mod maps are the same world, and runs compare across machines.
-BENCH_SEED = 123456789
-
-
 def benchmark_mod(mod_dirs: dict[str, str], ticks: int = 600, rounds: int = 3, factorio: str | None = None,
-                  disabled: list[str] | None = None, seed: int = BENCH_SEED, timeout: int = 900) -> PairedResult:
-    """UPS cost of your mods over vanilla: the same fixed-seed fresh map created and benchmarked once with the
-    mods off (baseline) and once with them on, alternating per round like benchmark_paired. delta_ms is the
-    median per-round difference. A mod that changes map generation is measured against the vanilla world.
+                  disabled: list[str] | None = None, seed: int = BENCH_SEED, timeout: int = 900,
+                  save: str | None = None, baseline: bool = True) -> PairedResult:
+    """UPS cost of your mods over vanilla: the same fixed-seed fresh map (or an existing `--save`) benchmarked
+    once with the mods off (baseline) and once with them on, alternating per round like benchmark_paired.
+    delta_ms is the median per-round difference. Pass baseline=False (with save) to time a save that requires
+    your mod's entities and cannot be meaningfully compared without them.
     disabled: mods to switch off (default: the DLC mods; pass [] for a Space Age mod)."""
     res = PairedResult()
     off = {m: False for m in mod_dirs}
     on = {m: True for m in mod_dirs}
     with Instance(mod_dirs, factorio, disabled=disabled) as inst:
-        mgs = os.path.join(inst.work, "map-gen-settings.json")
-        with open(mgs, "w") as f:
-            json.dump({"seed": seed}, f)
         saves = {}
-        for name, enabled in (("baseline", off), ("mod", on)):
-            inst.set_enabled(enabled, disabled)
-            save = os.path.join(inst.work, f"{name}.zip")
-            rc, log = inst.run(["--create", save, "--map-gen-settings", mgs], timeout)
-            res.log += f"\n=== create {name} ===\n" + log
-            if rc != 0 or not os.path.isfile(save):
-                res.rc = rc
-                res.reason = f"--create {name} failed (exit {rc}): {_first_error(log) or 'no save written'}"
-                return res
-            saves[name] = save
+        if save is not None:
+            abs_save = os.path.abspath(save)
+            saves["baseline"] = abs_save
+            saves["mod"] = abs_save
+        else:
+            mgs = os.path.join(inst.work, "map-gen-settings.json")
+            with open(mgs, "w") as f:
+                json.dump({"seed": seed}, f)
+            for name, enabled in (("baseline", off), ("mod", on)):
+                if name == "baseline" and not baseline:
+                    continue
+                inst.set_enabled(enabled, disabled)
+                save_path = os.path.join(inst.work, f"{name}.zip")
+                rc, log = inst.run(["--create", save_path, "--map-gen-settings", mgs], timeout)
+                res.log += f"\n=== create {name} ===\n" + log
+                if rc != 0 or not os.path.isfile(save_path):
+                    res.rc = rc
+                    res.reason = f"--create {name} failed (exit {rc}): {_first_error(log) or 'no save written'}"
+                    return res
+                saves[name] = save_path
         base, mod, deltas = [], [], []
         for _ in range(max(1, rounds)):
-            pair = []
-            for name, enabled in (("baseline", off), ("mod", on)):
-                inst.set_enabled(enabled, disabled)
-                ms, log, rc = _bench_save(inst, saves[name], ticks, timeout)
-                res.log += f"\n=== benchmark {name} ===\n" + log
+            if baseline:
+                pair = []
+                for name, enabled in (("baseline", off), ("mod", on)):
+                    inst.set_enabled(enabled, disabled)
+                    ms, log, rc = _bench_save(inst, saves[name], ticks, timeout)
+                    res.log += f"\n=== benchmark {name} ===\n" + log
+                    if ms is None:
+                        res.rc = rc
+                        res.reason = f"--benchmark {name} failed (exit {rc}): {_first_error(log) or 'no timing output'}"
+                        return res
+                    pair.append(ms)
+                base.append(pair[0])
+                mod.append(pair[1])
+                deltas.append(pair[1] - pair[0])
+            else:
+                inst.set_enabled(on, disabled)
+                ms, log, rc = _bench_save(inst, saves["mod"], ticks, timeout)
+                res.log += "\n=== benchmark mod ===\n" + log
                 if ms is None:
                     res.rc = rc
-                    res.reason = f"--benchmark {name} failed (exit {rc}): {_first_error(log) or 'no timing output'}"
+                    res.reason = f"--benchmark mod failed (exit {rc}): {_first_error(log) or 'no timing output'}"
                     return res
-                pair.append(ms)
-            base.append(pair[0])
-            mod.append(pair[1])
-            deltas.append(pair[1] - pair[0])
+                mod.append(ms)
         res.rc = 0
-        res.baseline_ms = statistics.median(base)
+        res.baseline_ms = statistics.median(base) if base else None
         res.ms_per_tick = statistics.median(mod)
-        res.delta_ms = statistics.median(deltas)
+        res.delta_ms = statistics.median(deltas) if deltas else None
         res.ok = True
         return res

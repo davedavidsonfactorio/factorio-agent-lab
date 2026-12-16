@@ -12,9 +12,11 @@ mods and settings are never touched, and runs work while the game is open.
 ## Your own mod
 
 ```bash
-lab mod check my-mod        # static checks, loads the data stage, checks every sprite spec against its PNG
-lab mod test my-mod         # runs every test scenario: my-mod/lab-tests/<name>/ and my-mod/scenarios/<name>/test.lua
-lab mod bench my-mod --budget-ms 1.0   # UPS cost over the same fixed-seed map without your mod
+lab mod check my-mod        # static checks, headless load, sprite specs, unused prototype fields
+lab mod inspect my-mod      # diff your data.raw prototypes vs vanilla (or inspect/diff a single type/name)
+lab mod test my-mod         # runs every test scenario + lab-tests/<name>/ with test.json (added-later/save)
+lab mod test my-mod --added-later   # verify adding your mod to an existing vanilla save (migrations)
+lab mod bench my-mod --budget-ms 1.0   # UPS cost over the same fixed-seed map (or --save factory.zip)
 ```
 
 - A test scenario is a folder with `control.lua` (sets up the map in `on_init`, last line
@@ -22,11 +24,13 @@ lab mod bench my-mod --budget-ms 1.0   # UPS cost over the same fixed-seed map w
 - `lab-tests/<name>/` holds test-only scenarios. Factorio ignores that folder, so players never see them; the
   runner wraps them in a generated `agent-lab-tests` mod inside the throwaway instance. `scenarios/<name>/`
   with a `test.lua` also runs, but players see those scenarios.
+- Optional `lab-tests/<name>/test.json` configures per-test options: `{"mode": "added-later" | "save" | "scenario", "save": "path.zip", "settings": {"my-mod-opt": 5}, "ticks": 600, "seed": 12345}`. A `mode: "added-later"` or `"save"` test only needs `test.lua` (no `control.lua`) and runs via `--test-save`.
+- Pass `--settings FILE` or `--setting KEY=VALUE` on `check`, `inspect`, `test`, or `bench` to override mod settings via a generated `agent-lab-settings` mod (`settings-final-fixes.lua`).
 - Each mod and the scenario have their **own `storage`**: a test cannot read your mod's `storage`. Expose what
   tests need with `remote.add_interface("<mod>", {...})` and read it with `remote.call`. `lab mod new` shows it.
 - `--with DIR` enables another mod alongside (a dependency, or a companion mod). `--space-age` loads the DLC
   mods; the free headless server in CI is base game only.
-- Each test runs for at most `--ticks` (default 3600) and stops at `t.done()`.
+- Each test runs for at most `--ticks` (default: `test.json` ticks or 3600) and stops at `t.done()`.
 
 ## Sandbox scenario (this repo's showcase)
 
@@ -41,19 +45,22 @@ local t = require("__agent-lab-harness__.harness")   -- enabled by the runner; n
 
 t.at(1, function()                       -- game tick >= 1; on_init has run by then
   t.check("chest_exists", storage.chest and storage.chest.valid)
+  t.eq("chest_count", game.surfaces[1].count_entities_filtered({ name = "wooden-chest" }), 1)
 end)
 
-t.at(600, function()
-  t.check("goal_reached", storage.won_tick ~= nil, storage.progress)   -- detail shows on failure
-  t.done()                                                            -- required
+-- Poll until condition holds (up to 600 ticks), then run callback; times out as a failed check
+t.wait_until("goal_reached", function() return storage.won_tick ~= nil end, 600, function()
+  t.near("progress", storage.progress, 1.0, 0.01)
+  t.done()                               -- required
 end)
 ```
 
+- Harness API: `t.at(tick, fn)`, `t.after(delay, fn)`, `t.wait_until(name, cond, max_ticks, fn?)`, `t.check(name, cond, detail?)`, `t.eq(name, actual, expected, detail?)` (deep-compares tables and prints expected vs got), `t.near(name, actual, expected, tol?, detail?)`, `t.fail(name, detail?)`, `t.done()`, `t.player()`.
 - Assert real game state (entities, inventories, tiles, production stats), not your own flags only.
 - Drive the game from the test when waiting would take too long: place entities with `create_entity`,
   insert items, or add production with `get_item_production_statistics(surface).on_flow(item, n)`.
 - An error inside a step becomes a failed check `step_at_tick_<n>`; a crash fails the run.
-- `t.at` chains onto the scenario's `on_tick`; it does not replace it.
+- `t.at` / `t.after` / `t.wait_until` chain onto the scenario's `on_tick`; they do not replace it.
 - Check names are one word (spaces become `_`). Results go to the log as `LAB-TEST PASS/FAIL` lines.
 - Older sandbox tests require `__factorio-agent-lab__.lib.harness`; that still works (it re-exports this one).
 
@@ -68,6 +75,7 @@ end)
 | `no test scenarios found` | `lab mod test` found no `lab-tests/<name>/` or `scenarios/<name>/test.lua` |
 | `isolation violation in <slug>` | sandbox only: `prototypes.lua` changed or overlapped something (AGENTS.md) |
 | `sprite-spec` / `sprite-missing` | a sprite's frames or size do not fit the PNG, or the file is missing; headless Factorio would not notice |
+| `unused-prototype-data` | Factorio never read a field on a prototype (typo or removed 1.1/2.0 property like `hr_version`) |
 | `UPS cost ... over budget` / `OVER budget` | median of (with minus without) over alternating runs exceeds the budget |
 
 ## Performance

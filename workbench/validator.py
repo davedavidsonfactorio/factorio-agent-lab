@@ -533,6 +533,33 @@ def check_sprite_specs(dump: dict, mod_dir: str, mod_name: str = MOD_NAME) -> li
     return issues
 
 
+_UNUSED_PROTO_RE = re.compile(r"Warning PrototypeLoader\.cpp:\d+:\s*Value ROOT\.(\S+) was not used\.")
+
+
+def check_unused_prototype_data(log: str) -> list[Issue]:
+    """Parse Factorio `--check-unused-prototype-data` warnings from a load log into WARN issues.
+
+    Catches typos and removed 1.1/2.0 prototype fields (e.g. `hr_version`, `max_health_points`) that
+    Factorio silently ignores during data-stage loading unless asked to check."""
+    issues: list[Issue] = []
+    seen: set[str] = set()
+    for match in _UNUSED_PROTO_RE.finditer(log):
+        path = match.group(1)
+        if path in seen:
+            continue
+        seen.add(path)
+        parts = path.split(".", 2)
+        if len(parts) == 3:
+            where, prop = f"{parts[0]}/{parts[1]}", parts[2]
+        elif len(parts) == 2:
+            where, prop = parts[0], parts[1]
+        else:
+            where, prop = "data.raw", path
+        issues.append(Issue("WARN", "unused-prototype-data", where, 0,
+                            f"property '{prop}' was not used by Factorio (typo or removed 1.1/2.0 field?)"))
+    return issues
+
+
 # ---------------------------------------------------------------- your own mod (lab.py mod check)
 
 MOD_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")

@@ -7,26 +7,96 @@
 --
 --   -- test.lua
 --   local t = require("__agent-lab-harness__.harness")
---   t.at(60, function() t.check("chest_placed", chest.valid) end)
---   t.at(600, function() t.check("goal_reached", storage.won, storage.progress); t.done() end)
+--   t.at(60, function() t.eq("chest_count", surface.count_entities_filtered({ name = "wooden-chest" }), 1) end)
+--   t.wait_until("iron_smelted", function() return chest.get_item_count("iron-plate") >= 5 end, 600, function()
+--     t.done()
+--   end)
 --
 -- Results go to the log as LAB-TEST lines; t.done() calls script.finish_test(passed), so the process
 -- exits 0 only when every check passed and at least one ran. A test that never calls done() fails.
--- t.at chains onto the scenario's own on_tick handler instead of replacing it.
+-- t.at / t.after / t.wait_until chain onto the scenario's own on_tick handler instead of replacing it.
 
 local harness = { passes = 0, fails = 0 }
 
 local steps = {}
+local waiters = {}
 local installed = false
+local finished = false
+
+local function fmt(v)
+  if type(v) == "table" and serpent and serpent.line then
+    return serpent.line(v, { comment = false })
+  end
+  if type(v) == "string" then
+    return string.format("%q", v)
+  end
+  return tostring(v)
+end
+
+local function deep_eq(a, b, seen)
+  if a == b then return true end
+  if type(a) ~= "table" or type(b) ~= "table" then return false end
+  seen = seen or {}
+  if seen[a] == b then return true end
+  seen[a] = b
+  for k, v in pairs(a) do
+    if not deep_eq(v, b[k], seen) then return false end
+  end
+  for k in pairs(b) do
+    if a[k] == nil then return false end
+  end
+  return true
+end
+
+local function run_waiters(tick)
+  if #waiters == 0 then return end
+  local remaining = {}
+  local timed_out = false
+  -- Snapshot current list so a callback registering a new waiter does not run on the same tick.
+  local active = waiters
+  waiters = {}
+  for _, w in ipairs(active) do
+    if not w.deadline then
+      w.deadline = tick + w.max_ticks - 1
+    end
+    local ok, val = pcall(w.cond)
+    if not ok then
+      harness.check(w.name, false, val)
+      timed_out = true
+    elseif val then
+      harness.check(w.name, true)
+      if w.fn then
+        local fok, ferr = pcall(w.fn, val)
+        if not fok then harness.check(w.name .. "_callback", false, ferr) end
+      end
+    elseif tick >= w.deadline then
+      harness.check(w.name, false, "timed out after " .. w.max_ticks .. " ticks (tick " .. tick .. ")")
+      timed_out = true
+    else
+      table.insert(remaining, w)
+    end
+  end
+  for _, w in ipairs(waiters) do
+    table.insert(remaining, w)
+  end
+  waiters = remaining
+  if not finished and timed_out and next(steps) == nil and #waiters == 0 then
+    harness.done()
+  end
+end
 
 local function run_steps(tick)
+  if finished then return end
   local due = steps[tick]
-  if not due then return end
-  steps[tick] = nil
-  for _, fn in ipairs(due) do
-    local ok, err = pcall(fn)
-    if not ok then harness.check("step_at_tick_" .. tick, false, err) end
+  if due then
+    steps[tick] = nil
+    for _, fn in ipairs(due) do
+      if finished then return end
+      local ok, err = pcall(fn)
+      if not ok then harness.check("step_at_tick_" .. tick, false, err) end
+    end
   end
+  if not finished then run_waiters(tick) end
 end
 
 local function install()
@@ -42,8 +112,28 @@ end
 -- Run fn at game tick `tick` (>= 1). Several steps may share a tick; they run in registration order.
 function harness.at(tick, fn)
   assert(type(tick) == "number" and tick >= 1 and tick % 1 == 0, "harness.at: tick must be a whole number >= 1")
+  assert(type(fn) == "function", "harness.at: fn must be a function")
   steps[tick] = steps[tick] or {}
   table.insert(steps[tick], fn)
+  install()
+end
+
+-- Run fn `delay` ticks after the current game.tick (must be called at runtime when game exists).
+function harness.after(delay, fn)
+  assert(type(delay) == "number" and delay >= 1 and delay % 1 == 0, "harness.after: delay must be a whole number >= 1")
+  assert(game ~= nil, "harness.after: can only be called at runtime (inside a handler or t.at)")
+  harness.at(game.tick + delay, fn)
+end
+
+-- Poll cond() each tick for up to max_ticks. Records PASS `name` and invokes optional fn(val) as soon as cond()
+-- returns truthy; records FAIL `name` if max_ticks elapses first (or cond errors).
+function harness.wait_until(name, cond, max_ticks, fn)
+  assert(type(cond) == "function", "harness.wait_until: cond must be a function")
+  assert(type(max_ticks) == "number" and max_ticks >= 1 and max_ticks % 1 == 0,
+    "harness.wait_until: max_ticks must be a whole number >= 1")
+  assert(fn == nil or type(fn) == "function", "harness.wait_until: fn must be a function or nil")
+  local deadline = game and (game.tick + max_ticks) or nil
+  table.insert(waiters, { name = name, cond = cond, max_ticks = max_ticks, deadline = deadline, fn = fn })
   install()
 end
 
@@ -60,14 +150,41 @@ function harness.check(name, cond, detail)
   return cond
 end
 
+function harness.fail(name, detail)
+  return harness.check(name, false, detail)
+end
+
+-- Deep equality check with automatic expected/got formatting on failure.
+function harness.eq(name, actual, expected, detail)
+  if deep_eq(actual, expected) then
+    return harness.check(name, true)
+  end
+  local msg = "expected " .. fmt(expected) .. ", got " .. fmt(actual)
+  if detail ~= nil then msg = msg .. " (" .. tostring(detail) .. ")" end
+  return harness.check(name, false, msg)
+end
+
+-- Numeric tolerance check with automatic expected/got formatting on failure.
+function harness.near(name, actual, expected, tol, detail)
+  tol = tol == nil and 1e-6 or tol
+  if type(actual) == "number" and type(expected) == "number" and math.abs(actual - expected) <= tol then
+    return harness.check(name, true)
+  end
+  local msg = "expected " .. fmt(expected) .. " +/- " .. fmt(tol) .. ", got " .. fmt(actual)
+  if detail ~= nil then msg = msg .. " (" .. tostring(detail) .. ")" end
+  return harness.check(name, false, msg)
+end
+
 -- Ends the test run. Passed means: no failed check and at least one passing check.
 function harness.done()
+  if finished then return end
+  finished = true
   local passed = harness.fails == 0 and harness.passes > 0
   log("LAB-TEST DONE passes=" .. harness.passes .. " fails=" .. harness.fails)
   script.finish_test(passed)
 end
 
--- The single player that --test-scenario creates.
+-- The single player that --test-scenario / --test-save creates.
 function harness.player()
   return game.get_player(1)
 end

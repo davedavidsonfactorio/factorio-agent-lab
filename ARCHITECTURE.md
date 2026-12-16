@@ -20,10 +20,11 @@ arguments, not the other way round.
 | Path | What | Client |
 |---|---|---|
 | `bin/lab` | launcher: runs `workbench/lab.py` from anywhere (resolves symlinks) | both |
+| `action.yml` | composite GitHub Action: caches Factorio headless and runs `lab mod check/test/bench` | own mod |
 | `workbench/lab.py` | the CLI: argument parsing, printing, exit codes. No Factorio logic of its own | both |
-| `workbench/test_runner.py` | throwaway instances (`Instance`), `test_scenario`, `benchmark_mod`, `benchmark_paired`, `load_data_stage`, `run_mod`, log parsing | both |
-| `workbench/validator.py` | static checks: `lint_lua`, `lint_mod`, `check_sprite_specs`; sandbox contract `lint_scenario`, `check_scope` | both / sandbox |
-| `workbench/own_mod.py` | your-mod helpers: test discovery, the generated `agent-lab-tests` mod, `lab mod new` scaffold | own mod |
+| `workbench/test_runner.py` | throwaway instances (`Instance`), `test_scenario`, `test_save`, `benchmark_mod`, `benchmark_paired`, `load_data_stage`, `run_mod`, log parsing | both |
+| `workbench/validator.py` | static checks: `lint_lua`, `lint_mod`, `check_sprite_specs`, `check_unused_prototype_data`; sandbox contract `lint_scenario`, `check_scope` | both / sandbox |
+| `workbench/own_mod.py` | your-mod helpers: test discovery (`test.json`), generated `agent-lab-tests` & `agent-lab-settings` mods, prototype inspection/diffing, `lab mod new` scaffold | own mod |
 | `workbench/harness/` | the in-game test kit, as its own mod `agent-lab-harness`; enabled in every test instance | both |
 | `workbench/api.py` | `lab api`: queries the API reference (`doc-html/`, JSON) and vanilla Lua that ship with the game | both |
 | `workbench/art/` | Blender pipeline: camera, materials, GPU backend, `pack.py` (sheets, shadow, icon, previews) | both |
@@ -41,13 +42,18 @@ Every Factorio call gets its own temp dir with a `config.ini` (write-data inside
 symlinks (copies on Windows without symlink rights) and a `mod-list.json` that switches the DLC mods off unless
 asked. So runs never touch the user's saves or mods, and work while the game is open.
 
-- **check**: `--dump-data` loads the data stage only; the dump is `data.raw` as JSON. `check_sprite_specs`
-  walks it for files under `__<mod>__/` and compares each spec with the PNG.
-- **test**: `--test-scenario <mod>/<scenario> --test-arg test --test-ticks N`. The scenario's control.lua
-  requires `test.lua` only under that argument. The harness logs `LAB-TEST PASS/FAIL` lines and calls
-  `script.finish_test`. `parse_test` needs exit 0, the "Test passed" line, at least one pass and no fails,
-  because Factorio exits 0 when the ticks run out without a finish.
-- **bench**: `--create` a fixed-seed map with the mods off and one with them on, then `--benchmark` both in
+- **check**: `--dump-data --check-unused-prototype-data` loads the data stage only; the dump is `data.raw` as
+  JSON. `check_sprite_specs` walks it for files under `__<mod>__/` and compares each spec with the PNG;
+  `check_unused_prototype_data` flags unread prototype keys (typos or removed 1.1/2.0 fields) as warnings.
+- **inspect**: dumps `data.raw` (and vanilla `data.raw` when diffing) to list added/modified/removed prototypes,
+  print any resolved `type/name`, or structurally diff two prototypes.
+- **test**: `--test-scenario <mod>/<scenario> --test-arg test --test-ticks N` for scenarios, or
+  `--test-save <save> --test-arg test --test-ticks N` for `--added-later` / `--save` migration tests. Optional
+  `--settings` / `--setting` overrides are injected via a generated `agent-lab-settings` mod
+  (`settings-final-fixes.lua`). The harness logs `LAB-TEST PASS/FAIL` lines and calls `script.finish_test`.
+  `parse_test` needs exit 0, the "Test passed" line, at least one pass and no fails, because Factorio exits 0
+  when the ticks run out without a finish.
+- **bench**: `--create` a fixed-seed map (or use `--save`) with the mods off and on, then `--benchmark` both in
   alternating rounds, discarding a warm-up run each time; the delta is the median per-round difference. The
   anthology does the same with `--scenario2map` saves of a scenario and the empty baseline scenario.
 

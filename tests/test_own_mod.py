@@ -203,7 +203,7 @@ def test_same_folder_twice_is_fine(tmp_path, monkeypatch):
     assert seen == [{"my-mod": str(d)}]
 
 
-@pytest.mark.parametrize("name", [common.HARNESS_NAME, common.TESTS_MOD_NAME, "base", "space-age"])
+@pytest.mark.parametrize("name", [common.HARNESS_NAME, common.TESTS_MOD_NAME, common.SETTINGS_MOD_NAME, "base", "space-age"])
 def test_reserved_names_refused(tmp_path, capsys, name):
     assert lab.main(["mod", "new", str(tmp_path / "x"), "--name", name]) == 2
     assert not (tmp_path / "x").exists()
@@ -245,3 +245,161 @@ def test_bench_space_age_flag_reaches_runner(tmp_path, monkeypatch):
                         test_runner.PairedResult(ok=True, ms_per_tick=0.1, baseline_ms=0.1, delta_ms=0.0))
     assert lab.main(["mod", "bench", str(d), "--space-age"]) == 0
     assert seen["disabled"] == []
+
+
+def test_check_unused_prototype_data_parses_and_deduplicates():
+    log = (
+        "0.240 Warning PrototypeLoader.cpp:266: Value ROOT.container.my-box.not_a_real_field was not used.\n"
+        "0.241 Warning PrototypeLoader.cpp:266: Value ROOT.container.my-box.picture.hr_version was not used.\n"
+        "\n--- stdout ---\n"
+        "0.240 Warning PrototypeLoader.cpp:266: Value ROOT.container.my-box.not_a_real_field was not used.\n"
+    )
+    issues = validator.check_unused_prototype_data(log)
+    assert len(issues) == 2
+    assert all(i.severity == "WARN" and i.rule == "unused-prototype-data" for i in issues)
+    assert [(i.path, "not_a_real_field" in i.message or "picture.hr_version" in i.message) for i in issues] == [
+        ("container/my-box", True),
+        ("container/my-box", True),
+    ]
+
+
+def test_parse_settings_and_make_settings_mod(tmp_path):
+    sf = tmp_path / "settings.json"
+    sf.write_text(json.dumps({"my-mod-mult": 3, "my-mod-name": "base"}))
+    parsed = own_mod.parse_settings(str(sf), ["my-mod-mult=7", "my-mod-flag=true", "my-mod-mode=fast"])
+    assert parsed == {"my-mod-mult": 7, "my-mod-name": "base", "my-mod-flag": True, "my-mod-mode": "fast"}
+    smod = own_mod.make_settings_mod(parsed, str(tmp_path / "out"), ["my-mod"])
+    info = json.load(open(os.path.join(smod, "info.json")))
+    assert info["name"] == common.SETTINGS_MOD_NAME and "my-mod" in info["dependencies"]
+    lua = open(os.path.join(smod, "settings-final-fixes.lua")).read()
+    assert '["my-mod-mult"] = 7' in lua and '["my-mod-flag"] = true' in lua and '["my-mod-mode"] = "fast"' in lua
+    with pytest.raises(ValueError):
+        own_mod.parse_settings(None, ["missing_equals"])
+
+
+def test_prototype_resolve_and_diffs():
+    base = {
+        "container": {"wooden-chest": {"name": "wooden-chest", "max_health": 100, "picture": {"width": 64, "height": 64}}},
+        "item": {"wooden-chest": {"name": "wooden-chest", "stack_size": 50}},
+        "recipe": {"old-recipe": {"name": "old-recipe"}},
+    }
+    mod = {
+        "container": {
+            "wooden-chest": {"name": "wooden-chest", "max_health": 200, "picture": {"width": 64, "height": 64}},
+            "steel-box": {"name": "steel-box", "max_health": 350, "extra": True, "picture": {"width": 128, "height": 64}},
+        },
+        "item": {"wooden-chest": {"name": "wooden-chest", "stack_size": 50}},
+        "recipe": {},
+    }
+    summary = own_mod.diff_dumps(base, mod)
+    assert summary["added"] == ["container/steel-box"]
+    assert summary["removed"] == ["recipe/old-recipe"]
+    assert summary["modified"] == {"container/wooden-chest": ["max_health"]}
+
+    key, proto, ambig = own_mod.resolve_prototype(mod, "steel-box")
+    assert key == "container/steel-box" and proto["max_health"] == 350 and ambig == []
+    key, proto, ambig = own_mod.resolve_prototype(mod, "wooden-chest")
+    assert key is None and ambig == ["container/wooden-chest", "item/wooden-chest"]
+    key, proto, ambig = own_mod.resolve_prototype(mod, "container/wooden-chest")
+    assert key == "container/wooden-chest" and proto["max_health"] == 200
+
+    changes = own_mod.diff_prototypes(mod["container"]["steel-box"], base["container"]["wooden-chest"])
+    by_path = {path: (op, ov, nv) for op, path, ov, nv in changes}
+    assert by_path["extra"] == ("+", None, True)
+    assert by_path["max_health"] == ("~", 100, 350)
+    assert by_path["picture.width"] == ("~", 64, 128)
+
+
+def test_mod_inspect_cli_summary_diff_and_json(tmp_path, monkeypatch, capsys):
+    d = _mod(tmp_path)
+    base_dump = {"container": {"wooden-chest": {"name": "wooden-chest", "max_health": 100}}}
+    mod_dump = {"container": {
+        "wooden-chest": {"name": "wooden-chest", "max_health": 150},
+        "my-chest": {"name": "my-chest", "max_health": 300},
+    }}
+
+    def fake_load(mods, *a, **k):
+        return test_runner.Result(ok=True, dump=base_dump if not mods else mod_dump)
+
+    monkeypatch.setattr(test_runner, "load_data_stage", fake_load)
+    assert lab.main(["mod", "inspect", str(d), "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["added"] == ["container/my-chest"] and out["modified"] == {"container/wooden-chest": ["max_health"]}
+
+    assert lab.main(["mod", "inspect", str(d), "my-chest", "--diff", "wooden-chest", "--json"]) == 0
+    diff_out = json.loads(capsys.readouterr().out)
+    assert diff_out["changed"]["max_health"] == {"from": 150, "to": 300}
+
+    assert lab.main(["mod", "inspect", str(d), "container/wooden-chest", "--diff", "vanilla", "--json"]) == 0
+    vdiff = json.loads(capsys.readouterr().out)
+    assert vdiff["changed"]["max_health"] == {"from": 100, "to": 150}
+
+    assert lab.main(["mod", "inspect", str(d), "--filter", "["]) == 2
+
+
+def test_save_test_discovery_and_test_json(tmp_path, monkeypatch):
+    d = _mod(tmp_path)
+    mig = d / "lab-tests" / "migration"
+    mig.mkdir(parents=True)
+    (mig / "test.lua").write_text("")
+    (mig / "test.json").write_text(json.dumps({"mode": "added-later", "ticks": 240, "settings": {"my-opt": 2}}))
+    assert own_mod.is_save_test(str(mig))
+    assert own_mod.extra_tests(str(d / "lab-tests")) == ["migration"]
+
+    seen = []
+
+    def fake_save(mods, **k):
+        seen.append((sorted(mods), k))
+        return test_runner.Result(ok=True, passes=["migrated"])
+
+    monkeypatch.setattr(test_runner, "test_save", fake_save)
+    assert lab.main(["mod", "test", str(d)]) == 0
+    assert len(seen) == 1
+    mod_names, kw = seen[0]
+    assert common.TESTS_MOD_NAME in mod_names and common.SETTINGS_MOD_NAME in mod_names and "my-mod" in mod_names
+    assert kw["ticks"] == 240 and set(kw["added_later"]) == set(mod_names)
+
+
+def test_mod_test_added_later_builtin_smoke(tmp_path, monkeypatch):
+    d = _mod(tmp_path)
+    seen = []
+    monkeypatch.setattr(test_runner, "test_save", lambda mods, **k: seen.append((mods, k)) or
+                        test_runner.Result(ok=True, passes=["mod_active"]))
+    assert lab.main(["mod", "test", str(d), "--added-later"]) == 0
+    assert len(seen) == 1 and common.TESTS_MOD_NAME in seen[0][0]
+    assert set(seen[0][1]["added_later"]) == set(seen[0][0])
+
+
+def test_mod_bench_save_and_no_baseline(tmp_path, monkeypatch, capsys):
+    d = _mod(tmp_path)
+    save = tmp_path / "factory.zip"
+    save.write_bytes(b"zip")
+    seen = {}
+
+    def fake_bench(mods, ticks, runs, factorio, **k):
+        seen.update(k)
+        return test_runner.PairedResult(ok=True, ms_per_tick=0.45, baseline_ms=None, delta_ms=None)
+
+    monkeypatch.setattr(test_runner, "benchmark_mod", fake_bench)
+    assert lab.main(["mod", "bench", str(d), "--save", str(save), "--no-baseline", "--budget-ms", "1.0"]) == 0
+    assert seen["save"] == str(save) and seen["baseline"] is False
+    assert "no baseline" in capsys.readouterr().out
+    assert lab.main(["mod", "bench", str(d), "--save", str(save), "--no-baseline", "--budget-ms", "0.2"]) == 1
+
+
+def test_action_yml_has_no_unquoted_input_interpolation_in_run():
+    text = open(os.path.join(ROOT, "action.yml"), encoding="utf-8").read()
+    assert "using: composite" in text
+    # Every ${{ inputs.* }} must appear in env: or with:/key:, never inside a bash run: block.
+    in_run = False
+    for i, line in enumerate(text.splitlines(), 1):
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if stripped.startswith("run:"):
+            in_run = True
+            run_indent = indent
+            continue
+        if in_run and stripped and indent <= run_indent:
+            in_run = False
+        if in_run:
+            assert "${{ inputs." not in line, f"action.yml:{i} interpolates inputs directly in shell run block"
