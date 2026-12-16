@@ -12,9 +12,16 @@ def errors(issues):
     return sorted({i.rule for i in issues if i.severity == "ERROR"})
 
 
-def make(tmp_path, slug="demo"):
+def make(tmp_path, slug="demo", fill=True):
+    """Copy _template; fill=True also does what a contributor must (author, agent, NOTES slug)."""
     d = tmp_path / slug
     shutil.copytree(common.scenario_dir(common.TEMPLATE), d)
+    if fill:
+        meta = json.loads((d / "scenario.json").read_text())
+        meta.update(author="tester", agent="test-suite")
+        (d / "scenario.json").write_text(json.dumps(meta))
+        notes = d / "NOTES.md"
+        notes.write_text(notes.read_text().replace("<slug>", slug))
     return d
 
 
@@ -234,3 +241,75 @@ def test_luac_non_52_warns_once_and_still_checks_syntax(monkeypatch, tmp_path):
     assert len(warns) == 1
     assert "Lua 5.4.7" in warns[0].message
     assert len(syntax_errs) == 2
+
+
+def test_prototypes_cfg_forbids_global_locale_hijack(tmp_path):
+    d = make(tmp_path, "demo")
+    loc = d / "locale" / "en"
+    (loc / "prototypes.cfg").write_text(
+        "[entity-name]\niron-plate=Hacked\ndemo-anvil=Good\n[mod-name]\ndemo-x=Bad\n",
+        encoding="utf-8",
+    )
+    issues = validator.lint_scenario(str(d))
+    rules = [i.rule for i in issues if i.severity == "ERROR"]
+    assert rules.count("locale-scope") >= 2, issues
+
+
+def test_commented_test_hook_rejected_and_single_quotes_accepted(tmp_path):
+    d = make(tmp_path, "demo")
+    (d / "control.lua").write_text('-- if script.test_arg == "test" then require("test") end\n', encoding="utf-8")
+    assert "test-hook" in errors(validator.lint_scenario(str(d)))
+    (d / "control.lua").write_text("if script.test_arg == 'test' then require('test') end\n", encoding="utf-8")
+    assert "test-hook" not in errors(validator.lint_scenario(str(d)))
+
+
+def test_unfilled_placeholders_flagged_on_real_scenarios(tmp_path):
+    d = make(tmp_path, "demo", fill=False)
+    issues = validator.lint_scenario(str(d))
+    assert any(i.rule == "placeholder" and i.severity == "ERROR" for i in issues), issues
+
+
+def test_large_non_graphics_file_rejected(tmp_path):
+    d = make(tmp_path, "demo")
+    (d / "art").mkdir()
+    (d / "art" / "huge.blend").write_bytes(b"0" * (1024 * 1024 + 10))
+    assert "file-size" in errors(validator.lint_scenario(str(d)))
+
+
+def test_png_metadata_path_leak_rejected(tmp_path):
+    from PIL import PngImagePlugin
+    d = make(tmp_path, "demo")
+    (d / "graphics").mkdir()
+    (d / "art").mkdir()
+    (d / "art" / "m.py").write_text("# blender\n", encoding="utf-8")
+    meta = PngImagePlugin.PngInfo()
+    meta.add_text("File", "/Users/alice/secret/model.blend")
+    Image.new("RGBA", (64, 64)).save(d / "graphics" / "demo-m-icon.png", pnginfo=meta)
+    assert "sprite-metadata" in errors(validator.lint_scenario(str(d)))
+
+
+def test_pr_scope_treats_template_as_core():
+    issues, slugs, core = validator.check_scope(["workbench/lab.py", "sandbox/scenarios/_template/control.lua"])
+    assert issues == [] and slugs == [] and core
+
+
+def test_sprite_specs_handles_none_filenames_and_stripes(tmp_path):
+    mod = tmp_path / "mod"
+    g = mod / "scenarios" / "demo" / "graphics"
+    g.mkdir(parents=True)
+    Image.new("RGBA", (128, 64)).save(g / "s1.png")
+    p = "__factorio-agent-lab__/scenarios/demo/graphics/"
+    proto = {
+        "a": {"filename": p + "s1.png", "width": None, "height": None},
+        "b": {"filenames": [p + "s1.png", p + "missing.png"]},
+        "c": {"width": 64, "height": 64, "stripes": [{"filename": p + "s1.png", "width_in_frames": 4, "height_in_frames": 1}]},
+    }
+    rules = sorted(i.rule for i in validator.check_sprite_specs({"x": {"demo-a": proto}}, str(mod)))
+    assert rules == ["sprite-missing", "sprite-spec"], rules
+
+
+def test_table_field_named_global_is_not_flagged(tmp_path):
+    d = make(tmp_path, "demo")
+    (d / "extra.lua").write_text("local x = cfg.global.rate\nlocal y = tbl.os.name\n", encoding="utf-8")
+    issues = [i for i in validator.lint_scenario(str(d)) if i.path.endswith("extra.lua")]
+    assert [i for i in issues if i.rule in ("no-global", "no-os-io")] == []

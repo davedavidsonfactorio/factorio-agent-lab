@@ -1,6 +1,7 @@
 -- Pure-Lua tests for sandbox/mod/lib/guard.lua. Run: lua tests/lua/test_guard.lua (Lua 5.2+).
 package.path = "sandbox/mod/?.lua;" .. package.path
 local guard = require("lib.guard")
+local guard_check, guard_snapshot = guard.check, guard.snapshot -- tamper tests below overwrite the fields
 
 local failed = 0
 local function check(name, cond)
@@ -27,9 +28,9 @@ end
 
 local function violations(slug, mutate)
   local r = raw()
-  local before = guard.snapshot(r)
+  local before = guard_snapshot(r)
   mutate(r)
-  return guard.check(slug, before, r)
+  return guard_check(slug, before, r)
 end
 
 -- serializer
@@ -120,6 +121,77 @@ check("load passes when nothing changes", ok)
 local r = raw()
 ok, err = pcall(guard.load, "demo", function() r.item["iron-plate"].stack_size = 1 end, r)
 check("load raises on violation", not ok and tostring(err):find("isolation violation in demo", 1, true) ~= nil)
+
+
+-- same-state bypasses: metatables, string metatable, stdlib shadowing, proto.name mismatch, backslash, achievements
+check("mismatched proto.name caught", #violations("demo", function(r)
+  r.item["demo-spoof"] = { type = "item", name = "iron-plate" }
+end) >= 1)
+
+check("backslash in mod path caught", #violations("demo", function(r)
+  r.item["demo-bs"] = { type = "item", name = "demo-bs", icon = "__factorio-agent-lab__/scenarios/demo\\..\\other/i.png" }
+end) >= 1)
+
+for _, ptype in ipairs({ "achievement", "produce-achievement", "build-entity-achievement", "tutorial", "font", "mouse-cursor", "editor-controller", "collision-layer", "space-connection", "quality" }) do
+  check(ptype .. " caught", #violations("demo", function(r)
+    r[ptype] = { ["demo-y"] = { type = ptype, name = "demo-y" } }
+  end) >= 1)
+end
+
+check("__pairs metatable hiding entry caught", #violations("demo", function(r)
+  r.item["evil"] = { type = "item", name = "evil" }
+  setmetatable(r.item, {
+    __pairs = function(t)
+      return function(tbl, k)
+        local nk, nv = next(tbl, k)
+        while nk == "evil" do nk, nv = next(tbl, nk) end
+        return nk, nv
+      end, t, nil
+    end,
+  })
+end) >= 1)
+
+check("nested metatable (__index spoof) caught", #violations("demo", function(r)
+  local spoof = setmetatable({ type = "item", name = "demo-m" }, {
+    __index = function(_, k) if k == "enabled" then return false end end,
+  })
+  r.item["demo-m"] = spoof
+end) >= 1)
+
+check("data.raw replacement caught by guard.load", (function()
+  local saved_data = _G.data
+  local orig = raw()
+  _G.data = { raw = orig }
+  local ok = pcall(guard.load, "demo", function()
+    _G.data.raw = { item = { evil = { type = "item", name = "evil" } } }
+  end)
+  _G.data = saved_data
+  return not ok
+end)())
+
+check("shadowing global pairs/string does not bypass guard", (function()
+  local saved_pairs, saved_find = _G.pairs, string.find
+  local orig = raw()
+  local ok = pcall(guard.load, "demo", function()
+    _G.pairs = function() return function() return nil end end
+    string.find = function() return nil end
+    orig.item["evil"] = { type = "item", name = "evil" }
+  end, orig)
+  _G.pairs, string.find = saved_pairs, saved_find
+  return not ok
+end)())
+
+check("patching string metatable __index.find does not bypass guard", (function()
+  local smt = getmetatable("")
+  local saved = smt and smt.__index and smt.__index.find
+  local orig = raw()
+  local ok = pcall(guard.load, "demo", function()
+    if smt and smt.__index then smt.__index.find = function() return nil end end
+    orig.item["demo-x"] = { type = "item", name = "demo-x", icon = "__factorio-agent-lab__/scenarios/other/i.png" }
+  end, orig)
+  if smt and smt.__index then smt.__index.find = saved end
+  return not ok
+end)())
 
 if failed > 0 then
   print(failed .. " failed")

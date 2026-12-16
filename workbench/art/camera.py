@@ -47,6 +47,7 @@ def setup(scene, tiles, px_per_tile, cfg=None, samples=96, gpu=True):
     scene.render.resolution_x = scene.render.resolution_y = int(tiles * px_per_tile)
     scene.render.image_settings.file_format = "PNG"
     scene.render.image_settings.color_mode = "RGBA"
+    scene.render.use_stamp = False  # stamps can burn local paths/dates into the PNG
     scene.view_settings.view_transform = "Standard"
     scene.view_settings.look = "None"
     world = bpy.data.worlds.new("w")

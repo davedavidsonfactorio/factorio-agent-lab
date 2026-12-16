@@ -22,10 +22,19 @@ MAX_UPS_BUDGET_MS = 5.0
 MAX_GRAPHICS_BYTES = 10 * 1024 * 1024
 MAX_PREVIEW_BYTES = 1024 * 1024
 MAX_SPRITE_PX = 4096
+MAX_FILE_BYTES = 1024 * 1024  # any single file outside graphics/ (keeps .blend files and saves out of git)
 REQUIRED = ["scenario.json", "control.lua", "test.lua", "NOTES.md"]
 FORBIDDEN = ["info.json", "data.lua", "data-updates.lua", "data-final-fixes.lua", "settings.lua",
              "settings-updates.lua", "settings-final-fixes.lua", "scenarios_manifest.lua", "description.json"]
-TEST_HOOK = re.compile(r'if\s+script\.test_arg\s*==\s*"test"\s+then\s+require\(\s*"test"\s*\)\s+end')
+TEST_HOOK = re.compile(r"""if\s+script\.test_arg\s*==\s*(["'])test\1\s+then\s+require\(?\s*(["'])test\2\s*\)?\s+end""")
+# Left in a fresh copy of _template (lab.py new-scenario fills the slug; the rest is the author's job).
+PLACEHOLDERS = {
+    "author": "your-github-handle",
+    "agent": "which agent/model built this",
+}
+SUMMARY_PLACEHOLDER = "One or two sentences players see"
+LOCALE_BANNED_SECTIONS = ("mod-name", "mod-description", "mod-setting-name", "mod-setting-description")
+PNG_PATH_RE = re.compile(r"(^|[\s\"'=:])(/(Users|home|root|tmp|var|private|mnt|opt)/|~/|[A-Za-z]:[\\/])|\.blend\b")
 ASSET_RE = re.compile(r"__factorio-agent-lab__/([^\"'\s\)\]]+)")
 
 
@@ -42,8 +51,10 @@ class Issue:
         return f"{self.severity} [{self.rule}] {loc}: {self.message}"
 
 
-def strip_lua(src: str) -> str:
-    """Blank out comments and string literals (newlines kept) so code rules don't fire inside them."""
+def strip_lua(src: str, keep_strings: bool = False) -> str:
+    """Blank out comments and string literals (newlines kept) so code rules don't fire inside them.
+
+    keep_strings=True blanks comments only, for rules that match on string contents (the test hook)."""
     out, i, n = [], 0, len(src)
 
     def long_open(pos):
@@ -76,14 +87,22 @@ def strip_lua(src: str) -> str:
             i = j
             continue
         if c == "[" and long_open(i) is not None:
-            i = skip_long(i, long_open(i))
+            if keep_strings:
+                eqs = long_open(i)
+                close = "]" + "=" * eqs + "]"
+                end = src.find(close, i)
+                end = n if end < 0 else end + len(close)
+                out.append(src[i:end])
+                i = end
+            else:
+                i = skip_long(i, long_open(i))
             continue
         if c in "\"'":
             j = i + 1
             while j < n and src[j] != c:
                 j += 2 if src[j] == "\\" else 1
             j = min(j + 1, n)
-            out.append(re.sub(r"[^\n]", " ", src[i:j]))
+            out.append(src[i:j] if keep_strings else re.sub(r"[^\n]", " ", src[i:j]))
             i = j
             continue
         out.append(c)
@@ -96,8 +115,8 @@ LUA_RULES = [
     ("lua52", re.compile(r"<<|>>|&|\||~(?!=)"), "bitwise operators are Lua 5.3+; use bit32"),
     ("lua52", re.compile(r"\bgoto\b|::\w+::"), "goto/labels: keep scenario code to plain Lua 5.2 control flow"),
     ("lua52", re.compile(r"\butf8\.|\bmath\.(type|tointeger|ult|maxinteger|mininteger)\b"), "Lua 5.3+ stdlib, not in Factorio"),
-    ("no-os-io", re.compile(r"\b(os|io)\.\w"), "os/io do not exist in Factorio's Lua sandbox"),
-    ("no-global", re.compile(r"\bglobal\s*[.\[]"), "Factorio 2.0+ renamed `global` to `storage`"),
+    ("no-os-io", re.compile(r"(?<![.\w])(os|io)\.\w"), "os/io do not exist in Factorio's Lua sandbox"),
+    ("no-global", re.compile(r"(?<![.\w])global\s*[.\[]"), "Factorio 2.0+ renamed `global` to `storage`"),
     ("no-math-random", re.compile(r"\bmath\.random(seed)?\b"), "math.random desyncs saves/multiplayer; use game.create_random_generator()"),
     ("no-active-write", re.compile(r"\.active\s*=(?!=)"), "LuaEntity.active is read-only in 2.1; use disabled_by_script"),
     ("no-fluidbox", re.compile(r"\.fluidbox\b"), "LuaEntity.fluidbox is gone in 2.1 for pumps/pipes; use get_fluid_count etc."),
@@ -186,7 +205,10 @@ def _assets(path: str, rel: str, slug: str, mod_root_for_assets: str, issues: li
                 issues.append(Issue("ERROR", "asset-exists", rel, i, f"'{m.group(0)}' does not exist"))
 
 
-def _locale(path: str, rel: str, issues: list[Issue], forbid_title_keys: bool) -> None:
+def _locale(path: str, rel: str, issues: list[Issue], forbid_title_keys: bool,
+            scope_prefix: str | None = None) -> None:
+    """scope_prefix: for prototypes.cfg, which mod_builder promotes to mod-level locale; every key must
+    start with it so a scenario cannot rename vanilla or another scenario's prototypes for everyone."""
     seen: dict[tuple[str, str], int] = {}
     section = ""
     for i, line in enumerate(open(path, encoding="utf-8", errors="replace").read().splitlines(), 1):
@@ -197,17 +219,31 @@ def _locale(path: str, rel: str, issues: list[Issue], forbid_title_keys: bool) -
             if not s.endswith("]"):
                 issues.append(Issue("ERROR", "locale-syntax", rel, i, "unterminated [section]"))
             section = s.strip("[]")
+            if scope_prefix is not None and section in LOCALE_BANNED_SECTIONS:
+                issues.append(Issue("ERROR", "locale-scope", rel, i, f"[{section}] belongs to the host mod"))
             continue
         if "=" not in s:
             issues.append(Issue("ERROR", "locale-syntax", rel, i, "expected key=value"))
             continue
         key = s.split("=", 1)[0].strip()
+        if scope_prefix is not None and section not in LOCALE_BANNED_SECTIONS and not key.startswith(scope_prefix):
+            issues.append(Issue("ERROR", "locale-scope", rel, i,
+                                f"prototype locale key '{key}' must start with '{scope_prefix}' (it is merged mod-wide)"))
         if forbid_title_keys and not section and key in ("scenario-name", "description"):
             issues.append(Issue("ERROR", "locale-generated", rel, i,
                                 f"'{key}' is generated from scenario.json title/summary; remove it"))
         if (section, key) in seen:
             issues.append(Issue("ERROR", "locale-duplicate", rel, i, f"duplicate key [{section}] {key} (first on line {seen[(section, key)]})"))
         seen[(section, key)] = i
+
+
+def _png_metadata(im, rel: str, issues: list[Issue]) -> None:
+    """Text chunks (tEXt/iTXt/zTXt) can carry the author's local paths (Blender stamps, editors)."""
+    for k, v in (getattr(im, "text", None) or {}).items():
+        if PNG_PATH_RE.search(f"{k}={v}"):
+            issues.append(Issue("ERROR", "sprite-metadata", rel, 0,
+                                f"PNG text chunk '{k}' contains a local path; re-save with workbench/art/pack.py"))
+            return
 
 
 def _sprites(gfx_dir: str, rel_dir: str, issues: list[Issue]) -> None:
@@ -230,6 +266,7 @@ def _sprites(gfx_dir: str, rel_dir: str, issues: list[Issue]) -> None:
             try:
                 with Image.open(full) as im:
                     w, h, mode = im.width, im.height, im.mode
+                    _png_metadata(im, rel, issues)
             except Exception as e:  # noqa: BLE001 - any decode failure is a lint error
                 issues.append(Issue("ERROR", "sprite-format", rel, 0, f"unreadable PNG: {e}"))
                 continue
@@ -281,9 +318,19 @@ def lint_scenario(sdir: str, slug: str | None = None) -> list[Issue]:
                 issues.append(Issue("ERROR", "scenario-json", rel, 0, f"ups_budget_ms must be in (0, {MAX_UPS_BUDGET_MS}]"))
         elif meta is not None:
             issues.append(Issue("ERROR", "scenario-json", rel, 0, "must be a JSON object"))
+        if isinstance(meta, dict) and slug != TEMPLATE:
+            for key, ph in PLACEHOLDERS.items():
+                if meta.get(key) == ph:
+                    issues.append(Issue("ERROR", "placeholder", rel, 0, f"fill in '{key}' (still the template's '{ph}')"))
+            if isinstance(meta.get("summary"), str) and meta["summary"].startswith(SUMMARY_PLACEHOLDER):
+                issues.append(Issue("ERROR", "placeholder", rel, 0, "write a real 'summary' for the scenario list"))
+    notes = os.path.join(sdir, "NOTES.md")
+    if slug != TEMPLATE and os.path.isfile(notes) and "<slug>" in open(notes, encoding="utf-8", errors="replace").read():
+        issues.append(Issue("ERROR", "placeholder", os.path.join(rel_root, "NOTES.md"), 0, "replace '<slug>' with the scenario slug"))
 
     control = os.path.join(sdir, "control.lua")
-    if os.path.isfile(control) and not TEST_HOOK.search(open(control, encoding="utf-8", errors="replace").read()):
+    if os.path.isfile(control) and not TEST_HOOK.search(
+            strip_lua(open(control, encoding="utf-8", errors="replace").read(), keep_strings=True)):
         issues.append(Issue("ERROR", "test-hook", os.path.join(rel_root, "control.lua"), 0,
                             'must end with: if script.test_arg == "test" then require("test") end'))
     test = os.path.join(sdir, "test.lua")
@@ -303,9 +350,21 @@ def lint_scenario(sdir: str, slug: str | None = None) -> list[Issue]:
                 lint_lua(full, rel, issues)
                 _assets(full, rel, slug, sdir, issues)
             elif fn.endswith(".cfg") and parts[0] == "locale":
-                _locale(full, rel, issues, forbid_title_keys=True)
+                promoted = len(parts) == 3 and parts[2] == "prototypes.cfg"
+                _locale(full, rel, issues, forbid_title_keys=not promoted,
+                        scope_prefix=f"{slug}-" if promoted else None)
+            if parts[0] not in ("graphics", "preview") and os.path.getsize(full) > MAX_FILE_BYTES:
+                issues.append(Issue("ERROR", "file-size", rel, 0,
+                                    f"{os.path.getsize(full) / 1e6:.1f} MB; files outside graphics/ must stay under 1 MB"))
             if parts[0] == "preview" and os.path.getsize(full) > MAX_PREVIEW_BYTES:
                 issues.append(Issue("ERROR", "preview-size", rel, 0, "preview files must be under 1 MB"))
+            if parts[0] == "preview" and fn.lower().endswith(".png"):
+                try:
+                    from PIL import Image
+                    with Image.open(full) as im:
+                        _png_metadata(im, rel, issues)
+                except Exception:  # noqa: BLE001 - previews are best-effort; graphics/ is checked strictly
+                    pass
             if parts[0] == "art" and not fn.endswith((".py", ".md")):
                 issues.append(Issue("WARN", "art-sources", rel, 0, "art/ is for Blender scripts; renders belong in graphics/"))
 
@@ -347,7 +406,7 @@ def lint_all(slugs: list[str] | None = None) -> list[Issue]:
     return issues
 
 
-SCENARIO_PATH = re.compile(r"^sandbox/scenarios/([^/]+)/")
+SCENARIO_PATH = re.compile(r"^sandbox/scenarios/(?!_template/)([^/]+)/")  # _template ships with the core
 
 
 def check_scope(changed: list[str]) -> tuple[list[Issue], list[str], bool]:
@@ -372,7 +431,11 @@ def check_scope(changed: list[str]) -> tuple[list[Issue], list[str], bool]:
 def check_sprite_specs(dump: dict, mod_dir: str) -> list[Issue]:
     """Headless Factorio never loads sprites, so check every lab sprite spec in a --dump-data dump
     against the real PNG: file exists, icon_size fits, and width/height x frames x lines fit the sheet."""
-    from PIL import Image
+    try:
+        from PIL import Image
+    except ImportError:
+        return [Issue("WARN", "pillow", "", 0, "Pillow not installed: sprite spec checks skipped "
+                                               "(python3 -m pip install -r requirements.txt)")]
 
     prefix = f"__{MOD_NAME}__/"
     issues: list[Issue] = []
@@ -390,6 +453,18 @@ def check_sprite_specs(dump: dict, mod_dir: str) -> list[Issue]:
                     sizes[path] = im.size
         return sizes[path]
 
+    def num(v, default: int = 0) -> int:
+        try:
+            return int(v) if v is not None and not isinstance(v, bool) else default
+        except (TypeError, ValueError):
+            return default
+
+    def dims(node) -> tuple[int, int]:
+        size = node.get("size")
+        if isinstance(size, list) and len(size) >= 2:
+            return num(size[0]), num(size[1])
+        return num(node.get("width", size)), num(node.get("height", size))
+
     def walk(node, where: str):
         if isinstance(node, list):
             for x in node:
@@ -400,7 +475,7 @@ def check_sprite_specs(dump: dict, mod_dir: str) -> list[Issue]:
         icon = node.get("icon")
         if isinstance(icon, str) and icon.startswith(prefix):
             sz = size_of(icon)
-            want = int(node.get("icon_size", 64))
+            want = num(node.get("icon_size"), 64)
             if sz is None:
                 issues.append(Issue("ERROR", "sprite-missing", where, 0, f"{icon} does not exist"))
             elif sz[0] < want or sz[1] < want:
@@ -411,18 +486,35 @@ def check_sprite_specs(dump: dict, mod_dir: str) -> list[Issue]:
             if sz is None:
                 issues.append(Issue("ERROR", "sprite-missing", where, 0, f"{fn} does not exist"))
             elif fn.lower().endswith(".png"):
-                w = int(node.get("width", node.get("size", 0) if not isinstance(node.get("size"), list) else node["size"][0]))
-                h = int(node.get("height", node.get("size", 0) if not isinstance(node.get("size"), list) else node["size"][1]))
-                frames = int(node.get("frame_count", 1)) or 1
-                line = int(node.get("line_length", 0)) or frames
-                rows = -(-frames // line) * max(1, int(node.get("direction_count", 1)))
-                need_w = int(node.get("x", 0)) + w * min(line, frames)
-                need_h = int(node.get("y", 0)) + h * rows
+                w, h = dims(node)
+                frames = num(node.get("frame_count"), 1) or 1
+                line = num(node.get("line_length")) or frames
+                rows = -(-frames // line) * max(1, num(node.get("direction_count"), 1))
+                need_w = num(node.get("x")) + w * min(line, frames)
+                need_h = num(node.get("y")) + h * rows
                 if w and h and (need_w > sz[0] or need_h > sz[1]):
                     issues.append(Issue("ERROR", "sprite-spec", where, 0,
                                         f"{fn}: spec needs {need_w}x{need_h} px ({frames} frames, line_length {line}, "
                                         f"{w}x{h} each) but the PNG is {sz[0]}x{sz[1]}"))
+        for f in node.get("filenames") or []:
+            if isinstance(f, str) and f.startswith(prefix) and size_of(f) is None:
+                issues.append(Issue("ERROR", "sprite-missing", where, 0, f"{f} does not exist"))
+        w, h = dims(node)
+        for stripe in node.get("stripes") or []:
+            sf = stripe.get("filename") if isinstance(stripe, dict) else None
+            if not (isinstance(sf, str) and sf.startswith(prefix)):
+                continue
+            sz = size_of(sf)
+            need_w = num(stripe.get("x")) + w * max(1, num(stripe.get("width_in_frames"), 1))
+            need_h = num(stripe.get("y")) + h * max(1, num(stripe.get("height_in_frames"), 1))
+            if sz is None:
+                issues.append(Issue("ERROR", "sprite-missing", where, 0, f"{sf} does not exist"))
+            elif sf.lower().endswith(".png") and w and h and (need_w > sz[0] or need_h > sz[1]):
+                issues.append(Issue("ERROR", "sprite-spec", where, 0,
+                                    f"{sf}: stripe needs {need_w}x{need_h} px ({w}x{h} frames) but the PNG is {sz[0]}x{sz[1]}"))
         for k, v in node.items():
+            if k == "stripes":
+                continue  # checked above against the parent's frame size
             if isinstance(v, (dict, list)):
                 walk(v, where)
 

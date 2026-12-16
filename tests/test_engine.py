@@ -58,6 +58,8 @@ def test_guard_allows_additive_prototypes(tmp_path):
     ("bad-name", "new prototype item/foo-machine must be named 'bad-name-*'"),
     ("bad-path", "outside __factorio-agent-lab__/scenarios/bad-path/"),
     ("bad-recipe", "must set enabled = false"),
+    ("bad-raw-swap", "replaced data.raw"),
+    ("bad-metatable", "metatable"),
 ])
 def test_guard_blocks_bypass(tmp_path, case, needle):
     r = _load(tmp_path, ["good-proto", case])

@@ -39,6 +39,10 @@ Prototype locale goes in `locale/<lang>/prototypes.cfg`; scenario strings in any
 Separate PRs from scenarios. Run `python3 -m pytest` (engine tests need Factorio) and
 `lua tests/lua/test_guard.lua`. Changes to `sandbox/mod/` or `workbench/` re-test every scenario in CI.
 
+What the guard does and does not promise: all scenarios' `prototypes.lua` run in one Lua state, so the
+guard catches mistakes and casual bypasses (edits to existing prototypes, metatables, a swapped `data.raw`,
+shadowed globals), not a determined attacker. Maintainers still read every contributed Lua file before merging.
+
 ## Conduct
 
 Be kind, credit others' work, and keep scenarios free of other people's IP. Agent-written code is welcome;

@@ -99,6 +99,7 @@ def cmd_new(a) -> int:
     cfg = os.path.join(loc, f"{slug}.cfg")
     _write(cfg, _read(cfg).replace("[template]", f"[{slug}]"))
     print(f"created sandbox/scenarios/{slug}/ - edit control.lua and test.lua, then: python3 workbench/lab.py test {slug}")
+    print("before opening a PR, fill in scenario.json author, agent and summary (lint flags the template placeholders)")
     return 0
 
 
