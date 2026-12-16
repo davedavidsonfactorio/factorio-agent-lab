@@ -754,3 +754,108 @@ def test_render_injects_art_dir_via_python_expr(tmp_path, monkeypatch):
     idx_p = seen_cmd.index("-P")
     assert idx_expr < idx_p
     assert "sys.path.insert(0," in seen_cmd[idx_expr + 1] and "art" in seen_cmd[idx_expr + 1]
+
+
+def test_instance_rejects_unsafe_mod_names_without_deleting_external_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(test_runner, "find_factorio", lambda f=None: "/bin/true")
+    monkeypatch.setattr(test_runner, "factorio_root", lambda b: str(tmp_path))
+
+    d = _mod(tmp_path / "src")
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    sentinel = victim / "keep.txt"
+    sentinel.write_text("precious")
+
+    for bad_name in (str(victim), "../victim", "a/b", "a\\b", ".", "..", "", "bad:name"):
+        with pytest.raises(ValueError):
+            test_runner.Instance({bad_name: str(d)})
+        assert sentinel.read_text() == "precious"
+
+    with test_runner.Instance({"my-mod": str(d)}) as inst:
+        for bad_name in (str(victim), "../victim", "a/b"):
+            with pytest.raises(ValueError):
+                inst.swap_mod(bad_name, str(d))
+            assert sentinel.read_text() == "precious"
+
+
+def test_upgrade_direction_and_json_validation_errors_and_bench_summary_and_stale_preview(tmp_path, monkeypatch, capsys):
+    # 1. --upgrade-from rejects equal-version and downgrade (newer source) mods, and emits JSON on --json.
+    v1 = _mod(tmp_path / "v1", name="upg", version="0.1.0")
+    v2 = _mod(tmp_path / "v2", name="upg", version="0.2.0")
+    v2_same = _mod(tmp_path / "v2s", name="upg", version="0.2.0")
+    v3 = _mod(tmp_path / "v3", name="upg", version="0.3.0")
+
+    assert lab.main(["mod", "test", str(v2), "--upgrade-from", str(v2_same), "--json"]) == 2
+    err_eq = json.loads(capsys.readouterr().out)
+    assert err_eq["ok"] is False and "strictly older" in err_eq["error"]
+
+    assert lab.main(["mod", "test", str(v2), "--upgrade-from", str(v3), "--json"]) == 2
+    err_down = json.loads(capsys.readouterr().out)
+    assert err_down["ok"] is False and "strictly older" in err_down["error"]
+
+    # 2. Exit-code-2 validation errors produce valid JSON across check, inspect, test, bench, preview.
+    assert lab.main(["mod", "check", str(v1), "--prefix", "upg-", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    assert lab.main(["mod", "inspect", str(tmp_path / "missing"), "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    assert lab.main(["mod", "test", str(v1), "--added-later", "--save", str(tmp_path / "x.zip"), "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    assert lab.main(["mod", "bench", str(v1), "--save", str(tmp_path / "missing.zip"), "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    assert lab.main(["mod", "preview", str(v1), "--offset", "nope", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # 3. bench --json --summary writes Markdown summary AND preserves over-budget error + diagnostic_error on verbose fail.
+    summary_file = tmp_path / "summary.md"
+
+    def fake_bench_diag_fail(mods, ticks, runs, factorio=None, **kw):
+        if kw.get("verbose"):
+            return test_runner.PairedResult(ok=False, reason="no verbose timing output")
+        return test_runner.PairedResult(ok=True, ms_per_tick=0.6, baseline_ms=0.1, delta_ms=0.5, deltas=[0.5])
+
+    monkeypatch.setattr(test_runner, "benchmark_mod", fake_bench_diag_fail)
+    assert lab.main(["mod", "bench", str(v1), "--budget-ms", "0.2", "--summary", str(summary_file), "--json"]) == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is False and out["over_budget"] is True
+    assert out["diagnostic_error"] == "no verbose timing output"
+    assert "### Mod UPS:" in summary_file.read_text() and "FAIL" in summary_file.read_text()
+
+    # 4. _bench_save_verbose fails when avg is present but verbose CSV block is missing.
+    class FakeNoVerboseInst:
+        def run(self, args, timeout):
+            return 0, "log" + test_runner.STDOUT_MARK + "  avg: 0.1 ms\n  avg: 0.2 ms\n"
+
+    ms, subs, _, _ = test_runner._bench_save_verbose(FakeNoVerboseInst(), "s.zip", 10, 60)
+    assert ms is None and subs is None
+
+    # 5. generate_map_preview does not falsely pass because of a stale pre-existing PNG at out_path.
+    stale = tmp_path / "stale.png"
+    stale.write_bytes(b"stale-bytes")
+
+    class FakeFailPreviewInst:
+        def __init__(self, mods, factorio=None, disabled=None):
+            self.work = str(tmp_path / "prev-work")
+            os.makedirs(self.work, exist_ok=True)
+
+        def run(self, args, timeout):
+            # Exits 0 without producing the requested preview file (stale file must not satisfy check).
+            return 0, "no output"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(test_runner, "Instance", FakeFailPreviewInst)
+    pr = test_runner.generate_map_preview({"upg": str(v1)}, str(stale), size=64)
+    assert not pr.ok
+    assert stale.read_bytes() == b"stale-bytes"
+
+    # 6. run_mod(require_finish=True) requires player=True.
+    with pytest.raises(ValueError, match="require_finish"):
+        test_runner.run_mod({"upg": str(v1)}, ticks=10, player=False, require_finish=True)

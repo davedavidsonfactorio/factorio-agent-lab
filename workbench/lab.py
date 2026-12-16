@@ -386,23 +386,31 @@ def cmd_package(a) -> int:
 # ---------------------------------------------------------------- your own mod
 
 
-def _mods_from(a) -> dict[str, str] | None:
+def _cli_err(msg: str, json_out: bool = False, code: int = 2) -> int:
+    if json_out:
+        print(json.dumps({"ok": False, "error": msg}, indent=2))
+    else:
+        print(msg)
+    return code
+
+
+def _mods_from(a, json_out: bool = False) -> dict[str, str] | None:
     """{name: dir} for the mod under test (first) and every --with mod, from their info.json."""
     mods = {}
     for d in [a.dir, *(a.with_mods or [])]:
         try:
             info = validator.read_info(d)
         except (FileNotFoundError, ValueError) as e:
-            print(f"mod: {e}")
+            _cli_err(f"mod: {e}", json_out)
             return None
         name, path = info["name"], os.path.abspath(d)
         if name in common.RESERVED_MOD_NAMES:
-            print(f"mod: {d}: the name '{name}' is reserved (the game's or the engine's own mod); rename it in info.json")
+            _cli_err(f"mod: {d}: the name '{name}' is reserved (the game's or the engine's own mod); rename it in info.json", json_out)
             return None
         if name in mods:
             if os.path.realpath(mods[name]) == os.path.realpath(path):
                 continue
-            print(f"mod: {mods[name]} and {path} are both named '{name}'; Factorio can load only one")
+            _cli_err(f"mod: {mods[name]} and {path} are both named '{name}'; Factorio can load only one", json_out)
             return None
         mods[name] = path
     return mods
@@ -412,13 +420,13 @@ def _disabled(a) -> list[str] | None:
     return [] if a.space_age else None
 
 
-def _settings_from(a) -> dict | None:
+def _settings_from(a, json_out: bool = False) -> dict | None:
     import own_mod
 
     try:
         return own_mod.parse_settings(getattr(a, "settings", None), getattr(a, "setting", None))
     except ValueError as e:
-        print(f"mod: {e}")
+        _cli_err(f"mod: {e}", json_out)
         return None
 
 
@@ -472,16 +480,14 @@ def cmd_mod_check(a) -> int:
     json_out = getattr(a, "json_out", False)
     if prefix is not None:
         if not locale:
-            print("mod check: --prefix requires --locale")
-            return 2
+            return _cli_err("mod check: --prefix requires --locale", json_out)
         if not prefix:
-            print("mod check: --prefix must not be empty")
-            return 2
+            return _cli_err("mod check: --prefix must not be empty", json_out)
 
-    mods = _mods_from(a)
+    mods = _mods_from(a, json_out)
     if mods is None:
         return 2
-    overrides = _settings_from(a)
+    overrides = _settings_from(a, json_out)
     if overrides is None:
         return 2
     main_name = next(iter(mods))
@@ -562,10 +568,11 @@ def cmd_mod_inspect(a) -> int:
     import own_mod
     import test_runner
 
-    mods = _mods_from(a)
+    json_out = getattr(a, "json_out", False)
+    mods = _mods_from(a, json_out)
     if mods is None:
         return 2
-    overrides = _settings_from(a)
+    overrides = _settings_from(a, json_out)
     if overrides is None:
         return 2
     work = tempfile.mkdtemp(prefix="lab-inspect-")
@@ -573,6 +580,8 @@ def cmd_mod_inspect(a) -> int:
         load_mods = _apply_settings(mods, overrides, work)
         mod_load = test_runner.load_data_stage(load_mods, a.factorio, disabled=_disabled(a), check_unused=False)
         if not mod_load.ok:
+            if json_out:
+                return _cli_err(f"data stage failed: {mod_load.reason}", json_out, code=1)
             print(f"FAIL data stage: {', '.join(mods)} did not load: {mod_load.reason}\n{mod_load.tail(30)}")
             return 1
 
@@ -581,6 +590,8 @@ def cmd_mod_inspect(a) -> int:
         if need_vanilla:
             base_load = test_runner.load_data_stage({}, a.factorio, disabled=_disabled(a), check_unused=False)
             if not base_load.ok:
+                if json_out:
+                    return _cli_err(f"vanilla data stage failed: {base_load.reason}", json_out, code=1)
                 print(f"FAIL vanilla data stage: {base_load.reason}\n{base_load.tail(30)}")
                 return 1
             base_dump = base_load.dump
@@ -592,8 +603,7 @@ def cmd_mod_inspect(a) -> int:
         try:
             pat = re.compile(a.filter, re.I)
         except re.error as e:
-            print(f"inspect: invalid --filter regex: {e}")
-            return 2
+            return _cli_err(f"inspect: invalid --filter regex: {e}", json_out)
 
     if a.target is None:
         summary = own_mod.diff_dumps(base_dump, mod_load.dump)
@@ -618,27 +628,22 @@ def cmd_mod_inspect(a) -> int:
 
     key, proto, ambig = own_mod.resolve_prototype(mod_load.dump, a.target)
     if ambig:
-        print(f"inspect: '{a.target}' matches multiple prototypes: {', '.join(ambig)} (use type/name)")
-        return 2
+        return _cli_err(f"inspect: '{a.target}' matches multiple prototypes: {', '.join(ambig)} (use type/name)", json_out, code=2)
     if proto is None:
-        print(f"inspect: prototype '{a.target}' not found in data.raw")
-        return 1
+        return _cli_err(f"inspect: prototype '{a.target}' not found in data.raw", json_out, code=1)
 
     if a.diff:
         if a.diff == "vanilla":
             bkey, bproto, _ = own_mod.resolve_prototype(base_dump, key)
             if bproto is None:
-                print(f"inspect: '{key}' does not exist in vanilla data.raw")
-                return 1
+                return _cli_err(f"inspect: '{key}' does not exist in vanilla data.raw", json_out, code=1)
         else:
             ref = a.diff if "/" in a.diff else f"{key.split('/', 1)[0]}/{a.diff}"
             bkey, bproto, bambig = own_mod.resolve_prototype(mod_load.dump, ref)
             if bambig:
-                print(f"inspect: '{a.diff}' matches multiple prototypes: {', '.join(bambig)} (use type/name)")
-                return 2
+                return _cli_err(f"inspect: '{a.diff}' matches multiple prototypes: {', '.join(bambig)} (use type/name)", json_out, code=2)
             if bproto is None:
-                print(f"inspect: diff base '{ref}' not found in data.raw")
-                return 1
+                return _cli_err(f"inspect: diff base '{ref}' not found in data.raw", json_out, code=1)
         changes = own_mod.diff_prototypes(proto, bproto)
         if pat:
             changes = [c for c in changes if pat.search(c[1])]
@@ -671,47 +676,70 @@ def cmd_mod_inspect(a) -> int:
     return 0
 
 
-def _validate_upgrade_from(from_dir: str, main_name: str) -> str | None:
+def _parse_version(ver: object) -> tuple[int, ...] | None:
+    if not isinstance(ver, str) or not re.match(r"^\d+(\.\d+){1,2}$", ver):
+        return None
+    parts = [int(p) for p in ver.split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def _validate_upgrade_from(from_dir: str, main_name: str, new_version: str,
+                           json_out: bool = False) -> tuple[str, str] | None:
     try:
         info = validator.read_info(from_dir)
     except (FileNotFoundError, ValueError) as e:
-        print(f"mod test: --upgrade-from {from_dir}: {e}")
+        _cli_err(f"mod test: --upgrade-from {from_dir}: {e}", json_out)
         return None
     if info["name"] != main_name:
-        print(f"mod test: --upgrade-from mod is named '{info['name']}', expected '{main_name}'")
+        _cli_err(f"mod test: --upgrade-from mod is named '{info['name']}', expected '{main_name}'", json_out)
         return None
-    return os.path.abspath(from_dir)
+    old_ver_str = info.get("version")
+    old_t = _parse_version(old_ver_str)
+    new_t = _parse_version(new_version)
+    if old_t is None:
+        _cli_err(f"mod test: --upgrade-from {from_dir}: invalid version {old_ver_str!r} (expected X.Y.Z)", json_out)
+        return None
+    if new_t is None:
+        _cli_err(f"mod test: invalid target mod version {new_version!r} (expected X.Y.Z)", json_out)
+        return None
+    if old_t >= new_t:
+        _cli_err(
+            f"mod test: --upgrade-from version ({old_ver_str}) must be strictly older than target version ({new_version})",
+            json_out,
+        )
+        return None
+    return os.path.abspath(from_dir), str(old_ver_str)
 
 
 def cmd_mod_test(a) -> int:
     import own_mod
     import test_runner
 
-    mods = _mods_from(a)
+    json_out = getattr(a, "json_out", False)
+    mods = _mods_from(a, json_out)
     if mods is None:
         return 2
-    cli_settings = _settings_from(a)
+    cli_settings = _settings_from(a, json_out)
     if cli_settings is None:
         return 2
     upgrade_from = getattr(a, "upgrade_from", None)
-    json_out = getattr(a, "json_out", False)
     mode_flags = [f for f, v in (("--added-later", a.added_later), ("--save", a.save), ("--upgrade-from", upgrade_from)) if v]
     if len(mode_flags) > 1:
-        print(f"mod test: {' and '.join(mode_flags)} cannot be used together")
-        return 2
+        return _cli_err(f"mod test: {' and '.join(mode_flags)} cannot be used together", json_out)
     if a.save and not os.path.isfile(a.save):
-        print(f"mod test: save file not found: {a.save}")
-        return 2
+        return _cli_err(f"mod test: save file not found: {a.save}", json_out)
     main_name, main_dir = next(iter(mods.items()))
-    resolved_upgrade_from = None
+    main_version = str(validator.read_info(main_dir).get("version", ""))
+    resolved_upgrade_from: tuple[str, str] | None = None
     if upgrade_from:
-        resolved_upgrade_from = _validate_upgrade_from(upgrade_from, main_name)
+        resolved_upgrade_from = _validate_upgrade_from(upgrade_from, main_name, main_version, json_out)
         if resolved_upgrade_from is None:
             return 2
     tests_dir = own_mod.tests_dir_for(a.dir, a.tests)
     if a.tests and not os.path.isdir(a.tests):
-        print(f"mod test: no such tests folder: {a.tests}")
-        return 2
+        return _cli_err(f"mod test: no such tests folder: {a.tests}", json_out)
     # Only the mod under test: --with mods are enabled alongside, their own tests are theirs to run.
     # Each entry: (kind, owner, dir_or_test_dir, slug, cfg)
     # kind == "scenario": owner is main_name or TESTS_MOD_NAME, dir is mod_dir
@@ -735,8 +763,7 @@ def cmd_mod_test(a) -> int:
             else:
                 scenario_extra.append((slug, cfg))
     except ValueError as e:
-        print(f"mod test: {e}")
-        return 2
+        return _cli_err(f"mod test: {e}", json_out)
 
     work = tempfile.mkdtemp(prefix="lab-tests-")
     try:
@@ -751,8 +778,7 @@ def cmd_mod_test(a) -> int:
             unknown = sorted(set(a.only) - {r[3] for r in runs})
             if unknown:
                 have = ", ".join(sorted({r[3] for r in runs})) or "none"
-                print(f"mod test: no test scenario named {', '.join(unknown)}; have: {have}")
-                return 2
+                return _cli_err(f"mod test: no test scenario named {', '.join(unknown)}; have: {have}", json_out)
             runs = [r for r in runs if r[3] in a.only]
 
         if a.added_later or a.save or resolved_upgrade_from:
@@ -793,26 +819,29 @@ def cmd_mod_test(a) -> int:
                 save_file = a.save
                 phase2_mods = None
                 run_base_mods = dict(mods)
+                expected_old_ver = None
                 if not save_file and mode == "save":
                     rel_save = cfg.get("save", "")
                     save_file = rel_save if os.path.isabs(rel_save) else os.path.join(d or a.dir, rel_save)
                     if not os.path.isfile(save_file):
-                        print(f"mod test: {slug}: save file not found: {save_file}")
-                        return 2
+                        return _cli_err(f"mod test: {slug}: save file not found: {save_file}", json_out)
                 if mode == "upgrade":
-                    old_dir = resolved_upgrade_from
-                    if not old_dir:
+                    upg_info = resolved_upgrade_from
+                    if not upg_info:
                         rel_from = cfg.get("from", "")
                         cand = rel_from if os.path.isabs(rel_from) else os.path.join(d or a.dir, rel_from)
-                        old_dir = _validate_upgrade_from(cand, main_name)
-                        if old_dir is None:
+                        upg_info = _validate_upgrade_from(cand, main_name, main_version, json_out)
+                        if upg_info is None:
                             return 2
+                    old_dir, expected_old_ver = upg_info
                     run_base_mods[main_name] = old_dir
                     phase2_mods = {main_name: main_dir}
                 smod = own_mod.make_save_test_mod(
                     sub_work, list(mods), test_dir=d, builtin_mod_name=main_name,
                     require_cfg_change=(mode == "added-later"),
                     require_upgrade=(mode == "upgrade"),
+                    expected_old_version=expected_old_ver,
+                    expected_new_version=main_version if mode == "upgrade" else None,
                 )
                 run_mods = _apply_settings({**run_base_mods, common.TESTS_MOD_NAME: smod}, merged_settings, sub_work)
                 if mode == "added-later" and not save_file:
@@ -877,20 +906,20 @@ def cmd_mod_test(a) -> int:
 def cmd_mod_bench(a) -> int:
     import test_runner
 
-    mods = _mods_from(a)
+    json_out = getattr(a, "json_out", False)
+    mods = _mods_from(a, json_out)
     if mods is None:
         return 2
-    overrides = _settings_from(a)
+    overrides = _settings_from(a, json_out)
     if overrides is None:
         return 2
     if a.save and not os.path.isfile(a.save):
-        print(f"mod bench: save file not found: {a.save}")
-        return 2
+        return _cli_err(f"mod bench: save file not found: {a.save}", json_out)
     if a.seed is None:
         a.seed = test_runner.BENCH_SEED
     baseline = not a.no_baseline
     verbose = getattr(a, "verbose", False)
-    json_out = getattr(a, "json_out", False)
+    diag_error = ""
     work = tempfile.mkdtemp(prefix="lab-bench-")
     try:
         bench_mods = _apply_settings(mods, overrides, work)
@@ -915,6 +944,8 @@ def cmd_mod_bench(a) -> int:
                 r.baseline_subsystems_ms = diag.baseline_subsystems_ms
                 r.subsystem_deltas_ms = diag.subsystem_deltas_ms
                 diag_subsystems = r.subsystem_deltas_ms if baseline else r.subsystems_ms
+            else:
+                diag_error = diag.reason or "diagnostic verbose benchmark failed"
     finally:
         shutil.rmtree(work, ignore_errors=True)
     if not r.ok:
@@ -923,6 +954,14 @@ def cmd_mod_bench(a) -> int:
             return 1
         print(f"bench failed: {r.reason}\n{r.tail()}")
         return 1
+    if a.summary:
+        with open(a.summary, "a") as f:
+            f.write(f"### Mod UPS: {', '.join(mods)}\n\n")
+            f.write(_md_row("ms/tick", "vanilla", "delta", "budget", "result") + "\n" + _md_row(*["---"] * 5) + "\n")
+            f.write(_md_row(f"{r.ms_per_tick:.3f}",
+                            f"{r.baseline_ms:.3f}" if r.baseline_ms is not None else "-",
+                            f"{r.delta_ms:+.3f}" if r.delta_ms is not None else "-",
+                            a.budget_ms if a.budget_ms is not None else "-", "FAIL" if over else "PASS") + "\n\n")
     top_subs = (
         test_runner.top_subsystem_deltas(diag_subsystems, limit=8, positive_only=over and not verbose)
         if diag_subsystems else []
@@ -953,6 +992,8 @@ def cmd_mod_bench(a) -> int:
             payload["subsystem_deltas_ms"] = r.subsystem_deltas_ms
         if top_subs:
             payload["top_subsystems"] = [{"name": k, "ms": v} for k, v in top_subs]
+        if diag_error:
+            payload["diagnostic_error"] = diag_error
         print(json.dumps(payload, indent=2))
         return 1 if over else 0
     verdict = "" if a.budget_ms is None else (f"; OVER budget {a.budget_ms}" if over else f"; within budget {a.budget_ms}")
@@ -974,14 +1015,8 @@ def cmd_mod_bench(a) -> int:
                 print(f"    {name}: {val:+.3f} ms/tick{extra}")
             else:
                 print(f"    {name}: {val:.3f} ms/tick")
-    if a.summary:
-        with open(a.summary, "a") as f:
-            f.write(f"### Mod UPS: {', '.join(mods)}\n\n")
-            f.write(_md_row("ms/tick", "vanilla", "delta", "budget", "result") + "\n" + _md_row(*["---"] * 5) + "\n")
-            f.write(_md_row(f"{r.ms_per_tick:.3f}",
-                            f"{r.baseline_ms:.3f}" if r.baseline_ms is not None else "-",
-                            f"{r.delta_ms:+.3f}" if r.delta_ms is not None else "-",
-                            a.budget_ms if a.budget_ms is not None else "-", "FAIL" if over else "PASS") + "\n\n")
+    elif diag_error:
+        print(f"  subsystem breakdown unavailable: {diag_error}")
     return 1 if over else 0
 
 
@@ -1000,30 +1035,27 @@ def _parse_offset(raw: str | None) -> tuple[int, int] | None:
 def cmd_mod_preview(a) -> int:
     import test_runner
 
-    mods = _mods_from(a)
+    json_out = getattr(a, "json_out", False)
+    mods = _mods_from(a, json_out)
     if mods is None:
         return 2
-    overrides = _settings_from(a)
+    overrides = _settings_from(a, json_out)
     if overrides is None:
         return 2
     if a.size < 1:
-        print("mod preview: --size must be >= 1")
-        return 2
+        return _cli_err("mod preview: --size must be >= 1", json_out)
     try:
         offset = _parse_offset(a.offset)
     except ValueError as e:
-        print(f"mod preview: {e}")
-        return 2
+        return _cli_err(f"mod preview: {e}", json_out)
     mgs = None
     if a.map_gen_settings:
         try:
             mgs = json.load(open(a.map_gen_settings, encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as e:
-            print(f"mod preview: --map-gen-settings {a.map_gen_settings}: {e}")
-            return 2
+            return _cli_err(f"mod preview: --map-gen-settings {a.map_gen_settings}: {e}", json_out)
         if not isinstance(mgs, dict):
-            print(f"mod preview: --map-gen-settings {a.map_gen_settings}: must be a JSON object")
-            return 2
+            return _cli_err(f"mod preview: --map-gen-settings {a.map_gen_settings}: must be a JSON object", json_out)
     quantities: list[str] = []
     for item in a.quantities or []:
         quantities.extend(p.strip() for p in item.split(",") if p.strip())

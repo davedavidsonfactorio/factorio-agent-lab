@@ -382,9 +382,18 @@ def test_run_mod_player_added_later_phase2_upgrade_and_mod_files(tmp_path):
         '  end\n'
         'end)\n',
     )
-    r = test_runner.run_mod({"lab-standalone": pmod}, ticks=30, player=True, require_checks=True)
+    r = test_runner.run_mod({"lab-standalone": pmod}, ticks=30, player=True, require_checks=True, require_finish=True)
     assert r.ok, r.reason + "\n" + r.tail()
     assert "player_created" in r.passes and "player_1_exists" in r.passes
+
+    # 1b. player=True with require_finish=True fails if a test logs PASS but times out without finish_test.
+    p_nofinish = _standalone_mod(
+        tmp_path / "pnf",
+        'script.on_init(function() log("LAB-TEST PASS init_only") end)\n',
+    )
+    r_nf = test_runner.run_mod({"lab-standalone": p_nofinish}, ticks=5, player=True,
+                               require_checks=True, require_finish=True)
+    assert not r_nf.ok and "finish_test" in r_nf.reason, (r_nf.ok, r_nf.reason)
 
     # 2. added_later: mod is disabled during --create and triggers on_configuration_changed in Phase 2.
     amod = _standalone_mod(
@@ -478,11 +487,12 @@ def test_mod_test_upgrade_from_and_json(tmp_path, capsys):
         'end)\n'
         'remote.add_interface("upg-cli", { val = function() return storage.val end })\n'
     )
-    # Built-in --upgrade-from smoke test with --json.
+    # Built-in --upgrade-from smoke test with --json verifies exact old/new versions.
     assert lab.main(["mod", "test", str(v2), "--upgrade-from", str(v1), "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["ok"] is True and out["passed"] == 1
-    assert "upgrade_old_and_new_version_seen" in out["tests"][0]["passes"]
+    assert "upgrade_old_version" in out["tests"][0]["passes"]
+    assert "upgrade_new_version" in out["tests"][0]["passes"]
 
     # Declarative lab-tests/<name>/test.json mode="upgrade" runs automatically under `lab mod test`.
     ut = v2 / "lab-tests" / "v1-to-v2"

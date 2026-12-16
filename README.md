@@ -51,7 +51,8 @@ set `FACTORIO_BIN`. Blender 4.2+ only for custom art. Same checks in GitHub Acti
   benchmarked in alternating rounds, so the ms/tick delta survives a busy machine. Pass `--verbose` (or hit
   `--budget-ms`) for per-subsystem timing deltas (`scriptUpdate`, `entityUpdate`, etc.).
 - **`lab mod preview`**: renders a deterministic headless mapgen PNG (`--generate-map-preview`) and reports
-  entity/resource quantities (`--quantities`). Every `lab mod` command and `lab doctor` supports `--json`.
+  entity/resource quantities (`--quantities`). `lab doctor` and `lab mod check|inspect|test|bench|preview`
+  support `--json`.
 - **`lab mod render`**: runs your Blender script with a camera calibrated against vanilla sprites (45 degree
   ortho, sun from the left) on Cycles with the best GPU backend it finds, then packs sprite sheets, shadow,
   icon and previews.

@@ -27,7 +27,7 @@ lab mod preview my-mod --quantities iron-ore,copper-ore  # headless mapgen PNG +
   runner wraps them in a generated `agent-lab-tests` mod inside the throwaway instance. `scenarios/<name>/`
   with a `test.lua` also runs, but players see those scenarios.
 - Optional `lab-tests/<name>/test.json` configures per-test options: `{"mode": "added-later" | "upgrade" | "save" | "scenario", "from": "../old-mod", "save": "path.zip", "settings": {"my-mod-opt": 5}, "ticks": 600, "seed": 12345}`. A `mode: "added-later"`, `"upgrade"`, or `"save"` test only needs `test.lua` (no `control.lua`) and runs via `--test-save`.
-- Every `lab mod` command and `lab doctor` accepts `--json` for structured machine-readable output.
+- `lab doctor` and `lab mod check|inspect|test|bench|preview` accept `--json` for structured machine-readable output.
 - Pass `--settings FILE` or `--setting KEY=VALUE` on `check`, `inspect`, `test`, or `bench` to override mod settings via a generated `agent-lab-settings` mod (`settings-final-fixes.lua`).
 - Each mod and the scenario have their **own `storage`**: a test cannot read your mod's `storage`. Expose what
   tests need with `remote.add_interface("<mod>", {...})` and read it with `remote.call`. `lab mod new` shows it.

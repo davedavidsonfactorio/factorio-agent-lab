@@ -123,6 +123,25 @@ def _write_mod_files(mod_dst: str, files: dict[str, str]) -> None:
             f.write(content)
 
 
+def _validate_mod_name(name: str) -> str:
+    """Ensure a mod name is a single safe path component inside the throwaway mods/ directory."""
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise ValueError(f"invalid mod name: {name!r}")
+    if name in (".", "..") or "/" in name or "\\" in name or ":" in name or os.path.isabs(name):
+        raise ValueError(f"mod name must be a single path component, got {name!r}")
+    return name
+
+
+def _mod_dest(mods_dir: str, name: str) -> str:
+    safe_name = _validate_mod_name(name)
+    mods_real = os.path.realpath(mods_dir)
+    dst = os.path.join(mods_real, safe_name)
+    # Check lexical parent containment without resolving a final symlink target.
+    if os.path.dirname(os.path.abspath(dst)) != mods_real:
+        raise ValueError(f"mod destination escapes mods directory: {name!r}")
+    return dst
+
+
 def _remove_mod_entry(path: str) -> None:
     if os.path.islink(path) or os.path.isfile(path):
         os.unlink(path)
@@ -130,8 +149,12 @@ def _remove_mod_entry(path: str) -> None:
         shutil.rmtree(path)
 
 
-def _install_mod_entry(src: str, dst: str, files: dict[str, str] | None = None) -> None:
-    _remove_mod_entry(dst)
+def _install_mod_entry(src: str, dst: str, files: dict[str, str] | None = None,
+                       allow_replace: bool = False) -> None:
+    if os.path.lexists(dst):
+        if not allow_replace:
+            raise FileExistsError(f"refusing to overwrite existing mod entry: {dst}")
+        _remove_mod_entry(dst)
     if files:
         _copy_mod_safe(src, dst)
         _write_mod_files(dst, files)
@@ -151,6 +174,8 @@ class Instance:
                  mod_files: dict[str, dict[str, str]] | None = None):
         if harness and HARNESS_NAME not in mods:
             mods = {**mods, HARNESS_NAME: HARNESS_MOD}
+        for name in mods:
+            _validate_mod_name(name)
         if mod_files:
             unknown = sorted(set(mod_files) - set(mods))
             if unknown:
@@ -165,8 +190,8 @@ class Instance:
         self._mod_names = list(mods)
         try:
             for name, src in mods.items():
-                dst = os.path.join(self.mods, name)
-                _install_mod_entry(src, dst, (mod_files or {}).get(name))
+                dst = _mod_dest(self.mods, name)
+                _install_mod_entry(src, dst, (mod_files or {}).get(name), allow_replace=False)
         except Exception:
             if not self.keep:
                 shutil.rmtree(self.work, ignore_errors=True)
@@ -180,8 +205,8 @@ class Instance:
 
     def swap_mod(self, name: str, src: str, files: dict[str, str] | None = None) -> None:
         """Replace or add `name` inside this throwaway mods/ directory without modifying any source checkout."""
-        dst = os.path.join(self.mods, name)
-        _install_mod_entry(src, dst, files)
+        dst = _mod_dest(self.mods, name)
+        _install_mod_entry(src, dst, files, allow_replace=True)
         if name not in self._mod_names:
             self._mod_names.append(name)
 
@@ -532,9 +557,9 @@ def _bench_save_verbose(inst: "Instance", save: str, ticks: int, timeout: int,
                         "--benchmark-verbose", verbose_metrics], timeout)
     avgs = [float(x) for x in _AVG.findall(log)][1:]
     vruns = parse_verbose_timings(log)[1:]
-    ms = avgs[0] if rc == 0 and avgs else None
-    subs = vruns[0] if rc == 0 and vruns else None
-    return ms, subs, log, rc
+    if rc != 0 or not avgs or not vruns:
+        return None, None, log, rc
+    return avgs[0], vruns[0], log, rc
 
 
 def benchmark_paired(mod_dir: str, slug: str, ticks: int = 600, rounds: int = 3, factorio: str | None = None,
@@ -654,22 +679,26 @@ def run_mod(mod_dirs: dict[str, str], ticks: int = 0, runs: int = 1, factorio: s
             phase2_mods: dict[str, str] | None = None,
             mod_files: dict[str, dict[str, str]] | None = None,
             result_prefix: str = "LAB-TEST", harness: bool = False,
-            keep: bool = False) -> Result:
+            require_finish: bool | None = None, keep: bool = False) -> Result:
     """Load your own mods on a fresh map: --create a map, then (ticks > 0) run Phase 2 via --benchmark
     (or --test-save when player=True so game.players[1] joins and on_player_created / GUI work).
 
     Optional overhaul-mod hooks:
-      player:        run Phase 2 with --test-save --test-ticks N --test-arg test instead of --benchmark
-      added_later:   mods kept disabled during --create and enabled before Phase 2 (on_configuration_changed)
-      phase2_mods:   {name: dir} swapped into the throwaway mods/ dir between --create and Phase 2 (upgrades)
-      mod_files:     {name: {rel_path: text}} written into a safe copy of that mod in the throwaway instance
-      result_prefix: log marker prefix (default "LAB-TEST") for "<PREFIX> PASS/FAIL <name> [detail]" lines
-      harness:       enable agent-lab-harness alongside your mods (default False)
+      player:         run Phase 2 with --test-save --test-ticks N --test-arg test instead of --benchmark
+      added_later:    mods kept disabled during --create and enabled before Phase 2 (on_configuration_changed)
+      phase2_mods:    {name: dir} swapped into the throwaway mods/ dir between --create and Phase 2 (upgrades)
+      mod_files:      {name: {rel_path: text}} written into a safe copy of that mod in the throwaway instance
+      result_prefix:  log marker prefix (default "LAB-TEST") for "<PREFIX> PASS/FAIL <name> [detail]" lines
+      harness:        enable agent-lab-harness alongside your mods (default False)
+      require_finish: require Factorio's "Test passed at tick" marker in Phase 2 (defaults to True when
+                      player=True and harness=True; False for fixed-tick player runs without harness)
     """
     if not result_prefix or not result_prefix.strip():
         raise ValueError("run_mod: result_prefix must be a non-empty string")
     if ticks < 0:
         raise ValueError("run_mod: ticks must be >= 0")
+    if require_finish and not player:
+        raise ValueError("run_mod: require_finish requires player=True")
     if (player or added_later or phase2_mods) and ticks <= 0:
         raise ValueError("run_mod: player, added_later, and phase2_mods require ticks > 0")
     later = set(added_later or [])
@@ -682,11 +711,13 @@ def run_mod(mod_dirs: dict[str, str], ticks: int = 0, runs: int = 1, factorio: s
         if unknown_files:
             raise ValueError(f"run_mod: mod_files references unknown mod(s): {', '.join(unknown_files)}")
 
+    enforce_finish = bool(player and harness) if require_finish is None else bool(require_finish)
     phase1_files = {k: v for k, v in (mod_files or {}).items() if k in mod_dirs} or None
     result_re = _RESULT if result_prefix == "LAB-TEST" else re.compile(
         rf"{re.escape(result_prefix)} (PASS|FAIL) (\S+) ?(.*)"
     )
     res = Result()
+    phase2_log = ""
     with Instance(mod_dirs, factorio, keep=keep, disabled=disabled, harness=harness,
                   mod_files=phase1_files) as inst:
         if later:
@@ -715,9 +746,11 @@ def run_mod(mod_dirs: dict[str, str], ticks: int = 0, runs: int = 1, factorio: s
                 inst.set_enabled(post_enabled, disabled)
             if player:
                 rc, log = inst.run(["--test-save", save, "--test-ticks", str(ticks), "--test-arg", "test"], timeout)
+                phase2_log = log
             else:
                 rc, log = inst.run(["--benchmark", save, "--benchmark-ticks", str(ticks),
                                     "--benchmark-runs", str(runs)], timeout)
+                phase2_log = log
                 avgs = [float(x) for x in _AVG.findall(log)]
                 if avgs:
                     res.ms_per_tick = statistics.median(avgs)
@@ -728,9 +761,12 @@ def run_mod(mod_dirs: dict[str, str], ticks: int = 0, runs: int = 1, factorio: s
         for kind, name, detail in result_re.findall("\n".join(_logfile_part(x) for x in logs)):
             (res.passes if kind == "PASS" else res.fails).append(name if kind == "PASS" else f"{name} {detail}".strip())
         clean = os.path.exists(save) and all(r == 0 for r in rcs)
-        res.ok = bool(clean and not res.fails and (res.passes or not require_checks))
+        finish_ok = (not enforce_finish) or (_PASSED.search(phase2_log) is not None)
+        res.ok = bool(clean and finish_ok and not res.fails and (res.passes or not require_checks))
         if clean and res.fails:
             res.reason = f"{len(res.fails)} failed check(s)"
+        elif clean and not finish_ok:
+            res.reason = "test never called script.finish_test(true) before --test-ticks ran out"
         elif clean and not res.ok:
             res.reason = f"no passing checks (require_checks: the mod must log at least one {result_prefix} PASS)"
         elif not res.ok:
@@ -788,16 +824,18 @@ def benchmark_mod(mod_dirs: dict[str, str], ticks: int = 600, rounds: int = 3, f
                         ms, log, rc = _bench_save(inst, saves[name], ticks, timeout)
                         subs = None
                     res.log += f"\n=== benchmark {name} ===\n" + log
-                    if ms is None:
+                    if ms is None or (verbose and subs is None):
                         res.rc = rc
-                        res.reason = f"--benchmark {name} failed (exit {rc}): {_first_error(log) or 'no timing output'}"
+                        what = "no verbose timing output" if (verbose and ms is not None) else "no timing output"
+                        res.reason = f"--benchmark {name} failed (exit {rc}): {_first_error(log) or what}"
                         return res
                     pair.append(ms)
                     pair_subs.append(subs)
                 base.append(pair[0])
                 mod.append(pair[1])
                 deltas.append(pair[1] - pair[0])
-                if verbose and pair_subs[0] and pair_subs[1]:
+                if verbose:
+                    assert pair_subs[0] is not None and pair_subs[1] is not None
                     base_subs.append(pair_subs[0])
                     mod_subs.append(pair_subs[1])
                     keys = set(pair_subs[0]) | set(pair_subs[1])
@@ -810,12 +848,14 @@ def benchmark_mod(mod_dirs: dict[str, str], ticks: int = 600, rounds: int = 3, f
                     ms, log, rc = _bench_save(inst, saves["mod"], ticks, timeout)
                     subs = None
                 res.log += "\n=== benchmark mod ===\n" + log
-                if ms is None:
+                if ms is None or (verbose and subs is None):
                     res.rc = rc
-                    res.reason = f"--benchmark mod failed (exit {rc}): {_first_error(log) or 'no timing output'}"
+                    what = "no verbose timing output" if (verbose and ms is not None) else "no timing output"
+                    res.reason = f"--benchmark mod failed (exit {rc}): {_first_error(log) or what}"
                     return res
                 mod.append(ms)
-                if verbose and subs:
+                if verbose:
+                    assert subs is not None
                     mod_subs.append(subs)
         res.rc = 0
         res.baseline_ms = statistics.median(base) if base else None
@@ -912,16 +952,18 @@ def benchmark_configs(mod_dirs: dict[str, str], *, config_a: dict | None = None,
                     ms, log, rc = _bench_save(inst, spath, ticks, timeout)
                     subs = None
                 res.log += f"\n=== benchmark {tag} ===\n" + log
-                if ms is None:
+                if ms is None or (verbose and subs is None):
                     res.rc = rc
-                    res.reason = f"--benchmark {tag} failed (exit {rc}): {_first_error(log) or 'no timing output'}"
+                    what = "no verbose timing output" if (verbose and ms is not None) else "no timing output"
+                    res.reason = f"--benchmark {tag} failed (exit {rc}): {_first_error(log) or what}"
                     return res
                 pair_ms[tag] = ms
                 pair_sub[tag] = subs
             a_vals.append(pair_ms["a"])
             b_vals.append(pair_ms["b"])
             deltas.append(pair_ms["b"] - pair_ms["a"])
-            if verbose and pair_sub["a"] and pair_sub["b"]:
+            if verbose:
+                assert pair_sub["a"] is not None and pair_sub["b"] is not None
                 a_subs.append(pair_sub["a"])
                 b_subs.append(pair_sub["b"])
                 keys = set(pair_sub["a"]) | set(pair_sub["b"])
@@ -957,7 +999,8 @@ def generate_map_preview(mod_dirs: dict[str, str], out_path: str, size: int = 51
         os.makedirs(parent, exist_ok=True)
     res = PreviewResult(out_path=abs_out)
     with Instance(mod_dirs, factorio, disabled=disabled) as inst:
-        args = ["--generate-map-preview", abs_out, "--map-preview-size", str(size)]
+        tmp_out = os.path.join(inst.work, "preview.png")
+        args = ["--generate-map-preview", tmp_out, "--map-preview-size", str(size)]
         if offset is not None:
             args += ["--map-preview-offset", f"{offset[0]},{offset[1]}"]
         if planet:
@@ -977,7 +1020,20 @@ def generate_map_preview(mod_dirs: dict[str, str], out_path: str, size: int = 51
         res.rc = rc
         res.log = log
         res.quantities = parse_quantities(log)
-        res.ok = rc == 0 and os.path.isfile(abs_out)
-        if not res.ok:
+        produced = rc == 0 and os.path.isfile(tmp_out) and os.path.getsize(tmp_out) > 0
+        if not produced:
+            res.ok = False
             res.reason = _first_error(log) or f"--generate-map-preview failed (exit {rc})"
+            return res
+        # Stage in destination directory before os.replace so cross-filesystem moves stay atomic.
+        fd, stage_path = tempfile.mkstemp(prefix=".lab-preview-", suffix=".tmp", dir=parent or ".")
+        os.close(fd)
+        try:
+            shutil.copyfile(tmp_out, stage_path)
+            os.replace(stage_path, abs_out)
+        except Exception:
+            if os.path.exists(stage_path):
+                os.unlink(stage_path)
+            raise
+        res.ok = True
         return res

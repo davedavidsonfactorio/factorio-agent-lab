@@ -118,14 +118,16 @@ def make_tests_mod(tests_dir: str, out_root: str, depends: list[str], names: lis
 
 def make_save_test_mod(out_root: str, depends: list[str], test_dir: str | None = None,
                        builtin_mod_name: str | None = None, require_cfg_change: bool = True,
-                       require_upgrade: bool = False) -> str:
+                       require_upgrade: bool = False,
+                       expected_old_version: str | None = None,
+                       expected_new_version: str | None = None) -> str:
     """Build a throwaway agent-lab-tests mod whose root control.lua runs a --test-save test.
 
     If test_dir is given, copies its files into the mod root (writing a thin control.lua if absent).
     If test_dir is None, writes a built-in smoke test using save-relative scheduling (`t.after`), so it
     works on both fresh saves and saves that have already advanced thousands of ticks. `require_cfg_change`
     asserts `on_configuration_changed` saw `builtin_mod_name`; `require_upgrade` also asserts `old_version`
-    and `new_version` were both present (v1 -> v2 upgrade)."""
+    and `new_version` matched the expected upgrade pair."""
     mod_dir = os.path.join(out_root, TESTS_MOD_NAME)
     if os.path.exists(mod_dir):
         shutil.rmtree(mod_dir)
@@ -138,19 +140,34 @@ def make_save_test_mod(out_root: str, depends: list[str], test_dir: str | None =
         os.makedirs(mod_dir)
         mod_lit = to_lua(builtin_mod_name or "")
         cfg_check = '  t.check("on_configuration_changed_fired", saw_cfg)\n' if (require_cfg_change or require_upgrade) else ""
-        upg_check = '  t.check("upgrade_old_and_new_version_seen", saw_upgrade)\n' if require_upgrade else ""
+        if require_upgrade:
+            if expected_old_version and expected_new_version:
+                old_lit = to_lua(expected_old_version)
+                new_lit = to_lua(expected_new_version)
+                upg_check = (
+                    f'  t.eq("upgrade_old_version", saw_old_version, {old_lit})\n'
+                    f'  t.eq("upgrade_new_version", saw_new_version, {new_lit})\n'
+                )
+            else:
+                upg_check = '  t.check("upgrade_old_and_new_version_seen", saw_old_version ~= nil and saw_new_version ~= nil)\n'
+        else:
+            upg_check = ""
         with open(os.path.join(mod_dir, "control.lua"), "w", encoding="utf-8", newline="\n") as f:
             f.write('if script.test_arg == "test" then require("test") end\n')
         with open(os.path.join(mod_dir, "test.lua"), "w", encoding="utf-8", newline="\n") as f:
             f.write(
                 'local t = require("__agent-lab-harness__.harness")\n'
                 'local saw_cfg = false\n'
-                'local saw_upgrade = false\n'
+                'local saw_old_version = nil\n'
+                'local saw_new_version = nil\n'
                 'local start_tick = nil\n'
                 'script.on_configuration_changed(function(ev)\n'
                 f'  local mc = ev.mod_changes and ev.mod_changes[{mod_lit}] or nil\n'
                 '  saw_cfg = mc ~= nil\n'
-                '  saw_upgrade = mc ~= nil and mc.old_version ~= nil and mc.new_version ~= nil\n'
+                '  if mc then\n'
+                '    saw_old_version = mc.old_version\n'
+                '    saw_new_version = mc.new_version\n'
+                '  end\n'
                 'end)\n'
                 't.after(1, function()\n'
                 '  start_tick = game.tick\n'
@@ -476,9 +493,10 @@ lab mod preview . --quantities iron-ore,copper-ore  # headless mapgen PNG previe
 lab api search <term>              # the 2.1 API reference that ships with the game: check before you call
 ```
 
-Every `lab mod` command accepts `--json` for structured output. Skills in the engine checkout's `skills/`:
-factorio-2-1-api, headless-testing, blender-sprites. Do not trust memory of Factorio 1.1/2.0 APIs. Done means
-`lab mod check .` and `lab mod test .` pass; never claim a pass you did not see in the output.
+`lab doctor` and `lab mod check|inspect|test|bench|preview` accept `--json` for structured output. Skills in
+the engine checkout's `skills/`: factorio-2-1-api, headless-testing, blender-sprites. Do not trust memory of
+Factorio 1.1/2.0 APIs. Done means `lab mod check .` and `lab mod test .` pass; never claim a pass you did not
+see in the output.
 '''
 
 
