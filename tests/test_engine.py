@@ -80,3 +80,24 @@ def test_paired_benchmark_cancels_baseline_drift(tmp_path):
     assert r.ok, r.reason
     assert r.baseline_ms > 0 and r.ms_per_tick > 0
     assert abs(r.delta_ms) < 0.5, r.delta_ms  # smoke bound; drift cancellation is unit-tested
+
+
+def _standalone_mod(root, control):
+    d = root / "lab-standalone"
+    d.mkdir(parents=True)
+    (d / "info.json").write_text('{"name":"lab-standalone","version":"0.0.1","title":"t","author":"t",'
+                                 '"factorio_version":"2.1","dependencies":["base >= 2.1.0"]}')
+    (d / "control.lua").write_text(control)
+    return str(d)
+
+
+def test_run_mod_standalone_pass_and_fail_reason(tmp_path):
+    ok = _standalone_mod(tmp_path / "a",
+                         'script.on_init(function() log("LAB-TEST PASS init_ran") end)')
+    r = test_runner.run_mod({"lab-standalone": ok}, ticks=60)
+    assert r.ok and r.passes == ["init_ran"] and r.ms_per_tick is not None, r.reason
+    bad = _standalone_mod(tmp_path / "b",
+                          'script.on_init(function() log("LAB-TEST FAIL init_ran boom") end)')
+    r = test_runner.run_mod({"lab-standalone": bad})
+    assert not r.ok and r.fails == ["init_ran boom"]
+    assert r.reason == "1 failed check(s)", r.reason

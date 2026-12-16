@@ -354,7 +354,7 @@ def benchmark_delta(mod_dir: str, slug: str, ticks: int = 600, runs: int = 3, fa
 
 def load_data_stage(mod_dirs: dict[str, str], factorio: str | None = None, timeout: int = 300,
                     disabled: list[str] | None = None) -> Result:
-    """Load the data stage only (--dump-data). ok means every mod loaded; the dump path is in reason.
+    """Load the data stage only (--dump-data). ok means every mod loaded; the parsed data.raw dump is in .dump.
     disabled: mods to switch off (default: the DLC mods; pass [] to load Space Age and friends)."""
     with Instance(mod_dirs, factorio, disabled=disabled) as inst:
         rc, log = inst.run(["--dump-data"], timeout)
@@ -396,7 +396,10 @@ def run_mod(mod_dirs: dict[str, str], ticks: int = 0, runs: int = 1, factorio: s
         res.rc = rcs[-1]
         for kind, name, detail in _RESULT.findall("\n".join(_logfile_part(x) for x in logs)):
             (res.passes if kind == "PASS" else res.fails).append(name if kind == "PASS" else f"{name} {detail}".strip())
-        res.ok = os.path.exists(save) and all(r == 0 for r in rcs) and not res.fails
-        if not res.ok:
+        clean = os.path.exists(save) and all(r == 0 for r in rcs)
+        res.ok = clean and not res.fails
+        if clean and res.fails:
+            res.reason = f"{len(res.fails)} failed check(s)"
+        elif not res.ok:
             res.reason = _first_error(res.log) or f"exit codes {rcs}"
         return res
