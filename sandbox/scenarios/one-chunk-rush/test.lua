@@ -27,6 +27,37 @@ t.at(1, function()
   t.check("spawn_on_chunk", game.forces.player.get_spawn_position(surface).x == 0)
 end)
 
+local asm
+
+t.at(2, function()
+  local surface = game.surfaces["one-chunk"]
+  -- The pond must take an offshore pump somewhere on its shore.
+  local pump_ok = false
+  for x = -4, 3 do
+    for y = 8, 15 do
+      for _, dir in ipairs({ defines.direction.north, defines.direction.east, defines.direction.south, defines.direction.west }) do
+        if not pump_ok and surface.can_place_entity({ name = "offshore-pump", position = { x + 0.5, y + 0.5 }, direction = dir, force = "player" }) then
+          pump_ok = true
+        end
+      end
+    end
+  end
+  t.check("pond_takes_offshore_pump", pump_ok)
+  -- Steam engine -> small pole -> assembler: power reaches a machine inside the chunk.
+  local engine = surface.create_entity({ name = "steam-engine", position = { -8, -4 }, direction = defines.direction.north, force = "player" })
+  t.check("engine_placed", engine ~= nil)
+  engine.insert_fluid({ name = "steam", amount = 200, temperature = 165 })
+  surface.create_entity({ name = "small-electric-pole", position = { -5.5, -4.5 }, force = "player" })
+  asm = surface.create_entity({ name = "assembling-machine-1", position = { -2.5, -4.5 }, force = "player" })
+  asm.set_recipe("electronic-circuit")
+  asm.insert({ name = "iron-plate", count = 10 })
+  asm.insert({ name = "copper-cable", count = 30 })
+end)
+
+t.at(120, function()
+  t.check("assembler_powered_and_crafting", asm.valid and asm.products_finished > 0, asm.valid and asm.products_finished)
+end)
+
 t.at(70, function()
   local label = t.player().gui.top.one_chunk_rush_status
   t.check("status_label", label ~= nil)

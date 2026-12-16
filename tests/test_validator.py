@@ -313,3 +313,27 @@ def test_table_field_named_global_is_not_flagged(tmp_path):
     (d / "extra.lua").write_text("local x = cfg.global.rate\nlocal y = tbl.os.name\n", encoding="utf-8")
     issues = [i for i in validator.lint_scenario(str(d)) if i.path.endswith("extra.lua")]
     assert [i for i in issues if i.rule in ("no-global", "no-os-io")] == []
+
+
+def test_png_text_chunk_after_idat_is_caught(tmp_path):
+    import struct
+    import zlib
+    d = make(tmp_path, "demo")
+    (d / "graphics").mkdir()
+    (d / "art").mkdir()
+    (d / "art" / "m.py").write_text("# blender\n", encoding="utf-8")
+    png = d / "graphics" / "demo-m-icon.png"
+    Image.new("RGBA", (64, 64)).save(png)
+    data = png.read_bytes()
+    body = b"Comment\x00C:\\Users\\alice\\model.blend"
+    chunk = struct.pack(">I", len(body)) + b"tEXt" + body + struct.pack(">I", zlib.crc32(b"tEXt" + body))
+    iend = data.rindex(b"IEND") - 4
+    png.write_bytes(data[:iend] + chunk + data[iend:])
+    assert "sprite-metadata" in errors(validator.lint_scenario(str(d)))
+
+
+def test_notes_may_quote_slug_placeholder(tmp_path):
+    d = make(tmp_path, "demo")
+    notes = d / "NOTES.md"
+    notes.write_text(notes.read_text() + "\nRun `lab.py test <slug>` from the repo root.\n")
+    assert "placeholder" not in errors(validator.lint_scenario(str(d)))

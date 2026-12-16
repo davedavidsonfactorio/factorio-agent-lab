@@ -266,6 +266,7 @@ def _sprites(gfx_dir: str, rel_dir: str, issues: list[Issue]) -> None:
             try:
                 with Image.open(full) as im:
                     w, h, mode = im.width, im.height, im.mode
+                    im.load()  # text chunks after IDAT are only read on load
                     _png_metadata(im, rel, issues)
             except Exception as e:  # noqa: BLE001 - any decode failure is a lint error
                 issues.append(Issue("ERROR", "sprite-format", rel, 0, f"unreadable PNG: {e}"))
@@ -325,7 +326,8 @@ def lint_scenario(sdir: str, slug: str | None = None) -> list[Issue]:
             if isinstance(meta.get("summary"), str) and meta["summary"].startswith(SUMMARY_PLACEHOLDER):
                 issues.append(Issue("ERROR", "placeholder", rel, 0, "write a real 'summary' for the scenario list"))
     notes = os.path.join(sdir, "NOTES.md")
-    if slug != TEMPLATE and os.path.isfile(notes) and "<slug>" in open(notes, encoding="utf-8", errors="replace").read():
+    if slug != TEMPLATE and os.path.isfile(notes) and re.search(
+            r"(?m)^#\s*Notes:\s*<slug>", open(notes, encoding="utf-8", errors="replace").read()):
         issues.append(Issue("ERROR", "placeholder", os.path.join(rel_root, "NOTES.md"), 0, "replace '<slug>' with the scenario slug"))
 
     control = os.path.join(sdir, "control.lua")
@@ -362,6 +364,7 @@ def lint_scenario(sdir: str, slug: str | None = None) -> list[Issue]:
                 try:
                     from PIL import Image
                     with Image.open(full) as im:
+                        im.load()
                         _png_metadata(im, rel, issues)
                 except Exception:  # noqa: BLE001 - previews are best-effort; graphics/ is checked strictly
                     pass

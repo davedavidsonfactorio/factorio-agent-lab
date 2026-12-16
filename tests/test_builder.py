@@ -144,4 +144,12 @@ def test_vanilla_prefers_definitions(capsys):
         pytest.skip("Factorio not installed")
     assert api.main(["vanilla", "electronic-circuit", "--in", "recipe", "--lines", "6"]) == 0
     first = capsys.readouterr().out.split("===")[2]
-    assert 'name = "electronic-circuit"' in first
+    import re
+    assert re.search(r'(?m)^\s*\d+ \|\s*name\s*=\s*"electronic-circuit"', first), first
+
+
+def test_doctor_reports_tools(capsys):
+    import lab
+    rc = lab.main(["doctor"])
+    out = capsys.readouterr().out
+    assert rc in (0, 1) and "python" in out and "luac" in out and out.strip().splitlines()[-1].startswith("doctor:")
