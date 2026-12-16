@@ -229,7 +229,8 @@ def cmd_test(a) -> int:
         rows.append(_md_row(slug, status, len(r.passes), len(r.fails), bench_s, delta_s, budget, r.reason or ""))
 
     if a.summary:
-        sbase = f"{min(baselines):.3f} to {max(baselines):.3f}" if baselines else "-"
+        lo, hi = (f"{min(baselines):.3f}", f"{max(baselines):.3f}") if baselines else ("-", "-")
+        sbase = lo if lo == hi else f"{lo} to {hi}"
         with open(a.summary, "a") as f:
             f.write(f"### Scenario tests (Factorio headless)\n\nEmpty-map baseline: {sbase} ms/tick, measured "
                     f"in alternating rounds with each scenario; delta is the median per-round difference\n\n")
