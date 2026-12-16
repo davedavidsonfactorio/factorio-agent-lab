@@ -128,6 +128,14 @@ def _luac_info() -> tuple[str | None, bool, str | None]:
                 return _LUAC_CACHE
         except (OSError, subprocess.SubprocessError):
             pass
+        m_ver = re.search(r"Lua\s+(\d+)\.(\d+)", v0)
+        if m_ver and (int(m_ver.group(1)), int(m_ver.group(2))) < (5, 2):
+            _LUAC_CACHE = (
+                None,
+                False,
+                f"luac5.2 not installed (system luac is {v0}, older than Factorio's 5.2; syntax checks skipped)",
+            )
+            return _LUAC_CACHE
         _LUAC_CACHE = (
             generic,
             False,

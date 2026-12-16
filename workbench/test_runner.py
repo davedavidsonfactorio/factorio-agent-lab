@@ -171,6 +171,8 @@ def run_process(cmd: list[str], timeout: int | None = 600, env: dict | None = No
     try:
         if not received_sig[0]:
             proc = subprocess.Popen(cmd, **kwargs)
+            if received_sig[0]:
+                _kill_group(proc, received_sig[0])
             try:
                 out, _ = proc.communicate(timeout=timeout if (timeout and timeout > 0) else None)
                 result = (proc.returncode, out or "")
@@ -190,8 +192,8 @@ def run_process(cmd: list[str], timeout: int | None = 600, env: dict | None = No
             except subprocess.TimeoutExpired:
                 pass
         if install_sigs:
-            signal.signal(signal.SIGINT, prev_int)
-            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int if prev_int is not None else signal.SIG_DFL)
+            signal.signal(signal.SIGTERM, prev_term if prev_term is not None else signal.SIG_DFL)
 
     if received_sig[0]:
         if received_sig[0] == signal.SIGINT:

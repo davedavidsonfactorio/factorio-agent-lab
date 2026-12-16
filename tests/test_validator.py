@@ -164,7 +164,7 @@ def test_md_row_flattens_multiline_errors():
     assert "line1<br>line2 \\| pipe" in row
 
 
-def test_run_process_reraises_sigint_and_kills_child():
+def test_run_process_reraises_sigint_and_kills_child(tmp_path):
     import signal
     import sys
     import threading
@@ -175,15 +175,39 @@ def test_run_process_reraises_sigint_and_kills_child():
     if os.name != "posix":
         pytest.skip("POSIX signal delivery test")
 
+    pid_file = tmp_path / "pids.txt"
+    child_code = (
+        "import os, subprocess, sys, time; "
+        "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        f"open({str(pid_file)!r}, 'w').write(f'{{os.getpid()}} {{g.pid}}'); "
+        "time.sleep(30)"
+    )
+
     def send_int():
-        time.sleep(0.15)
+        for _ in range(50):
+            if pid_file.exists() and pid_file.read_text().strip():
+                break
+            time.sleep(0.05)
         os.kill(os.getpid(), signal.SIGINT)
 
     t = threading.Thread(target=send_int, daemon=True)
     t.start()
     with pytest.raises(KeyboardInterrupt):
-        test_runner.run_process([sys.executable, "-c", "import time; time.sleep(10)"], timeout=5)
+        test_runner.run_process([sys.executable, "-c", child_code], timeout=5)
     t.join(timeout=2)
+
+    pids = [int(x) for x in pid_file.read_text().split()]
+    assert len(pids) == 2
+    for pid in pids:
+        dead = False
+        for _ in range(20):
+            try:
+                os.kill(pid, 0)
+                time.sleep(0.05)
+            except ProcessLookupError:
+                dead = True
+                break
+        assert dead, f"process {pid} survived SIGINT process-group forwarding"
 
 
 def test_luac_non_52_warns_once_and_still_checks_syntax(monkeypatch, tmp_path):
