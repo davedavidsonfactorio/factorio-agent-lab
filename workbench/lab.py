@@ -358,7 +358,16 @@ def _mods_from(a) -> dict[str, str] | None:
         except (FileNotFoundError, ValueError) as e:
             print(f"mod: {e}")
             return None
-        mods[info["name"]] = os.path.abspath(d)
+        name, path = info["name"], os.path.abspath(d)
+        if name in common.RESERVED_MOD_NAMES:
+            print(f"mod: {d}: the name '{name}' is reserved (the game's or the engine's own mod); rename it in info.json")
+            return None
+        if name in mods:
+            if os.path.realpath(mods[name]) == os.path.realpath(path):
+                continue
+            print(f"mod: {mods[name]} and {path} are both named '{name}'; Factorio can load only one")
+            return None
+        mods[name] = path
     return mods
 
 
@@ -372,6 +381,9 @@ def cmd_mod_new(a) -> int:
     name = a.name or os.path.basename(os.path.normpath(a.dir))
     if not validator.MOD_NAME_RE.match(name):
         print(f"mod name '{name}' must match {validator.MOD_NAME_RE.pattern} (pass --name)")
+        return 2
+    if name in common.RESERVED_MOD_NAMES:
+        print(f"mod name '{name}' is reserved (the game's or the engine's own mod); pass --name")
         return 2
     try:
         files = own_mod.scaffold(a.dir, name, a.title, a.author or "you")
@@ -424,7 +436,9 @@ def cmd_mod_test(a) -> int:
     if a.tests and not os.path.isdir(a.tests):
         print(f"mod test: no such tests folder: {a.tests}")
         return 2
-    runs = [(name, d, slug) for name, d in mods.items() for slug in own_mod.shipped_tests(d)]
+    # Only the mod under test: --with mods are enabled alongside, their own tests are theirs to run.
+    main_name, main_dir = next(iter(mods.items()))
+    runs = [(main_name, main_dir, slug) for slug in own_mod.shipped_tests(main_dir)]
     extra = own_mod.extra_tests(tests_dir)
     work = tempfile.mkdtemp(prefix="lab-tests-")
     try:
@@ -432,6 +446,11 @@ def cmd_mod_test(a) -> int:
             tmod = own_mod.make_tests_mod(tests_dir, work, list(mods), extra)
             runs += [(common.TESTS_MOD_NAME, tmod, slug) for slug in extra]
         if a.only:
+            unknown = sorted(set(a.only) - {r[2] for r in runs})
+            if unknown:
+                have = ", ".join(sorted({r[2] for r in runs})) or "none"
+                print(f"mod test: no test scenario named {', '.join(unknown)}; have: {have}")
+                return 2
             runs = [r for r in runs if r[2] in a.only]
         if not runs:
             print(f"mod test: no test scenarios found. Add {os.path.join(a.dir, own_mod.TESTS_DIR)}/<name>/"

@@ -75,7 +75,8 @@ end)
 - Deltas are relative to a run without your code on the same machine, alternating rounds, so machine noise
   mostly cancels; expect a few hundredths to tenths of a ms/tick of jitter (a negative delta just means
   "free"). Each benchmark discards one warm-up run and takes the median.
-- `lab mod bench` creates the same fixed-seed fresh map with and without your mod. A mod that changes map
+- `lab mod bench` creates the same fixed-seed fresh map with and without your mod (and without `--with`
+  mods, so their cost counts in the delta). A mod that changes map
   generation is measured against the vanilla world. Nothing is built on it: if your cost only shows with a
   factory, build one in `on_init` behind a setting, or benchmark a scenario.
 - Sandbox: the benchmark runs the map made by `--scenario2map` (your `on_init` has run, no player).

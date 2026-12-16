@@ -60,13 +60,17 @@ for s in ~/factorio-agent-lab/skills/*/; do ln -s "$s" ~/.claude/skills/; done
    ```
 
    Factorio ignores `lab-tests/`, so players never see these scenarios. Scenarios your mod ships in
-   `scenarios/<name>/` run too when they have a `test.lua`.
+   `scenarios/<name>/` run too when they have a `test.lua`. Only your mod's tests run, not those of `--with`
+   mods.
 3. `lab mod test my-mod`. A test passes when it ran at least one check, none failed, and it called `t.done()`
    before `--ticks` (default 3600) ran out.
 4. `lab mod bench my-mod --budget-ms 1.0`: fails when your mod costs more than 1 ms/tick over vanilla on the
-   same fixed-seed fresh map.
+   same fixed-seed fresh map. `--with` mods are off in the vanilla runs too, so their cost counts in the delta.
 5. Art, optional: `lab mod render my-mod art/thing.py --footprint 2x2 --quick --emit-lua`, look at
    `my-mod/lab-preview/contact.png`, paste the printed Lua. See `skills/blender-sprites`.
+
+When you zip the mod for the portal, leave out `lab-tests/`, `lab-preview/` and `art/`: Factorio ignores them,
+but they make the download bigger.
 
 ## Options you will want
 

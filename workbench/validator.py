@@ -566,6 +566,8 @@ def lint_mod(mod_dir: str) -> list[Issue]:
         return [Issue("ERROR", "info-json", info_rel, 0, str(e))]
     if not MOD_NAME_RE.match(info["name"]):
         issues.append(Issue("ERROR", "info-json", info_rel, 0, "name: letters, digits, '-' and '_' only, max 100"))
+    elif info["name"] in common.RESERVED_MOD_NAMES:
+        issues.append(Issue("ERROR", "info-json", info_rel, 0, f"name '{info['name']}' is reserved (the game's or the engine's own mod)"))
     if not isinstance(info.get("version"), str) or not VERSION_RE.match(info["version"]):
         issues.append(Issue("ERROR", "info-json", info_rel, 0, "version must be X.Y.Z"))
     if info.get("factorio_version") != "2.1":

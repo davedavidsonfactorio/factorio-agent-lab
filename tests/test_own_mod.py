@@ -109,7 +109,7 @@ def test_mod_test_without_tests_fails(tmp_path, capsys):
     assert "no test scenarios found" in capsys.readouterr().out
 
 
-def test_mod_test_passes_names_and_harness(tmp_path, monkeypatch):
+def test_mod_test_passes_mod_names_and_flags(tmp_path, monkeypatch):
     d = _mod(tmp_path)
     dep = _mod(tmp_path, "dep")
     _scenario(d / "scenarios", "shipped")
@@ -185,3 +185,63 @@ def test_mod_bench_budget(tmp_path, monkeypatch, capsys):
     assert lab.main(["mod", "bench", str(d), "--budget-ms", "1.0"]) == 0
     assert lab.main(["mod", "bench", str(d), "--budget-ms", "0.2"]) == 1
     assert "OVER budget 0.2" in capsys.readouterr().out
+
+
+def test_same_name_twice_is_refused(tmp_path, capsys):
+    d = _mod(tmp_path / "a")
+    other = _mod(tmp_path / "b")  # also named my-mod
+    assert lab.main(["mod", "check", str(d), "--with", str(other)]) == 2
+    assert "both named 'my-mod'" in capsys.readouterr().out
+
+
+def test_same_folder_twice_is_fine(tmp_path, monkeypatch):
+    d = _mod(tmp_path)
+    seen = []
+    monkeypatch.setattr(test_runner, "benchmark_mod", lambda mods, *a, **k: seen.append(mods) or
+                        test_runner.PairedResult(ok=True, ms_per_tick=0.1, baseline_ms=0.1, delta_ms=0.0))
+    assert lab.main(["mod", "bench", str(d), "--with", str(d)]) == 0
+    assert seen == [{"my-mod": str(d)}]
+
+
+@pytest.mark.parametrize("name", [common.HARNESS_NAME, common.TESTS_MOD_NAME, "base", "space-age"])
+def test_reserved_names_refused(tmp_path, capsys, name):
+    assert lab.main(["mod", "new", str(tmp_path / "x"), "--name", name]) == 2
+    assert not (tmp_path / "x").exists()
+    d = _mod(tmp_path, name)
+    assert lab.main(["mod", "test", str(d)]) == 2
+    assert "reserved" in capsys.readouterr().out
+    assert "info-json" in _rules(validator.lint_mod(str(d)), "ERROR")
+
+
+def test_only_unknown_name_lists_available(tmp_path, capsys):
+    d = _mod(tmp_path)
+    _scenario(d / "lab-tests", "smoke")
+    assert lab.main(["mod", "test", str(d), "--only", "nope"]) == 2
+    assert "no test scenario named nope; have: smoke" in capsys.readouterr().out
+
+
+def test_missing_tests_folder(tmp_path, capsys):
+    d = _mod(tmp_path)
+    assert lab.main(["mod", "test", str(d), "--tests", str(tmp_path / "gone")]) == 2
+    assert "no such tests folder" in capsys.readouterr().out
+
+
+def test_with_mods_tests_do_not_run(tmp_path, monkeypatch):
+    d = _mod(tmp_path)
+    dep = _mod(tmp_path, "dep")
+    _scenario(dep / "scenarios", "dep-own")
+    _scenario(d / "lab-tests", "smoke")
+    calls = []
+    monkeypatch.setattr(test_runner, "test_scenario", lambda mod_dir, slug, *a, **k: calls.append(slug) or
+                        test_runner.Result(ok=True, passes=["x"]))
+    assert lab.main(["mod", "test", str(d), "--with", str(dep)]) == 0
+    assert calls == ["smoke"]
+
+
+def test_bench_space_age_flag_reaches_runner(tmp_path, monkeypatch):
+    d = _mod(tmp_path)
+    seen = {}
+    monkeypatch.setattr(test_runner, "benchmark_mod", lambda mods, *a, **k: seen.update(k) or
+                        test_runner.PairedResult(ok=True, ms_per_tick=0.1, baseline_ms=0.1, delta_ms=0.0))
+    assert lab.main(["mod", "bench", str(d), "--space-age"]) == 0
+    assert seen["disabled"] == []
