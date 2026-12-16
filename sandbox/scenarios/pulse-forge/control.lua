@@ -20,17 +20,19 @@ local function pulse_on(tick)
   return tick % PERIOD < ON
 end
 
-local function anvils()
-  local found = {}
-  for _, surface in pairs(game.surfaces) do
-    for _, e in ipairs(surface.find_entities_filtered({ name = ANVIL })) do found[#found + 1] = e end
+-- Anvils are tracked by unit_number from build events, so the pulse never scans surfaces.
+local function track(entity)
+  if entity and entity.valid and entity.name == ANVIL then
+    storage.anvils[entity.unit_number] = entity
+    entity.disabled_by_script = not pulse_on(game.tick) -- no free crafting until the next edge
   end
-  return found
 end
 
-local function forged(list)
+local function forged()
   local n = storage.banked
-  for _, e in ipairs(list) do n = n + e.products_finished end
+  for id, e in pairs(storage.anvils) do
+    if e.valid then n = n + e.products_finished else storage.anvils[id] = nil end
+  end
   return n
 end
 
@@ -43,9 +45,10 @@ end
 
 local function update(event)
   local on = pulse_on(event.tick)
-  local list = anvils()
-  for _, e in ipairs(list) do e.disabled_by_script = not on end
-  local count = forged(list)
+  for _, e in pairs(storage.anvils) do
+    if e.valid then e.disabled_by_script = not on end
+  end
+  local count = forged()
   if not storage.won_tick and count >= GOAL then
     storage.won_tick = event.tick
     game.print({ "pulse-forge.won", GOAL })
@@ -63,14 +66,21 @@ local function update(event)
 end
 
 local function bank(event)
-  if event.entity and event.entity.valid and event.entity.name == ANVIL then
-    storage.banked = storage.banked + event.entity.products_finished
+  local e = event.entity
+  if e and e.valid and e.name == ANVIL then
+    storage.banked = storage.banked + e.products_finished
+    storage.anvils[e.unit_number] = nil
   end
+end
+
+local function built(event)
+  track(event.entity or event.destination)
 end
 
 script.on_init(function()
   storage.banked = 0
   storage.equipped = {}
+  storage.anvils = {}
   game.forces.player.recipes[ANVIL].enabled = true
   for _, player in pairs(game.players) do equip(player) end
 end)
@@ -80,9 +90,15 @@ script.on_event(defines.events.on_player_created, function(event)
 end)
 
 local filter = { { filter = "name", name = ANVIL } }
+script.on_event(defines.events.on_built_entity, built, filter)
+script.on_event(defines.events.on_robot_built_entity, built, filter)
+script.on_event(defines.events.script_raised_built, built, filter)
+script.on_event(defines.events.script_raised_revive, built, filter)
+script.on_event(defines.events.on_entity_cloned, built, filter)
 script.on_event(defines.events.on_player_mined_entity, bank, filter)
 script.on_event(defines.events.on_robot_mined_entity, bank, filter)
 script.on_event(defines.events.on_entity_died, bank, filter)
+script.on_event(defines.events.script_raised_destroy, bank, filter)
 -- 30 divides ON and PERIOD, so state flips on the exact pulse edges.
 script.on_nth_tick(30, update)
 
