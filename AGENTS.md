@@ -47,7 +47,7 @@ Skills: `skills/factorio-2-1-api` (API traps), `skills/headless-testing` (writin
 ## Done means
 
 `lab.py lint` and `lab.py test <slug>` pass, `NOTES.md` says what the agent did well and badly, and for art you
-looked at `preview/contact.png`. Never claim a pass you did not see in the output.
+looked at `preview/contact.png`. Never claim a pass you did not see in the output. Push straight to `main` (or the active branch) without asking once lint, tests, and review are green, and verify CI passes.
 
 ## Repo map
 
