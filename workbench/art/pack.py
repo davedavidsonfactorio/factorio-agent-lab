@@ -216,8 +216,8 @@ def pack(
     }
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Pack 2x Blender renders into Factorio HR sprites and previews.")
+def main(argv: list[str] | None = None, prog: str | None = None) -> int:
+    ap = argparse.ArgumentParser(prog=prog, description="Pack 2x Blender renders into Factorio HR sprites and previews.")
     ap.add_argument("render_dir")
     ap.add_argument("mod_graphics_dir")
     ap.add_argument("preview_dir")

@@ -118,3 +118,30 @@ def test_instance_keeps_dlc_when_asked(tmp_path):
     inst.set_enabled({"x": True}, [])
     names = [m["name"] for m in json.load(open(f"{inst.mods}/mod-list.json"))["mods"]]
     assert names == ["base", "x"]
+
+
+def test_package_rejects_bad_version(tmp_path):
+    import pytest
+    mod = mod_builder.build(str(tmp_path / "m"), slugs=[], include_test_assets=False)
+    with pytest.raises(ValueError):
+        mod_builder.package(mod, str(tmp_path / "dist"), "0.1")
+
+
+def test_unknown_slug_stops_before_factorio(monkeypatch, capsys):
+    import lab
+    monkeypatch.setattr(mod_builder, "build", lambda *a, **k: (_ for _ in ()).throw(AssertionError("built")))
+    for argv in (["test", "no-such-scenario"], ["bench", "no-such-scenario"], ["render", "no-such-scenario", "x.py"]):
+        assert lab.main(argv) == 2, argv
+    assert "unknown scenario(s): no-such-scenario" in capsys.readouterr().out
+
+
+def test_vanilla_prefers_definitions(capsys):
+    import api
+    import pytest
+    try:
+        api.base_protos()
+    except FileNotFoundError:
+        pytest.skip("Factorio not installed")
+    assert api.main(["vanilla", "electronic-circuit", "--in", "recipe", "--lines", "6"]) == 0
+    first = capsys.readouterr().out.split("===")[2]
+    assert 'name = "electronic-circuit"' in first

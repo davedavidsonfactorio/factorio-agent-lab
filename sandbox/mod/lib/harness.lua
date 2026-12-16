@@ -40,13 +40,15 @@ end
 
 -- Run fn at game tick `tick` (>= 1). Several steps may share a tick; they run in registration order.
 function harness.at(tick, fn)
-  assert(type(tick) == "number" and tick >= 1, "harness.at: tick must be >= 1")
+  assert(type(tick) == "number" and tick >= 1 and tick % 1 == 0, "harness.at: tick must be a whole number >= 1")
   steps[tick] = steps[tick] or {}
   table.insert(steps[tick], fn)
   install()
 end
 
 function harness.check(name, cond, detail)
+  -- The runner reads "LAB-TEST PASS <name>" up to the first space: keep names one word.
+  name = string.gsub(tostring(name), "%s+", "_")
   if cond then
     harness.passes = harness.passes + 1
     log("LAB-TEST PASS " .. name)

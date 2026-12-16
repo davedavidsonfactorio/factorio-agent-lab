@@ -295,9 +295,11 @@ def benchmark_delta(mod_dir: str, slug: str, ticks: int = 600, runs: int = 3, fa
     return benchmark_scenario(mod_dir, slug, ticks, runs, factorio), baseline
 
 
-def load_data_stage(mod_dirs: dict[str, str], factorio: str | None = None, timeout: int = 300) -> Result:
-    """Load the data stage only (--dump-data). ok means every mod loaded; the dump path is in reason."""
-    with Instance(mod_dirs, factorio) as inst:
+def load_data_stage(mod_dirs: dict[str, str], factorio: str | None = None, timeout: int = 300,
+                    disabled: list[str] | None = None) -> Result:
+    """Load the data stage only (--dump-data). ok means every mod loaded; the dump path is in reason.
+    disabled: mods to switch off (default: the DLC mods; pass [] to load Space Age and friends)."""
+    with Instance(mod_dirs, factorio, disabled=disabled) as inst:
         rc, log = inst.run(["--dump-data"], timeout)
         dump = os.path.join(inst.data, "script-output", "data-raw-dump.json")
         res = Result(rc=rc, log=log, ok=rc == 0 and os.path.isfile(dump))
@@ -310,11 +312,13 @@ def load_data_stage(mod_dirs: dict[str, str], factorio: str | None = None, timeo
 
 
 def run_mod(mod_dirs: dict[str, str], ticks: int = 0, runs: int = 1, factorio: str | None = None,
-            map_gen_settings: dict | None = None, timeout: int = 600) -> Result:
+            map_gen_settings: dict | None = None, timeout: int = 600,
+            disabled: list[str] | None = None) -> Result:
     """External-mod mode for your own standalone mods: --create a map with the mods enabled, then
-    (ticks > 0) --benchmark it. Lines `LAB-TEST PASS/FAIL name` your mod logs are collected."""
+    (ticks > 0) --benchmark it. Lines `LAB-TEST PASS/FAIL name` your mod logs are collected.
+    disabled: mods to switch off (default: the DLC mods; pass [] for a Space Age mod)."""
     res = Result()
-    with Instance(mod_dirs, factorio) as inst:
+    with Instance(mod_dirs, factorio, disabled=disabled) as inst:
         save = os.path.join(inst.work, "t.zip")
         args = ["--create", save]
         if map_gen_settings is not None:

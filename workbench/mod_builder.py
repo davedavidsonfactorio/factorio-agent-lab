@@ -14,6 +14,7 @@ inside its own folder. The staged layout:
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import zipfile
@@ -118,6 +119,8 @@ def mod_version(mod_dir: str) -> str:
 def package(mod_dir: str, out_dir: str, version: str | None = None) -> str:
     """Zip a staged mod the way Factorio expects: <name>_<version>.zip holding <name>_<version>/."""
     version = version or mod_version(mod_dir)
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise ValueError(f"mod version must be X.Y.Z (Factorio's format), got {version!r}")
     if version != mod_version(mod_dir):
         info_path = os.path.join(mod_dir, "info.json")
         with open(info_path, encoding="utf-8") as f:

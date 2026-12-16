@@ -11,6 +11,7 @@
   python3 workbench/lab.py install [--mods-dir DIR]
   python3 workbench/lab.py package [--version X.Y.Z] [--out dist]
   python3 workbench/lab.py api <args>          (query the shipped 2.1 API reference, see api.py)
+  python3 workbench/lab.py doctor              (what the workbench found: Factorio, Python, Pillow, luac, Blender)
 
 Exit code 0 means everything passed. Factorio is found via --factorio, $FACTORIO_BIN, PATH or the usual
 install locations; Blender via --blender, $BLENDER_BIN or PATH.
@@ -103,6 +104,39 @@ def cmd_new(a) -> int:
     return 0
 
 
+def cmd_doctor(a) -> int:
+    """Report each tool the workbench uses; exit 1 when a required one (Factorio, Pillow) is missing."""
+    ok = True
+    print(f"python   {platform.python_version()} ({sys.executable})")
+    try:
+        import PIL
+        print(f"pillow   {PIL.__version__}")
+    except ImportError:
+        ok = False
+        print("pillow   MISSING: python3 -m pip install -r requirements.txt")
+    try:
+        fbin = common.find_factorio(a.factorio)
+        try:
+            out = subprocess.run([fbin, "--version"], capture_output=True, text=True, timeout=60).stdout
+            ver = (re.search(r"Version: (\S+)", out) or [None, "unknown"])[1]
+        except (OSError, subprocess.SubprocessError):
+            ver = "unknown (could not run --version)"
+        docs = os.path.join(common.factorio_root(fbin), "doc-html")
+        print(f"factorio {ver} ({fbin})")
+        print(f"api docs {'found' if os.path.isdir(docs) else 'MISSING (lab.py api needs ' + docs + ')'}")
+    except FileNotFoundError as e:
+        ok = False
+        print(f"factorio MISSING: {e}")
+    luac, is_52, warn = validator._luac_info()
+    print(f"luac     {luac or 'missing'}" + (f" ({warn})" if warn else " (Lua 5.2)" if is_52 else ""))
+    try:
+        print(f"blender  {common.find_blender(getattr(a, 'blender', None))} (only for lab.py render)")
+    except FileNotFoundError:
+        print("blender  not found (only needed for lab.py render; set BLENDER_BIN)")
+    print("doctor: ready" if ok else "doctor: missing required tools (see above)")
+    return 0 if ok else 1
+
+
 def cmd_lint(a) -> int:
     issues = []
     slugs = a.slugs or None
@@ -127,9 +161,20 @@ def _md_row(*cells) -> str:
     return "| " + " | ".join(clean) + " |"
 
 
+def _unknown_slugs(slugs) -> bool:
+    """Print and return True when a requested scenario does not exist (before starting Factorio/Blender)."""
+    known = set(common.list_scenarios(include_template=True))
+    bad = [s for s in slugs if s not in known]
+    if bad:
+        print(f"unknown scenario(s): {', '.join(bad)}; have: {', '.join(sorted(known))}")
+    return bool(bad)
+
+
 def cmd_test(a) -> int:
     import test_runner
 
+    if a.slugs and _unknown_slugs(a.slugs):
+        return 2
     if a.all or not (a.slugs or a.changed_since):
         slugs = common.list_scenarios(include_template=True)
     elif a.changed_since:
@@ -202,6 +247,8 @@ def cmd_test(a) -> int:
 def cmd_bench(a) -> int:
     import test_runner
 
+    if _unknown_slugs([a.slug]):
+        return 2
     mod = mod_builder.build(slugs=[a.slug], include_test_assets=True)
     r, base = test_runner.benchmark_delta(mod, a.slug, a.ticks, a.runs, a.factorio)
     if not r.ok or base is None:
@@ -216,6 +263,8 @@ def cmd_render(a) -> int:
     import pack
     import test_runner
 
+    if _unknown_slugs([a.slug]):
+        return 2
     sdir = common.scenario_dir(a.slug)
     script = a.script if os.path.isabs(a.script) else os.path.join(sdir, a.script)
     if not os.path.isfile(script):
@@ -225,7 +274,8 @@ def cmd_render(a) -> int:
         return 2
     name = a.name or f"{a.slug}-{os.path.splitext(os.path.basename(script))[0]}"
     out = tempfile.mkdtemp(prefix=f"lab-render-{name}-")
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join([os.path.join(HERE, "art"), os.environ.get("PYTHONPATH", "")]))
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+        p for p in (os.path.join(HERE, "art"), os.environ.get("PYTHONPATH")) if p))
     cmd = [common.find_blender(a.blender), "-b", "--factory-startup", "-P", script, "--", out] + (["--quick"] if a.quick else [])
     print("render:", " ".join(cmd))
     t0 = time.monotonic()
@@ -289,10 +339,10 @@ def main(argv: list[str] | None = None) -> int:
         argv = argv[2:]
     if argv[:1] == ["api"]:
         import api
-        return api.main(argv[1:]) or 0
+        return api.main(argv[1:], prog="lab.py api") or 0
     if argv[:1] == ["pack"]:
         import pack
-        return pack.main(argv[1:])
+        return pack.main(argv[1:], prog="lab.py pack")
 
     ap = argparse.ArgumentParser(prog="lab.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--factorio", help="Factorio binary (default: $FACTORIO_BIN, PATH, usual installs)")
@@ -303,6 +353,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--title")
     p.add_argument("--author")
     p.set_defaults(fn=cmd_new)
+
+    p = sub.add_parser("doctor", help="show which Factorio, Python, Pillow, luac and Blender the workbench uses")
+    p.add_argument("--blender", help="Blender binary (default: $BLENDER_BIN, PATH, usual installs)")
+    p.set_defaults(fn=cmd_doctor)
 
     p = sub.add_parser("lint", help="static contract + Lua + sprite checks")
     p.add_argument("slugs", nargs="*")

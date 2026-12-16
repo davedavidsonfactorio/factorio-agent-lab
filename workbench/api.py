@@ -476,6 +476,10 @@ def cmd_vanilla(args) -> int:
             print("Similar: " + ", ".join(sorted(set(near))[:20]), file=sys.stderr)
         return 1
 
+    # Definitions (a line that starts with `name = "..."`) first; inline references such as
+    # ingredient lists `{type = "item", name = "..."}` after them.
+    defn = re.compile(r'^\s*name\s*=')
+    matches.sort(key=lambda m: 0 if defn.match(m[2][m[1]]) else 1)
     for rel, idx, lines in matches[:3]:
         start = max(0, idx - 3)
         end = min(len(lines), start + args.lines)
@@ -487,8 +491,8 @@ def cmd_vanilla(args) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Query shipped Factorio 2.1 API docs and vanilla prototypes.")
+def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog=prog, description="Query shipped Factorio 2.1 API docs and vanilla prototypes.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     c = sub.add_parser("class", help="Inspect a runtime LuaClass or one member")
@@ -538,8 +542,8 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+def main(argv: list[str] | None = None, prog: str | None = None) -> int:
+    args = build_parser(prog).parse_args(argv)
     try:
         return args.fn(args)
     except FileNotFoundError as e:
