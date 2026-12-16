@@ -77,6 +77,31 @@ check("technology caught", #violations("demo", function(r)
   r.technology = { ["demo-tech"] = { type = "technology", name = "demo-tech" } }
 end) == 1)
 
+check("path traversal caught", #violations("demo", function(r)
+  r.item["demo-x"] = { type = "item", name = "demo-x", icon = "__factorio-agent-lab__/scenarios/demo/../other/graphics/i.png" }
+end) == 1)
+for _, ptype in ipairs({ "shortcut", "custom-input", "tips-and-tricks-item", "ambient-sound", "item-group" }) do
+  check(ptype .. " caught", #violations("demo", function(r)
+    r[ptype] = { ["demo-y"] = { type = ptype, name = "demo-y" } }
+  end) == 1)
+end
+
+-- rolling snapshot: extend() records new prototypes so the next scenario is checked against them
+local rr = raw()
+local snap = guard.snapshot(rr)
+guard.load("demo", function() rr.item["demo-a"] = { type = "item", name = "demo-a" } end, rr, snap)
+check("extend records additions", snap.item["demo-a"] ~= nil)
+local ok2 = pcall(guard.load, "next", function() rr.item["demo-a"].stack_size = 5 end, rr, snap)
+check("later scenario cannot mutate earlier one", not ok2)
+
+-- a scenario replacing guard functions must not weaken the running check
+local rt = raw()
+local okt = pcall(guard.load, "demo", function()
+  guard.check = function() return {} end
+  rt.item["iron-plate"].stack_size = 1
+end, rt)
+check("tampering with guard table does not bypass", not okt)
+
 local ok, err = pcall(guard.load, "demo", function() end, raw())
 check("load passes when nothing changes", ok)
 local r = raw()

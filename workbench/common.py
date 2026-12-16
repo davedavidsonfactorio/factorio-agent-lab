@@ -16,6 +16,7 @@ BUILD = os.path.join(ROOT, "build")
 MOD_NAME = "factorio-agent-lab"
 TEMPLATE = "_template"
 BASELINE = "lab-baseline"
+RESERVED_SLUGS = frozenset({"host", "lab", "zz-lab", "lab-baseline", "scenarios", "lib", "locale"})
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,31}$")
 # Mods that ship with the game but are not part of the free headless server. Always off in test instances.
 DLC_MODS = ["space-age", "quality", "elevated-rails", "recycler"]

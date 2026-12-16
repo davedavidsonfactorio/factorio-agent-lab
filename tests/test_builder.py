@@ -64,3 +64,51 @@ def test_fixture_root(tmp_path):
     mod = mod_builder.build(str(tmp_path), slugs=["good-proto"], include_test_assets=False,
                             scenarios_root=os.path.join(FIXTURES, "guard"))
     assert "good-proto" in open(os.path.join(mod, "scenarios_manifest.lua")).read()
+
+
+def test_new_scenario_keeps_locale(tmp_path, monkeypatch):
+    import shutil
+    import lab
+    scen = tmp_path / "scenarios"
+    shutil.copytree(common.scenario_dir(common.TEMPLATE), scen / common.TEMPLATE)
+    monkeypatch.setattr(common, "SCENARIOS", str(scen))
+    assert lab.main(["new-scenario", "my-idea"]) == 0
+    cfg = (scen / "my-idea" / "locale" / "en" / "my-idea.cfg").read_text(encoding="utf-8")
+    assert cfg.startswith("[my-idea]") and "welcome=" in cfg
+    assert lab.main(["new-scenario", "host"]) == 2
+
+
+def test_test_stages_whole_anthology(tmp_path, monkeypatch):
+    import lab
+    import test_runner
+    seen = {}
+
+    def fake_build(**kw):
+        seen.update(kw)
+        raise SystemExit(0)
+    monkeypatch.setattr(lab.mod_builder, "build", fake_build)
+    try:
+        lab.main(["test", "pulse-forge", "--no-bench"])
+    except SystemExit:
+        pass
+    assert seen.get("slugs") is None and seen.get("include_test_assets") is True
+
+
+def test_lab_forwards_global_factorio_flag(monkeypatch, capsys):
+    import lab
+    monkeypatch.delenv("FACTORIO_BIN", raising=False)
+    monkeypatch.setenv("FACTORIO_ROOT", "/nonexistent-factorio")
+    rc = lab.main(["--factorio", "/nonexistent/factorio", "api", "class", "LuaEntity"])
+    assert rc != 0
+    import os
+    assert os.environ["FACTORIO_BIN"] == "/nonexistent/factorio"
+    assert "not found" in capsys.readouterr().err
+
+
+def test_instance_keeps_dlc_when_asked(tmp_path):
+    import json
+    import test_runner
+    inst = test_runner.Instance({"x": str(tmp_path)}, disabled=[])
+    inst.set_enabled({"x": True}, [])
+    names = [m["name"] for m in json.load(open(f"{inst.mods}/mod-list.json"))["mods"]]
+    assert names == ["base", "x"]

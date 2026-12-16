@@ -162,7 +162,7 @@ def pack(
         Image.new("RGBA", (64, 64), (0, 0, 0, 0)).save(os.path.join(gfx, f"{name}-icon.png"))
 
     fw, fh = footprint
-    grid_tiles = max(7, int(max(fw, fh)) + 4)
+    grid_tiles = max(7, int(max(fw, fh)) + 4, -(-max(W, H) // TILE) + 2)
     if grid_tiles % 2 == 0:
         grid_tiles += 1
 

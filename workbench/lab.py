@@ -63,10 +63,23 @@ def scenarios_for_changes(files: list[str]) -> list[str]:
 # ---------------------------------------------------------------- commands
 
 
+def _read(path: str) -> str:
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def _write(path: str, text: str) -> None:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
 def cmd_new(a) -> int:
     slug = a.slug
     if not common.SLUG_RE.match(slug):
         print(f"slug must match {common.SLUG_RE.pattern}")
+        return 2
+    if slug in common.RESERVED_SLUGS:
+        print(f"'{slug}' is reserved for the host mod")
         return 2
     dst = common.scenario_dir(slug)
     if os.path.exists(dst):
@@ -74,19 +87,17 @@ def cmd_new(a) -> int:
         return 2
     shutil.copytree(common.scenario_dir(common.TEMPLATE), dst)
     meta_path = os.path.join(dst, "scenario.json")
-    meta = json.load(open(meta_path))
+    meta = json.loads(_read(meta_path))
     meta.update({"title": a.title or slug.replace("-", " ").capitalize(), "author": a.author or meta["author"],
                  "summary": "One or two sentences players see in Play > Scenarios."})
-    json.dump(meta, open(meta_path, "w"), indent=2)
-    open(meta_path, "a").write("\n")
+    _write(meta_path, json.dumps(meta, indent=2) + "\n")
     loc = os.path.join(dst, "locale", "en")
     os.rename(os.path.join(loc, "template.cfg"), os.path.join(loc, f"{slug}.cfg"))
     for fn in ("control.lua", "NOTES.md"):
         p = os.path.join(dst, fn)
-        s = open(p).read().replace("<slug>", slug).replace('"template.welcome"', f'"{slug}.welcome"')
-        open(p, "w").write(s)
+        _write(p, _read(p).replace("<slug>", slug).replace('"template.welcome"', f'"{slug}.welcome"'))
     cfg = os.path.join(loc, f"{slug}.cfg")
-    open(cfg, "w").write(open(cfg).read().replace("[template]", f"[{slug}]"))
+    _write(cfg, _read(cfg).replace("[template]", f"[{slug}]"))
     print(f"created sandbox/scenarios/{slug}/ - edit control.lua and test.lua, then: python3 workbench/lab.py test {slug}")
     return 0
 
@@ -126,7 +137,9 @@ def cmd_test(a) -> int:
     if not slugs:
         print("test: no scenarios to test")
         return 0
-    mod = mod_builder.build(slugs=[s for s in slugs if s != common.TEMPLATE] or [], include_test_assets=True)
+    # Stage the whole anthology, not just the selected scenarios: the isolation guard and the sprite checks
+    # must see a PR's prototypes next to every merged scenario. Tests and benchmarks stay scoped to `slugs`.
+    mod = mod_builder.build(slugs=None, include_test_assets=True)
 
     load = test_runner.load_data_stage({common.MOD_NAME: mod}, a.factorio)
     if not load.ok:
@@ -261,7 +274,10 @@ def cmd_package(a) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--factorio"] and len(argv) >= 3 and argv[2] in ("api", "pack"):
+        os.environ["FACTORIO_BIN"] = argv[1]
+        argv = argv[2:]
     if argv[:1] == ["api"]:
         import api
         return api.main(argv[1:]) or 0

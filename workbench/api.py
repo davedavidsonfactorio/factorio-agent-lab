@@ -33,13 +33,17 @@ def _root() -> str:
     return os.path.expanduser(explicit) if explicit else factorio_root(find_factorio())
 
 
-DOC_DIR = os.path.join(_root(), "doc-html")
-BASE_PROTOS = os.path.join(_root(), "data", "base", "prototypes")
+def doc_dir() -> str:
+    return os.path.join(_root(), "doc-html")
+
+
+def base_protos() -> str:
+    return os.path.join(_root(), "data", "base", "prototypes")
 
 
 @lru_cache(maxsize=2)
 def load_api(stage: str) -> dict:
-    path = os.path.join(DOC_DIR, f"{stage}-api.json")
+    path = os.path.join(doc_dir(), f"{stage}-api.json")
     if not os.path.exists(path):
         raise FileNotFoundError(f"Factorio API reference not found: {path}")
     with open(path, encoding="utf-8") as f:
@@ -437,6 +441,7 @@ def cmd_search(args) -> int:
 
 
 def cmd_vanilla(args) -> int:
+    BASE_PROTOS = base_protos()
     if not os.path.isdir(BASE_PROTOS):
         print(f"Vanilla prototypes dir not found: {BASE_PROTOS}", file=sys.stderr)
         return 1

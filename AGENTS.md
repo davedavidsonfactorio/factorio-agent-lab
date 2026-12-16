@@ -23,7 +23,8 @@ Optional custom entity with Blender art: `prototypes.lua` + `art/<thing>.py`, th
 - `control.lua` ends with `if script.test_arg == "test" then require("test") end`.
 - `test.lua` asserts real game state with `t.check(...)` and calls `t.done()`; a test that never finishes fails.
 - `prototypes.lua` may only **add**: names start with `<slug>-`, graphics stay in your folder, recipes start
-  `enabled = false` (enable them in `control.lua`), no technologies, no autoplace, no edits to anything existing.
+  `enabled = false` (enable them in `control.lua`), no technologies, no autoplace, no global UI or audio
+  types (shortcuts, custom inputs, tips, item groups, ambient sounds), no edits to anything existing.
   The host mod's guard refuses to load otherwise. Every scenario's prototypes load in every game, so stay small.
 - UPS: cost over an empty map must stay under `ups_budget_ms` (default 2.0 ms/tick).
 - `graphics/` holds packed RGBA PNGs (<= 4096 px, 10 MB per scenario) and needs the `art/*.py` that made them.

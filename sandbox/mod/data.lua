@@ -3,10 +3,14 @@
 local guard = require("lib.guard")
 local manifest = require("scenarios_manifest")
 
+local load, snapshot = guard.load, guard.snapshot
+local before = nil -- taken lazily, then rolled forward by each guarded load
+
 for _, entry in ipairs(manifest) do
   if entry.has_prototypes then
-    guard.load(entry.slug, function()
+    before = before or snapshot(data.raw)
+    load(entry.slug, function()
       require("scenarios." .. entry.slug .. ".prototypes")
-    end)
+    end, data.raw, before)
   end
 end

@@ -28,6 +28,12 @@ guard.FORBIDDEN_TYPES = {
   ["utility-sprites"] = true,
   ["utility-sounds"] = true,
   ["gui-style"] = true,
+  ["shortcut"] = true,
+  ["custom-input"] = true,
+  ["tips-and-tricks-item"] = true,
+  ["tips-and-tricks-item-category"] = true,
+  ["ambient-sound"] = true,
+  ["item-group"] = true,
 }
 
 local function key_less(a, b)
@@ -68,24 +74,44 @@ local function write(v, buf, seen)
 end
 
 -- Deterministic serialization: sorted keys, exact numbers, cycle guard.
-function guard.serialize(v)
+local function serialize(v)
   local buf = {}
   write(v, buf, {})
   return table.concat(buf)
 end
+guard.serialize = serialize
 
 -- { [type] = { [name] = serialized } } for everything in raw.
-function guard.snapshot(raw)
+local function snapshot(raw)
   local snap = {}
   for ptype, protos in pairs(raw) do
     local s = {}
     if type(protos) == "table" then
-      for name, proto in pairs(protos) do s[name] = guard.serialize(proto) end
+      for name, proto in pairs(protos) do s[name] = serialize(proto) end
     end
     snap[ptype] = s
   end
   return snap
 end
+guard.snapshot = snapshot
+
+-- Record prototypes added since `snap` was taken (after a passing check), so the snapshot can roll on
+-- to the next scenario without re-serializing everything that is already known to be unchanged.
+local function extend(snap, raw)
+  for ptype, protos in pairs(raw) do
+    if type(protos) == "table" then
+      local s = snap[ptype]
+      if not s then
+        s = {}
+        snap[ptype] = s
+      end
+      for name, proto in pairs(protos) do
+        if s[name] == nil then s[name] = serialize(proto) end
+      end
+    end
+  end
+end
+guard.extend = extend
 
 local function collect_paths(v, out, seen)
   local t = type(v)
@@ -106,7 +132,7 @@ local function sorted(list)
 end
 
 -- Returns a sorted list of human-readable violations (empty when the scenario only added prototypes).
-function guard.check(slug, before, raw)
+local function check(slug, before, raw)
   local problems = {}
   local prefix = slug .. "-"
   local own_dir = guard.MOD_PATH .. "scenarios/" .. slug .. "/"
@@ -117,7 +143,7 @@ function guard.check(slug, before, raw)
       local proto = type(now) == "table" and now[name] or nil
       if proto == nil then
         problems[#problems + 1] = "removed existing prototype " .. ptype .. "/" .. tostring(name)
-      elseif guard.serialize(proto) ~= ser then
+      elseif serialize(proto) ~= ser then
         problems[#problems + 1] = "modified existing prototype " .. ptype .. "/" .. tostring(name)
       end
     end
@@ -145,7 +171,7 @@ function guard.check(slug, before, raw)
             local paths = {}
             collect_paths(proto, paths, {})
             for _, p in ipairs(paths) do
-              if string.sub(p, 1, #own_dir) ~= own_dir then
+              if string.sub(p, 1, #own_dir) ~= own_dir or string.find(p, "..", 1, true) then
                 problems[#problems + 1] = "new prototype " .. id .. " references '" .. p .. "' outside " .. own_dir
               end
             end
@@ -156,16 +182,21 @@ function guard.check(slug, before, raw)
   end
   return sorted(problems)
 end
+guard.check = check
 
--- Data-stage entry point: snapshot, run the scenario's loader, verify, raise on violations.
-function guard.load(slug, loader, raw)
+-- Data-stage entry point: run the scenario's loader, verify against `before` (a snapshot; taken now when
+-- nil), raise on violations, then roll the snapshot forward. Uses local functions only, so a scenario
+-- that overwrites fields of this module cannot weaken its own check.
+function guard.load(slug, loader, raw, before)
   raw = raw or data.raw
-  local before = guard.snapshot(raw)
+  before = before or snapshot(raw)
   loader()
-  local problems = guard.check(slug, before, raw)
+  local problems = check(slug, before, raw)
   if #problems > 0 then
     error("[factorio-agent-lab] isolation violation in " .. slug .. ":\n  " .. table.concat(problems, "\n  "))
   end
+  extend(before, raw)
+  return before
 end
 
 return guard

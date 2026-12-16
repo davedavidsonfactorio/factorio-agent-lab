@@ -109,3 +109,25 @@ def test_sprite_specs_against_dump(tmp_path):
            "anim": {"filename": p + "sheet.png", "width": 50, "height": 50, "frame_count": 12, "line_length": 4}}
     rules = sorted(i.rule for i in validator.check_sprite_specs({"x": {"demo-b": bad}}, str(mod)))
     assert rules == ["sprite-missing", "sprite-spec"]
+
+
+def test_reserved_slugs(tmp_path):
+    for slug in ("host", "lab-baseline"):
+        assert "slug" in errors(validator.lint_scenario(str(make(tmp_path, slug))))
+
+
+def test_sprite_specs_skip_non_png(tmp_path):
+    mod = tmp_path / "mod"
+    (mod / "scenarios" / "demo" / "sounds").mkdir(parents=True)
+    (mod / "scenarios" / "demo" / "sounds" / "hum.ogg").write_bytes(b"OggS not an image")
+    p = "__factorio-agent-lab__/scenarios/demo/sounds/"
+    assert validator.check_sprite_specs({"x": {"demo-s": {"sound": {"filename": p + "hum.ogg"}}}}, str(mod)) == []
+    rules = [i.rule for i in validator.check_sprite_specs({"x": {"demo-s": {"filename": p + "gone.ogg"}}}, str(mod))]
+    assert rules == ["sprite-missing"]
+
+
+def test_asset_path_traversal(tmp_path):
+    d = make(tmp_path)
+    (d / "graphics").mkdir()
+    (d / "prototypes.lua").write_text('local a = "__factorio-agent-lab__/scenarios/demo/../other/x.png"\n')
+    assert "asset-scope" in errors(validator.lint_scenario(str(d)))

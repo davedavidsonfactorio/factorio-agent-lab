@@ -73,3 +73,15 @@ def test_quick_render_seed(tmp_path):
         shutil.copytree(backup, graphics)
         shutil.rmtree(preview)
         shutil.copytree(pbackup, preview)
+
+
+def test_pack_tall_sprite_fits_preview(tmp_path):
+    d = tmp_path / "r"
+    d.mkdir()
+    for name in ("idle.png", "shadow.png", "working_00.png", "working_01.png"):
+        im = Image.new("RGBA", (1100, 1100), (0, 0, 0, 0))
+        im.paste((200, 100, 50, 255), (500, 10, 600, 1090))  # 8.5 tiles tall at 128 px: taller than a 7-tile grid
+        im.save(d / name)
+    pack.pack(str(tmp_path / "r"), str(tmp_path / "g"), str(tmp_path / "p"), name="demo-t", footprint=(3, 3))
+    prev = Image.open(tmp_path / "p" / "preview-idle.png")
+    assert min(prev.size) >= 550, f"preview {prev.size} clips a 550 px sprite"

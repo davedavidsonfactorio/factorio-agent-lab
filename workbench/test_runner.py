@@ -64,7 +64,11 @@ class Instance:
         os.makedirs(self.mods)
         self._mod_names = list(mods)
         for name, src in mods.items():
-            os.symlink(os.path.abspath(src), os.path.join(self.mods, name), target_is_directory=True)
+            dst = os.path.join(self.mods, name)
+            try:
+                os.symlink(os.path.abspath(src), dst, target_is_directory=True)
+            except OSError:  # Windows without Developer Mode: no symlink rights
+                shutil.copytree(os.path.abspath(src), dst)
         self.set_enabled({m: True for m in mods}, disabled if disabled is not None else DLC_MODS)
         self.config = os.path.join(self.work, "config.ini")
         with open(self.config, "w") as f:
@@ -73,7 +77,7 @@ class Instance:
     def set_enabled(self, enabled: dict[str, bool], disabled: list[str] | None = None) -> None:
         entries = [{"name": "base", "enabled": True}]
         entries += [{"name": m, "enabled": bool(e)} for m, e in enabled.items()]
-        entries += [{"name": m, "enabled": False} for m in (disabled or DLC_MODS) if m not in enabled]
+        entries += [{"name": m, "enabled": False} for m in (DLC_MODS if disabled is None else disabled) if m not in enabled]
         with open(os.path.join(self.mods, "mod-list.json"), "w") as f:
             json.dump({"mods": entries}, f)
 

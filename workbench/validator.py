@@ -8,6 +8,8 @@ from __future__ import annotations
 import glob
 import json
 import os
+
+import common
 import re
 import shutil
 import subprocess
@@ -129,7 +131,7 @@ def _assets(path: str, rel: str, slug: str, mod_root_for_assets: str, issues: li
         code = line.split("--", 1)[0]
         for m in ASSET_RE.finditer(code):
             asset = m.group(1)
-            if not asset.startswith(own):
+            if not asset.startswith(own) or ".." in asset.split("/"):
                 issues.append(Issue("ERROR", "asset-scope", rel, i, f"'{m.group(0)}' must live under __{MOD_NAME}__/{own}"))
                 continue
             on_disk = os.path.join(mod_root_for_assets, asset[len(own):])
@@ -203,6 +205,8 @@ def lint_scenario(sdir: str, slug: str | None = None) -> list[Issue]:
     issues: list[Issue] = []
     if slug != TEMPLATE and not SLUG_RE.match(slug):
         issues.append(Issue("ERROR", "slug", rel_root, 0, f"'{slug}' must match {SLUG_RE.pattern} (lowercase kebab-case)"))
+    elif slug in common.RESERVED_SLUGS:
+        issues.append(Issue("ERROR", "slug", rel_root, 0, f"'{slug}' is reserved for the host mod"))
     for fn in REQUIRED:
         if not os.path.isfile(os.path.join(sdir, fn)):
             issues.append(Issue("ERROR", "required-file", os.path.join(rel_root, fn), 0, "missing"))
@@ -327,7 +331,13 @@ def check_sprite_specs(dump: dict, mod_dir: str) -> list[Issue]:
     def size_of(path: str):
         if path not in sizes:
             full = os.path.join(mod_dir, path[len(prefix):])
-            sizes[path] = Image.open(full).size if os.path.isfile(full) else None
+            if not os.path.isfile(full):
+                sizes[path] = None
+            elif not path.lower().endswith(".png"):
+                sizes[path] = (0, 0)  # exists; not a sprite sheet (sound, shader...)
+            else:
+                with Image.open(full) as im:
+                    sizes[path] = im.size
         return sizes[path]
 
     def walk(node, where: str):
@@ -350,7 +360,7 @@ def check_sprite_specs(dump: dict, mod_dir: str) -> list[Issue]:
             sz = size_of(fn)
             if sz is None:
                 issues.append(Issue("ERROR", "sprite-missing", where, 0, f"{fn} does not exist"))
-            else:
+            elif fn.lower().endswith(".png"):
                 w = int(node.get("width", node.get("size", 0) if not isinstance(node.get("size"), list) else node["size"][0]))
                 h = int(node.get("height", node.get("size", 0) if not isinstance(node.get("size"), list) else node["size"][1]))
                 frames = int(node.get("frame_count", 1)) or 1
