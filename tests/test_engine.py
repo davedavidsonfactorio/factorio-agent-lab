@@ -363,3 +363,195 @@ end)
     # Bench against an existing save (both paired and --no-baseline).
     assert lab.main(["mod", "bench", str(d), "--save", adv_save, "--ticks", "60", "--runs", "1"]) == 0, capsys.readouterr().out
     assert lab.main(["mod", "bench", str(d), "--save", adv_save, "--no-baseline", "--ticks", "60", "--runs", "1"]) == 0, capsys.readouterr().out
+
+
+def test_run_mod_player_added_later_phase2_upgrade_and_mod_files(tmp_path):
+    import json
+
+    # 1. player=True: game.players[1] joins and on_player_created fires.
+    pmod = _standalone_mod(
+        tmp_path / "p",
+        'script.on_event(defines.events.on_player_created, function(ev)\n'
+        '  local p = game.get_player(ev.player_index)\n'
+        '  if p and p.valid then log("LAB-TEST PASS player_created") end\n'
+        'end)\n'
+        'script.on_event(defines.events.on_tick, function(ev)\n'
+        '  if ev.tick == 5 then\n'
+        '    if game.get_player(1) ~= nil then log("LAB-TEST PASS player_1_exists") end\n'
+        '    script.finish_test(true)\n'
+        '  end\n'
+        'end)\n',
+    )
+    r = test_runner.run_mod({"lab-standalone": pmod}, ticks=30, player=True, require_checks=True)
+    assert r.ok, r.reason + "\n" + r.tail()
+    assert "player_created" in r.passes and "player_1_exists" in r.passes
+
+    # 2. added_later: mod is disabled during --create and triggers on_configuration_changed in Phase 2.
+    amod = _standalone_mod(
+        tmp_path / "al",
+        'script.on_configuration_changed(function(ev)\n'
+        '  if ev.mod_changes and ev.mod_changes["lab-standalone"] then\n'
+        '    log("LAB-TEST PASS added_later_cfg_changed")\n'
+        '  end\n'
+        'end)\n',
+    )
+    r_al = test_runner.run_mod({"lab-standalone": amod}, ticks=10, added_later=["lab-standalone"], require_checks=True)
+    assert r_al.ok and "added_later_cfg_changed" in r_al.passes, r_al.reason + "\n" + r_al.tail()
+
+    # 3. phase2_mods: upgrade synthetic mod v0.1.0 -> v0.2.0 and migrate persisted storage state.
+    v1 = tmp_path / "upg-v1" / "upg-mod"
+    v1.mkdir(parents=True)
+    (v1 / "info.json").write_text(json.dumps({
+        "name": "upg-mod", "version": "0.1.0", "title": "t", "author": "t",
+        "factorio_version": "2.1", "dependencies": ["base >= 2.1"],
+    }))
+    (v1 / "control.lua").write_text('script.on_init(function() storage.schema = 1; storage.counter = 7 end)\n')
+
+    v2 = tmp_path / "upg-v2" / "upg-mod"
+    v2.mkdir(parents=True)
+    (v2 / "info.json").write_text(json.dumps({
+        "name": "upg-mod", "version": "0.2.0", "title": "t", "author": "t",
+        "factorio_version": "2.1", "dependencies": ["base >= 2.1"],
+    }))
+    (v2 / "control.lua").write_text(
+        'script.on_configuration_changed(function(ev)\n'
+        '  local mc = ev.mod_changes and ev.mod_changes["upg-mod"]\n'
+        '  if mc and mc.old_version == "0.1.0" and mc.new_version == "0.2.0" and storage.schema == 1 then\n'
+        '    storage.schema = 2\n'
+        '    storage.counter = storage.counter * 10\n'
+        '    log("LAB-TEST PASS upgraded_storage_v1_to_v2")\n'
+        '  end\n'
+        'end)\n'
+        'script.on_event(defines.events.on_tick, function()\n'
+        '  if storage.schema == 2 and storage.counter == 70 then\n'
+        '    log("LAB-TEST PASS migrated_value_persisted")\n'
+        '  end\n'
+        'end)\n'
+    )
+    r_upg = test_runner.run_mod(
+        {"upg-mod": str(v1)}, ticks=5, phase2_mods={"upg-mod": str(v2)}, require_checks=True,
+    )
+    assert r_upg.ok, r_upg.reason + "\n" + r_upg.tail()
+    assert "upgraded_storage_v1_to_v2" in r_upg.passes and "migrated_value_persisted" in r_upg.passes
+
+    # 4. mod_files + custom result_prefix (without touching the source directory).
+    fmod = _standalone_mod(
+        tmp_path / "mf",
+        'local cfg = require("cfg")\n'
+        'script.on_init(function()\n'
+        '  if cfg.magic == 1337 then log("CUSTOM-TEST PASS injected_cfg_loaded") end\n'
+        'end)\n',
+    )
+    r_mf = test_runner.run_mod(
+        {"lab-standalone": fmod}, ticks=5,
+        mod_files={"lab-standalone": {"cfg.lua": "return { magic = 1337 }\n"}},
+        result_prefix="CUSTOM-TEST", require_checks=True,
+    )
+    assert r_mf.ok and r_mf.passes == ["injected_cfg_loaded"], r_mf.reason + "\n" + r_mf.tail()
+    assert not os.path.exists(os.path.join(fmod, "cfg.lua"))
+
+
+def test_mod_test_upgrade_from_and_json(tmp_path, capsys):
+    import json
+    import lab
+
+    v1 = tmp_path / "v1" / "upg-cli"
+    v1.mkdir(parents=True)
+    (v1 / "info.json").write_text(json.dumps({
+        "name": "upg-cli", "version": "0.1.0", "title": "t", "author": "t",
+        "factorio_version": "2.1", "dependencies": ["base >= 2.1"],
+    }))
+    (v1 / "control.lua").write_text('script.on_init(function() storage.val = 3 end)\n')
+
+    v2 = tmp_path / "v2" / "upg-cli"
+    v2.mkdir(parents=True)
+    (v2 / "info.json").write_text(json.dumps({
+        "name": "upg-cli", "version": "0.2.0", "title": "t", "author": "t",
+        "factorio_version": "2.1", "dependencies": ["base >= 2.1"],
+    }))
+    (v2 / "control.lua").write_text(
+        'script.on_configuration_changed(function(ev)\n'
+        '  local mc = ev.mod_changes and ev.mod_changes["upg-cli"]\n'
+        '  if mc and mc.old_version == "0.1.0" and mc.new_version == "0.2.0" then\n'
+        '    storage.val = (storage.val or 0) + 100\n'
+        '  end\n'
+        'end)\n'
+        'remote.add_interface("upg-cli", { val = function() return storage.val end })\n'
+    )
+    # Built-in --upgrade-from smoke test with --json.
+    assert lab.main(["mod", "test", str(v2), "--upgrade-from", str(v1), "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True and out["passed"] == 1
+    assert "upgrade_old_and_new_version_seen" in out["tests"][0]["passes"]
+
+    # Declarative lab-tests/<name>/test.json mode="upgrade" runs automatically under `lab mod test`.
+    ut = v2 / "lab-tests" / "v1-to-v2"
+    ut.mkdir(parents=True)
+    (ut / "test.json").write_text(json.dumps({"mode": "upgrade", "from": str(v1), "ticks": 60}))
+    (ut / "test.lua").write_text(
+        'local t = require("__agent-lab-harness__.harness")\n'
+        't.after(1, function()\n'
+        '  t.eq("migrated_val", remote.call("upg-cli", "val"), 103)\n'
+        '  t.done()\n'
+        'end)\n'
+    )
+    assert lab.main(["mod", "test", str(v2), "--json"]) == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["ok"] is True and out2["tests"][0]["mode"] == "upgrade"
+    assert "migrated_val" in out2["tests"][0]["passes"]
+
+
+def test_benchmark_configs_verbose_and_bench_budget_auto_breakdown(tmp_path, capsys):
+    import json
+    import lab
+
+    heavy = _standalone_mod(
+        tmp_path / "perf",
+        'local cfg = require("cfg")\n'
+        'script.on_event(defines.events.on_tick, function()\n'
+        '  local s = 0\n'
+        '  for i = 1, cfg.iters do s = s + math.sqrt(i) end\n'
+        '  storage.last = s\n'
+        'end)\n',
+    )
+    # 1. benchmark_configs (balanced AB/BA) with verbose=True isolates scriptUpdate delta.
+    r = test_runner.benchmark_configs(
+        {"lab-standalone": heavy},
+        config_a={"mod_files": {"lab-standalone": {"cfg.lua": "return { iters = 1 }\n"}}},
+        config_b={"mod_files": {"lab-standalone": {"cfg.lua": "return { iters = 25000 }\n"}}},
+        ticks=60, blocks=1, verbose=True,
+    )
+    assert r.ok, r.reason + "\n" + r.tail()
+    assert len(r.deltas) == 2 and r.delta_ms > 0.1, (r.delta_ms, r.deltas)
+    assert r.subsystem_deltas_ms is not None and r.subsystem_deltas_ms.get("scriptUpdate", 0) > 0.1
+
+    # 2. lab mod bench with impossible budget automatically runs verbose breakdown & reports scriptUpdate.
+    (tmp_path / "perf" / "lab-standalone" / "cfg.lua").write_text("return { iters = 25000 }\n")
+    assert lab.main(["mod", "bench", heavy, "--ticks", "60", "--runs", "1", "--budget-ms", "0.01", "--json"]) == 1
+    bres = json.loads(capsys.readouterr().out)
+    assert bres["ok"] is False and bres["over_budget"] is True
+    assert bres["subsystem_deltas_ms"]["scriptUpdate"] > 0.1
+    assert any(item["name"] == "scriptUpdate" for item in bres["top_subsystems"])
+
+
+def test_mod_preview_and_check_json_real_factorio(tmp_path, capsys):
+    import json
+    from PIL import Image
+    import lab
+
+    example = os.path.join(ROOT, "examples", "hello-mod")
+    assert lab.main(["mod", "check", example, "--strict", "--json"]) == 0
+    chk = json.loads(capsys.readouterr().out)
+    assert chk["ok"] is True and chk["data_stage_ok"] is True and chk["errors"] == 0 and chk["warnings"] == 0
+
+    out_png = tmp_path / "preview.png"
+    assert lab.main([
+        "mod", "preview", example, "--out", str(out_png), "--size", "128",
+        "--quantities", "iron-ore,copper-ore", "--json",
+    ]) == 0
+    pres = json.loads(capsys.readouterr().out)
+    assert pres["ok"] is True and os.path.isfile(pres["out"])
+    assert pres["quantities"]["iron-ore"]["count"] > 0
+    assert pres["quantities"]["copper-ore"]["count"] > 0
+    with Image.open(out_png) as img:
+        assert img.size == (128, 128)

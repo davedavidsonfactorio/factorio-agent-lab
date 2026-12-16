@@ -27,11 +27,12 @@ mod repo stays free of engine code.
 This mod is built and checked with the Factorio Agent Lab engine
 (https://github.com/davedavidsonfactorio/factorio-agent-lab). `lab` is `bin/lab` in that checkout.
 
-lab mod check .        # static checks + loads the mod in headless Factorio + checks every sprite spec + unused data
-lab mod inspect .      # diff your data.raw prototypes against vanilla (or inspect a single type/name)
-lab mod test .         # runs every test scenario + migration tests (lab-tests/<name>/, scenarios/<name>/test.lua)
-lab mod bench .        # UPS cost over the same map without this mod (add --budget-ms 1.0 to enforce)
-lab api search <term>  # the 2.1 API reference that ships with the game: check before you call
+lab mod check . --strict --locale  # static lint + headless load + sprites + unused data + locale coverage
+lab mod inspect .                  # diff your data.raw prototypes against vanilla (or inspect a single type/name)
+lab mod test .                     # runs test scenarios + migration/upgrade tests (--added-later, --upgrade-from DIR)
+lab mod bench . --budget-ms 1.0    # UPS cost over vanilla (+ automatic subsystem breakdown when over budget)
+lab mod preview . --quantities iron-ore,copper-ore  # headless mapgen PNG preview + resource/entity counts
+lab api search <term>              # the 2.1 API reference that ships with the game: check before you call
 ```
 
 Skills: link or copy the engine checkout's `skills/` folders into your agent's skills directory
@@ -85,21 +86,47 @@ but they make the download bigger.
   `--added-later` runs. On an existing `--save`, `startup` overrides apply as usual; Factorio only allows the
   owning mod to mutate runtime settings already persisted in the save, so a conflicting `runtime-global` or
   `runtime-per-user` override fails loudly instead of silently using the saved value.
-- **Migrations & existing saves (`--added-later`, `--save FILE`, `test.json`)**:
+- **Migrations, upgrades & existing saves (`--added-later`, `--upgrade-from DIR`, `--save FILE`, `test.json`)**:
   - `lab mod test my-mod --added-later` creates a vanilla save with your mod off, then enables your mod and runs
     `--test-save` to verify `migrations/` and `on_configuration_changed` don't crash.
-  - For custom migration assertions that run automatically under `lab mod test my-mod`, add
+  - `lab mod test my-mod --upgrade-from /path/to/my-mod-v0.1` creates a save with the older version enabled,
+    swaps in your current mod, and runs `--test-save` to test real `old_version -> new_version` migrations.
+  - For custom migration or upgrade assertions that run automatically under `lab mod test my-mod`, add
     `lab-tests/migration/test.lua` plus `lab-tests/migration/test.json`:
     ```json
     { "mode": "added-later", "settings": { "my-mod-rate": 5 }, "ticks": 600 }
     ```
+    (or `{ "mode": "upgrade", "from": "../old-version", "ticks": 600 }`).
   - Pass `--save path/to/factory.zip` on `lab mod test` or `lab mod bench` (add `--no-baseline` on `bench` if
     the save depends on your mod's entities). In tests loaded against an existing save, use `t.after(1, fn)`
     rather than `t.at(1, fn)` so steps schedule relative to the save's current tick.
+- **UPS profiling (`lab mod bench --verbose`)**: passes `--benchmark-verbose all` and reports per-subsystem
+  ms/tick deltas (`scriptUpdate`, `entityUpdate`, `transportLinesUpdate`, `mapGenerator`, etc.). When
+  `--budget-ms` is exceeded, `lab mod bench` automatically runs a diagnostic verbose round and prints the top
+  subsystem culprits.
+- **Mapgen previews (`lab mod preview my-mod`)**: renders a headless PNG via `--generate-map-preview` (`--out`,
+  `--size`, `--offset X,Y`, `--planet`, `--seed`, `--map-gen-settings`) and parses `--quantities PROTO,...`
+  resource/entity counts and richness.
+- **Machine-readable output (`--json`)**: supported on `lab doctor`, `lab mod check`, `lab mod inspect`,
+  `lab mod test`, `lab mod bench`, and `lab mod preview` for automated agent loops and workflows.
 - `--with ../other-mod`: enable another mod alongside (a dependency, or a companion test mod); repeatable.
 - `--space-age`: load the DLC mods too. Local only: the free headless server CI uses is base game only.
 - `lab mod test my-mod --only smoke --keep`: one test, and keep the throwaway instance for its log.
 - `--summary "$GITHUB_STEP_SUMMARY"` on `mod test` and `mod bench`: a markdown table for CI.
+
+## Advanced: Python / pytest suites for overhaul mods
+
+Large mods with Python-level assertions can import `workbench.test_runner` directly (versioned via
+`common.ENGINE_API_VERSION`, currently `2`):
+
+- `test_runner.run_mod(mod_dirs, ticks=..., player=True, added_later=[...], phase2_mods={...}, mod_files={...}, result_prefix="LAB-TEST")`:
+  - `player=True` runs Phase 2 via `--test-save` so `game.players[1]` joins (`on_player_created`, GUI, translations).
+  - `phase2_mods` swaps mod folders between `--create` and Phase 2 inside the throwaway instance (v1 -> v2 upgrades).
+  - `mod_files` copies a mod safely (rejecting path traversal and escaping symlinks) and writes generated Lua/config files into the throwaway copy without touching your checkout.
+- `test_runner.benchmark_configs(mod_dirs, config_a=..., config_b=..., ticks=600, blocks=2, verbose=False)`:
+  - Balanced **AB / BA** paired benchmark (`2 * blocks` pairs) comparing two configs (`settings`, `mod_files`, `mod_dirs`, or `save`), returning median `delta_ms`, `iqr_ms`, `min_delta_ms`, `max_delta_ms`, and optional `subsystem_deltas_ms`.
+- `test_runner.generate_map_preview(mod_dirs, out_path, size=512, seed=..., planet=..., quantities=[...])`:
+  - Returns `PreviewResult(ok, out_path, quantities)`.
 
 ## In CI (GitHub Actions)
 

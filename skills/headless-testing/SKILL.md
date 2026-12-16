@@ -12,11 +12,13 @@ mods and settings are never touched, and runs work while the game is open.
 ## Your own mod
 
 ```bash
-lab mod check my-mod        # static checks, headless load, sprite specs, unused prototype fields
-lab mod inspect my-mod      # diff your data.raw prototypes vs vanilla (or inspect/diff a single type/name)
-lab mod test my-mod         # runs every test scenario + lab-tests/<name>/ with test.json (added-later/save)
-lab mod test my-mod --added-later   # verify adding your mod to an existing vanilla save (migrations)
-lab mod bench my-mod --budget-ms 1.0   # UPS cost over the same fixed-seed map (or --save factory.zip)
+lab mod check my-mod --strict --locale   # static checks, headless load, sprites, unused fields, locale
+lab mod inspect my-mod                   # diff your data.raw prototypes vs vanilla (or inspect/diff a single type/name)
+lab mod test my-mod                      # runs every test scenario + lab-tests/<name>/ with test.json (added-later/upgrade/save)
+lab mod test my-mod --added-later        # verify adding your mod to an existing vanilla save (migrations)
+lab mod test my-mod --upgrade-from OLD   # create a save with OLD version, swap in my-mod, verify upgrade migrations
+lab mod bench my-mod --budget-ms 1.0     # UPS cost over vanilla (+ auto subsystem breakdown on --verbose or budget fail)
+lab mod preview my-mod --quantities iron-ore,copper-ore  # headless mapgen PNG + resource/entity counts
 ```
 
 - A test scenario is a folder with `control.lua` (sets up the map in `on_init`, last line
@@ -24,7 +26,8 @@ lab mod bench my-mod --budget-ms 1.0   # UPS cost over the same fixed-seed map (
 - `lab-tests/<name>/` holds test-only scenarios. Factorio ignores that folder, so players never see them; the
   runner wraps them in a generated `agent-lab-tests` mod inside the throwaway instance. `scenarios/<name>/`
   with a `test.lua` also runs, but players see those scenarios.
-- Optional `lab-tests/<name>/test.json` configures per-test options: `{"mode": "added-later" | "save" | "scenario", "save": "path.zip", "settings": {"my-mod-opt": 5}, "ticks": 600, "seed": 12345}`. A `mode: "added-later"` or `"save"` test only needs `test.lua` (no `control.lua`) and runs via `--test-save`.
+- Optional `lab-tests/<name>/test.json` configures per-test options: `{"mode": "added-later" | "upgrade" | "save" | "scenario", "from": "../old-mod", "save": "path.zip", "settings": {"my-mod-opt": 5}, "ticks": 600, "seed": 12345}`. A `mode: "added-later"`, `"upgrade"`, or `"save"` test only needs `test.lua` (no `control.lua`) and runs via `--test-save`.
+- Every `lab mod` command and `lab doctor` accepts `--json` for structured machine-readable output.
 - Pass `--settings FILE` or `--setting KEY=VALUE` on `check`, `inspect`, `test`, or `bench` to override mod settings via a generated `agent-lab-settings` mod (`settings-final-fixes.lua`).
 - Each mod and the scenario have their **own `storage`**: a test cannot read your mod's `storage`. Expose what
   tests need with `remote.add_interface("<mod>", {...})` and read it with `remote.call`. `lab mod new` shows it.

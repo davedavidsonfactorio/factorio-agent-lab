@@ -3,10 +3,11 @@
 
 Your own mod (any folder with an info.json):
   python3 workbench/lab.py mod new <dir> [--name N] [--title T]
-  python3 workbench/lab.py mod check <dir> [--with DIR ...] [--space-age] [--settings FILE] [--setting K=V]
+  python3 workbench/lab.py mod check <dir> [--strict] [--locale] [--prefix P] [--with DIR ...] [--space-age] [--json]
   python3 workbench/lab.py mod inspect <dir> [type/name] [--diff vanilla|BASE] [--filter PAT] [--json]
-  python3 workbench/lab.py mod test <dir> [--tests DIR] [--with DIR ...] [--added-later] [--save FILE] [--settings FILE]
-  python3 workbench/lab.py mod bench <dir> [--save FILE] [--no-baseline] [--budget-ms X] [--ticks N] [--runs R]
+  python3 workbench/lab.py mod test <dir> [--tests DIR] [--added-later] [--upgrade-from DIR] [--save FILE] [--json]
+  python3 workbench/lab.py mod bench <dir> [--save FILE] [--no-baseline] [--budget-ms X] [--verbose] [--json]
+  python3 workbench/lab.py mod preview <dir> [--out PATH] [--size N] [--planet P] [--seed S] [--quantities A,B] [--json]
   python3 workbench/lab.py mod render <dir> <art/script.py> [--name N] [--footprint 2x2] [--quick]
   python3 workbench/lab.py mod agents          (the AGENTS.md block for your mod: lab mod agents >> AGENTS.md)
 
@@ -120,13 +121,23 @@ def cmd_new(a) -> int:
 def cmd_doctor(a) -> int:
     """Report each tool the workbench uses; exit 1 when a required one (Factorio, Pillow) is missing."""
     ok = True
-    print(f"python   {platform.python_version()} ({sys.executable})")
+    json_out = getattr(a, "json_out", False)
+    info: dict = {
+        "engine_api_version": common.ENGINE_API_VERSION,
+        "python": {"version": platform.python_version(), "executable": sys.executable},
+    }
     try:
         import PIL
-        print(f"pillow   {PIL.__version__}")
+        info["pillow"] = {"ok": True, "version": PIL.__version__}
+        if not json_out:
+            print(f"python   {platform.python_version()} ({sys.executable})")
+            print(f"pillow   {PIL.__version__}")
     except ImportError:
         ok = False
-        print("pillow   MISSING: python3 -m pip install -r requirements.txt")
+        info["pillow"] = {"ok": False, "error": "python3 -m pip install -r requirements.txt"}
+        if not json_out:
+            print(f"python   {platform.python_version()} ({sys.executable})")
+            print("pillow   MISSING: python3 -m pip install -r requirements.txt")
     try:
         fbin = common.find_factorio(a.factorio)
         try:
@@ -135,18 +146,36 @@ def cmd_doctor(a) -> int:
         except (OSError, subprocess.SubprocessError):
             ver = "unknown (could not run --version)"
         docs = os.path.join(common.factorio_root(fbin), "doc-html")
-        print(f"factorio {ver} ({fbin})")
-        print(f"api docs {'found' if os.path.isdir(docs) else 'MISSING (lab.py api needs ' + docs + ')'}")
+        has_docs = os.path.isdir(docs)
+        info["factorio"] = {"ok": True, "version": ver, "path": fbin}
+        info["api_docs"] = {"ok": has_docs, "path": docs}
+        if not json_out:
+            print(f"factorio {ver} ({fbin})")
+            print(f"api docs {'found' if has_docs else 'MISSING (lab.py api needs ' + docs + ')'}")
     except FileNotFoundError as e:
         ok = False
-        print(f"factorio MISSING: {e}")
+        info["factorio"] = {"ok": False, "error": str(e)}
+        info["api_docs"] = {"ok": False}
+        if not json_out:
+            print(f"factorio MISSING: {e}")
     luac, is_52, warn = validator._luac_info()
-    print(f"luac     {luac or 'missing'}" + (f" ({warn})" if warn else " (Lua 5.2)" if is_52 else ""))
+    info["luac"] = {"path": luac, "lua52": is_52, "warning": warn}
+    if not json_out:
+        print(f"luac     {luac or 'missing'}" + (f" ({warn})" if warn else " (Lua 5.2)" if is_52 else ""))
     try:
-        print(f"blender  {common.find_blender(getattr(a, 'blender', None))} (only for lab.py render)")
+        bbin = common.find_blender(getattr(a, "blender", None))
+        info["blender"] = {"ok": True, "path": bbin}
+        if not json_out:
+            print(f"blender  {bbin} (only for lab.py render)")
     except FileNotFoundError:
-        print("blender  not found (only needed for lab.py render; set BLENDER_BIN)")
-    print("doctor: ready" if ok else "doctor: missing required tools (see above)")
+        info["blender"] = {"ok": False, "path": None}
+        if not json_out:
+            print("blender  not found (only needed for lab.py render; set BLENDER_BIN)")
+    info["ready"] = ok
+    if json_out:
+        print(json.dumps(info, indent=2))
+    else:
+        print("doctor: ready" if ok else "doctor: missing required tools (see above)")
     return 0 if ok else 1
 
 
@@ -275,9 +304,13 @@ def _render(a, script: str, gfx_dir: str, preview_dir: str, name: str, asset_dir
     import test_runner
 
     out = tempfile.mkdtemp(prefix=f"lab-render-{name}-")
+    art_dir = os.path.join(HERE, "art")
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(
-        p for p in (os.path.join(HERE, "art"), os.environ.get("PYTHONPATH")) if p))
-    cmd = [common.find_blender(a.blender), "-b", "--factory-startup", "-P", script, "--", out] + (["--quick"] if a.quick else [])
+        p for p in (art_dir, os.environ.get("PYTHONPATH")) if p))
+    # Blender ignores PYTHONPATH without --python-use-system-env; inject workbench/art explicitly before -P.
+    cmd = [common.find_blender(a.blender), "-b", "--factory-startup",
+           "--python-expr", f"import sys; sys.path.insert(0, {art_dir!r})",
+           "-P", script, "--", out] + (["--quick"] if a.quick else [])
     print("render:", " ".join(cmd))
     t0 = time.monotonic()
     rc, output = test_runner.run_process(cmd, timeout=None, env=env)
@@ -426,11 +459,17 @@ def cmd_mod_agents(a) -> int:
     return 0
 
 
+def _issue_dict(i) -> dict:
+    return {"severity": i.severity, "rule": i.rule, "file": i.file, "line": i.line, "message": i.message}
+
+
 def cmd_mod_check(a) -> int:
     import test_runner
 
     prefix = getattr(a, "prefix", None)
     locale = getattr(a, "locale", False)
+    strict = getattr(a, "strict", False)
+    json_out = getattr(a, "json_out", False)
     if prefix is not None:
         if not locale:
             print("mod check: --prefix requires --locale")
@@ -470,17 +509,45 @@ def cmd_mod_check(a) -> int:
     finally:
         shutil.rmtree(work, ignore_errors=True)
     if not load.ok:
-        _print_issues(issues, strict=getattr(a, "strict", False))
+        errors = [i for i in issues if i.severity == "ERROR"]
+        warns = [i for i in issues if i.severity != "ERROR"]
+        if json_out:
+            print(json.dumps({
+                "ok": False,
+                "mods": list(mods),
+                "strict": strict,
+                "data_stage_ok": False,
+                "data_stage_reason": load.reason,
+                "errors": len(errors),
+                "warnings": len(warns),
+                "issues": [_issue_dict(i) for i in issues],
+            }, indent=2))
+            return 1
+        _print_issues(issues, strict=strict)
         print(f"FAIL data stage: {', '.join(mods)} did not load: {load.reason}\n{load.tail(30)}")
         return 1
     for name, d in mods.items():
         issues += validator.check_sprite_specs(load.dump, d, name)
-    if getattr(a, "locale", False):
-        prefix = getattr(a, "prefix", None)
+    if locale:
         if prefix is not None or baseline_dump is not None:
             issues += validator.lint_locale_against_dump(load.dump, mods[main_name], prefix=prefix, baseline_dump=baseline_dump)
     issues += validator.check_unused_prototype_data(load.log)
-    rc = _print_issues(issues, strict=getattr(a, "strict", False))
+    errors = [i for i in issues if i.severity == "ERROR"]
+    warns = [i for i in issues if i.severity != "ERROR"]
+    rc = 1 if (errors or (strict and warns)) else 0
+    if json_out:
+        print(json.dumps({
+            "ok": rc == 0,
+            "mods": list(mods),
+            "strict": strict,
+            "data_stage_ok": True,
+            "data_stage_reason": "",
+            "errors": len(errors),
+            "warnings": len(warns),
+            "issues": [_issue_dict(i) for i in issues],
+        }, indent=2))
+        return rc
+    _print_issues(issues, strict=strict)
     if rc == 0:
         print(f"check: {', '.join(mods)} load(s) in headless Factorio; sprite specs match their PNGs")
     return rc
@@ -604,6 +671,18 @@ def cmd_mod_inspect(a) -> int:
     return 0
 
 
+def _validate_upgrade_from(from_dir: str, main_name: str) -> str | None:
+    try:
+        info = validator.read_info(from_dir)
+    except (FileNotFoundError, ValueError) as e:
+        print(f"mod test: --upgrade-from {from_dir}: {e}")
+        return None
+    if info["name"] != main_name:
+        print(f"mod test: --upgrade-from mod is named '{info['name']}', expected '{main_name}'")
+        return None
+    return os.path.abspath(from_dir)
+
+
 def cmd_mod_test(a) -> int:
     import own_mod
     import test_runner
@@ -614,22 +693,29 @@ def cmd_mod_test(a) -> int:
     cli_settings = _settings_from(a)
     if cli_settings is None:
         return 2
-    if a.added_later and a.save:
-        print("mod test: --added-later and --save cannot be used together (use --save to load an existing save, "
-              "or --added-later to create a fresh vanilla save first)")
+    upgrade_from = getattr(a, "upgrade_from", None)
+    json_out = getattr(a, "json_out", False)
+    mode_flags = [f for f, v in (("--added-later", a.added_later), ("--save", a.save), ("--upgrade-from", upgrade_from)) if v]
+    if len(mode_flags) > 1:
+        print(f"mod test: {' and '.join(mode_flags)} cannot be used together")
         return 2
     if a.save and not os.path.isfile(a.save):
         print(f"mod test: save file not found: {a.save}")
         return 2
+    main_name, main_dir = next(iter(mods.items()))
+    resolved_upgrade_from = None
+    if upgrade_from:
+        resolved_upgrade_from = _validate_upgrade_from(upgrade_from, main_name)
+        if resolved_upgrade_from is None:
+            return 2
     tests_dir = own_mod.tests_dir_for(a.dir, a.tests)
     if a.tests and not os.path.isdir(a.tests):
         print(f"mod test: no such tests folder: {a.tests}")
         return 2
     # Only the mod under test: --with mods are enabled alongside, their own tests are theirs to run.
-    main_name, main_dir = next(iter(mods.items()))
     # Each entry: (kind, owner, dir_or_test_dir, slug, cfg)
     # kind == "scenario": owner is main_name or TESTS_MOD_NAME, dir is mod_dir
-    # kind == "save": dir is test_dir (or None for built-in --added-later smoke test)
+    # kind == "save": dir is test_dir (or None for built-in --added-later / --upgrade-from / --save smoke test)
     runs: list[tuple[str, str, str | None, str, dict]] = []
     try:
         for slug in own_mod.shipped_tests(main_dir):
@@ -669,11 +755,11 @@ def cmd_mod_test(a) -> int:
                 return 2
             runs = [r for r in runs if r[3] in a.only]
 
-        if a.added_later or a.save:
-            target_mode = "save" if a.save else "added-later"
+        if a.added_later or a.save or resolved_upgrade_from:
+            target_mode = "save" if a.save else ("upgrade" if resolved_upgrade_from else "added-later")
             matching = [r for r in runs if r[0] == "save" and r[4].get("mode") == target_mode]
             if a.only:
-                # Explicit --only with --added-later / --save runs the selected tests in that mode.
+                # Explicit --only with --added-later / --save / --upgrade-from runs the selected tests in that mode.
                 runs = [
                     ("save", common.TESTS_MOD_NAME,
                      r[2] if r[0] == "save" else os.path.join(tests_dir if r[1] == common.TESTS_MOD_NAME else os.path.join(main_dir, "scenarios"), r[3]),
@@ -683,41 +769,65 @@ def cmd_mod_test(a) -> int:
             elif matching:
                 runs = matching
             else:
-                runs = [("save", common.TESTS_MOD_NAME, None,
-                         "added-later" if a.added_later else "save-smoke",
-                         {"mode": target_mode})]
+                default_slug = "upgrade" if resolved_upgrade_from else ("added-later" if a.added_later else "save-smoke")
+                runs = [("save", common.TESTS_MOD_NAME, None, default_slug, {"mode": target_mode})]
 
         if not runs:
+            if json_out:
+                print(json.dumps({"ok": False, "mods": list(mods), "passed": 0, "failed": 0, "tests": [],
+                                  "error": "no test scenarios found"}, indent=2))
+                return 1
             print(f"mod test: no test scenarios found. Add {os.path.join(a.dir, own_mod.TESTS_DIR)}/<name>/"
                   "{control.lua,test.lua} (lab mod new shows the shape) or scenarios/<name>/test.lua")
             return 1
 
         rows, failed = [], 0
+        json_results = []
         for idx, (kind, owner, d, slug, cfg) in enumerate(runs):
             merged_settings = {**(cfg.get("settings") or {}), **cli_settings}
             run_ticks = a.ticks if a.ticks is not None else cfg.get("ticks", 3600)
             sub_work = os.path.join(work, f"run-{idx}")
             os.makedirs(sub_work, exist_ok=True)
+            mode = cfg.get("mode", "scenario" if kind == "scenario" else "added-later")
             if kind == "save":
-                mode = cfg.get("mode", "added-later")
                 save_file = a.save
+                phase2_mods = None
+                run_base_mods = dict(mods)
                 if not save_file and mode == "save":
                     rel_save = cfg.get("save", "")
                     save_file = rel_save if os.path.isabs(rel_save) else os.path.join(d or a.dir, rel_save)
                     if not os.path.isfile(save_file):
                         print(f"mod test: {slug}: save file not found: {save_file}")
                         return 2
+                if mode == "upgrade":
+                    old_dir = resolved_upgrade_from
+                    if not old_dir:
+                        rel_from = cfg.get("from", "")
+                        cand = rel_from if os.path.isabs(rel_from) else os.path.join(d or a.dir, rel_from)
+                        old_dir = _validate_upgrade_from(cand, main_name)
+                        if old_dir is None:
+                            return 2
+                    run_base_mods[main_name] = old_dir
+                    phase2_mods = {main_name: main_dir}
                 smod = own_mod.make_save_test_mod(
                     sub_work, list(mods), test_dir=d, builtin_mod_name=main_name,
                     require_cfg_change=(mode == "added-later"),
+                    require_upgrade=(mode == "upgrade"),
                 )
-                run_mods = _apply_settings({**mods, common.TESTS_MOD_NAME: smod}, merged_settings, sub_work)
-                later = list(run_mods) if (mode == "added-later" and not save_file) else None
+                run_mods = _apply_settings({**run_base_mods, common.TESTS_MOD_NAME: smod}, merged_settings, sub_work)
+                if mode == "added-later" and not save_file:
+                    later = list(run_mods)
+                elif mode == "upgrade":
+                    # Create save with old version enabled; keep test mod off until upgrade phase.
+                    later = [common.TESTS_MOD_NAME]
+                else:
+                    later = None
                 r = test_runner.test_save(
                     run_mods, save=save_file, ticks=run_ticks, factorio=a.factorio, keep=a.keep,
                     disabled=_disabled(a), added_later=later,
                     seed=cfg.get("seed", test_runner.BENCH_SEED),
                     map_gen_settings=cfg.get("map_gen_settings"),
+                    phase2_mods=phase2_mods,
                 )
             else:
                 others = {n: p for n, p in mods.items() if n != owner}
@@ -729,11 +839,20 @@ def cmd_mod_test(a) -> int:
             status = "PASS" if r.ok else "FAIL"
             failed += not r.ok
             label = slug if owner == common.TESTS_MOD_NAME else f"{owner}/{slug}"
-            print(f"{status} {label}: {len(r.passes)} passed, {len(r.fails)} failed checks {r.reason}")
-            for f in r.fails:
-                print(f"    FAIL {f}")
-            if not r.ok and r.reason and not r.fails:
-                print(r.tail(30))
+            json_results.append({
+                "name": label,
+                "mode": mode,
+                "ok": r.ok,
+                "passes": list(r.passes),
+                "fails": list(r.fails),
+                "reason": r.reason,
+            })
+            if not json_out:
+                print(f"{status} {label}: {len(r.passes)} passed, {len(r.fails)} failed checks {r.reason}")
+                for f in r.fails:
+                    print(f"    FAIL {f}")
+                if not r.ok and r.reason and not r.fails:
+                    print(r.tail(30))
             rows.append(_md_row(label, status, len(r.passes), len(r.fails), r.reason or ""))
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -742,7 +861,16 @@ def cmd_mod_test(a) -> int:
             f.write(f"### Mod tests: {', '.join(mods)} (Factorio headless)\n\n")
             f.write(_md_row("test", "result", "checks passed", "checks failed", "note") + "\n")
             f.write(_md_row(*["---"] * 5) + "\n" + "\n".join(rows) + "\n\n")
-    print(f"test: {len(runs) - failed}/{len(runs)} test scenario(s) passed")
+    if json_out:
+        print(json.dumps({
+            "ok": failed == 0,
+            "mods": list(mods),
+            "passed": len(runs) - failed,
+            "failed": failed,
+            "tests": json_results,
+        }, indent=2))
+    else:
+        print(f"test: {len(runs) - failed}/{len(runs)} test scenario(s) passed")
     return 1 if failed else 0
 
 
@@ -761,22 +889,72 @@ def cmd_mod_bench(a) -> int:
     if a.seed is None:
         a.seed = test_runner.BENCH_SEED
     baseline = not a.no_baseline
+    verbose = getattr(a, "verbose", False)
+    json_out = getattr(a, "json_out", False)
     work = tempfile.mkdtemp(prefix="lab-bench-")
     try:
         bench_mods = _apply_settings(mods, overrides, work)
-        kwargs = {"disabled": _disabled(a), "seed": a.seed}
+        kwargs: dict = {"disabled": _disabled(a), "seed": a.seed}
         if a.save is not None:
             kwargs["save"] = a.save
         if not baseline:
             kwargs["baseline"] = False
+        if verbose:
+            kwargs["verbose"] = True
         r = test_runner.benchmark_mod(bench_mods, a.ticks, a.runs, a.factorio, **kwargs)
+        metric = r.delta_ms if baseline else r.ms_per_tick
+        over = r.ok and a.budget_ms is not None and metric is not None and metric > a.budget_ms
+        # When over budget and --verbose wasn't requested, run one fast diagnostic verbose round so agents
+        # immediately see which Factorio subsystem (e.g. scriptUpdate vs entityUpdate) caused the regression.
+        diag_subsystems = r.subsystem_deltas_ms if baseline else r.subsystems_ms
+        if over and not verbose and diag_subsystems is None:
+            diag_kwargs = {**kwargs, "verbose": True}
+            diag = test_runner.benchmark_mod(bench_mods, a.ticks, 1, a.factorio, **diag_kwargs)
+            if diag.ok:
+                r.subsystems_ms = diag.subsystems_ms
+                r.baseline_subsystems_ms = diag.baseline_subsystems_ms
+                r.subsystem_deltas_ms = diag.subsystem_deltas_ms
+                diag_subsystems = r.subsystem_deltas_ms if baseline else r.subsystems_ms
     finally:
         shutil.rmtree(work, ignore_errors=True)
     if not r.ok:
+        if json_out:
+            print(json.dumps({"ok": False, "mods": list(mods), "reason": r.reason}, indent=2))
+            return 1
         print(f"bench failed: {r.reason}\n{r.tail()}")
         return 1
-    metric = r.delta_ms if baseline else r.ms_per_tick
-    over = a.budget_ms is not None and metric is not None and metric > a.budget_ms
+    top_subs = (
+        test_runner.top_subsystem_deltas(diag_subsystems, limit=8, positive_only=over and not verbose)
+        if diag_subsystems else []
+    )
+    if json_out:
+        payload: dict = {
+            "ok": not over,
+            "over_budget": bool(over),
+            "mods": list(mods),
+            "ms_per_tick": r.ms_per_tick,
+            "baseline_ms": r.baseline_ms,
+            "delta_ms": r.delta_ms,
+            "deltas": r.deltas,
+            "iqr_ms": r.iqr_ms,
+            "min_delta_ms": r.min_delta_ms,
+            "max_delta_ms": r.max_delta_ms,
+            "budget_ms": a.budget_ms,
+            "ticks": a.ticks,
+            "runs": a.runs,
+            "seed": None if a.save else a.seed,
+            "save": os.path.abspath(a.save) if a.save else None,
+        }
+        if r.subsystems_ms is not None:
+            payload["subsystems_ms"] = r.subsystems_ms
+        if r.baseline_subsystems_ms is not None:
+            payload["baseline_subsystems_ms"] = r.baseline_subsystems_ms
+        if r.subsystem_deltas_ms is not None:
+            payload["subsystem_deltas_ms"] = r.subsystem_deltas_ms
+        if top_subs:
+            payload["top_subsystems"] = [{"name": k, "ms": v} for k, v in top_subs]
+        print(json.dumps(payload, indent=2))
+        return 1 if over else 0
     verdict = "" if a.budget_ms is None else (f"; OVER budget {a.budget_ms}" if over else f"; within budget {a.budget_ms}")
     where = f"save {os.path.basename(a.save)}" if a.save else f"seed {a.seed}"
     if baseline:
@@ -785,6 +963,17 @@ def cmd_mod_bench(a) -> int:
     else:
         print(f"{', '.join(mods)}: {r.ms_per_tick:.3f} ms/tick (no baseline; median of {a.runs} run(s), "
               f"{a.ticks} ticks, {where}){verdict}")
+    if top_subs:
+        heading = "subsystem deltas (mod - vanilla):" if baseline else "top subsystems (ms/tick):"
+        print(f"  {heading}")
+        for name, val in top_subs:
+            if baseline:
+                mod_v = (r.subsystems_ms or {}).get(name)
+                base_v = (r.baseline_subsystems_ms or {}).get(name)
+                extra = f" (mod {mod_v:.3f}, vanilla {base_v:.3f})" if mod_v is not None and base_v is not None else ""
+                print(f"    {name}: {val:+.3f} ms/tick{extra}")
+            else:
+                print(f"    {name}: {val:.3f} ms/tick")
     if a.summary:
         with open(a.summary, "a") as f:
             f.write(f"### Mod UPS: {', '.join(mods)}\n\n")
@@ -794,6 +983,88 @@ def cmd_mod_bench(a) -> int:
                             f"{r.delta_ms:+.3f}" if r.delta_ms is not None else "-",
                             a.budget_ms if a.budget_ms is not None else "-", "FAIL" if over else "PASS") + "\n\n")
     return 1 if over else 0
+
+
+def _parse_offset(raw: str | None) -> tuple[int, int] | None:
+    if not raw:
+        return None
+    parts = raw.split(",")
+    if len(parts) != 2:
+        raise ValueError(f"--offset expects X,Y integers, got {raw!r}")
+    try:
+        return int(parts[0].strip()), int(parts[1].strip())
+    except ValueError as e:
+        raise ValueError(f"--offset expects X,Y integers, got {raw!r}") from e
+
+
+def cmd_mod_preview(a) -> int:
+    import test_runner
+
+    mods = _mods_from(a)
+    if mods is None:
+        return 2
+    overrides = _settings_from(a)
+    if overrides is None:
+        return 2
+    if a.size < 1:
+        print("mod preview: --size must be >= 1")
+        return 2
+    try:
+        offset = _parse_offset(a.offset)
+    except ValueError as e:
+        print(f"mod preview: {e}")
+        return 2
+    mgs = None
+    if a.map_gen_settings:
+        try:
+            mgs = json.load(open(a.map_gen_settings, encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"mod preview: --map-gen-settings {a.map_gen_settings}: {e}")
+            return 2
+        if not isinstance(mgs, dict):
+            print(f"mod preview: --map-gen-settings {a.map_gen_settings}: must be a JSON object")
+            return 2
+    quantities: list[str] = []
+    for item in a.quantities or []:
+        quantities.extend(p.strip() for p in item.split(",") if p.strip())
+    seed = a.seed if a.seed is not None else (None if mgs and "seed" in mgs else test_runner.BENCH_SEED)
+    out_path = a.out or os.path.join(a.dir, "lab-preview", "map-preview.png")
+    json_out = getattr(a, "json_out", False)
+    work = tempfile.mkdtemp(prefix="lab-preview-")
+    try:
+        prev_mods = _apply_settings(mods, overrides, work)
+        r = test_runner.generate_map_preview(
+            prev_mods, out_path, size=a.size, seed=seed, planet=a.planet, offset=offset,
+            quantities=quantities or None, map_gen_settings=mgs,
+            factorio=a.factorio, disabled=_disabled(a),
+        )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if not r.ok:
+        if json_out:
+            print(json.dumps({"ok": False, "mods": list(mods), "reason": r.reason}, indent=2))
+            return 1
+        print(f"preview failed: {r.reason}\n{r.tail(30)}")
+        return 1
+    if json_out:
+        print(json.dumps({
+            "ok": True,
+            "mods": list(mods),
+            "out": r.out_path,
+            "size": a.size,
+            "seed": seed,
+            "planet": a.planet,
+            "offset": list(offset) if offset else None,
+            "quantities": r.quantities,
+        }, indent=2))
+        return 0
+    where = f"planet={a.planet} " if a.planet else ""
+    seed_s = f"seed={seed}" if seed is not None else "seed=from-settings"
+    print(f"preview: wrote {r.out_path} ({a.size}x{a.size}, {where}{seed_s})")
+    for proto, stats in sorted(r.quantities.items()):
+        print(f"  {proto}: count={stats['count']}, total_richness={stats['total_richness']}, "
+              f"avg_richness={stats['avg_richness']:.1f} (min={stats['min_richness']}, max={stats['max_richness']})")
+    return 0
 
 
 def cmd_mod_render(a) -> int:
@@ -853,6 +1124,7 @@ def _add_mod_parsers(sub) -> None:
     p.add_argument("--locale", action="store_true",
                    help="verify owned tiles, fluids, items, recipes, technologies and entities have locale/en/*.cfg entries")
     p.add_argument("--prefix", help="prototype name prefix for --locale (omit to diff against baseline without your mod)")
+    p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_mod_check)
 
     p = msub.add_parser("inspect", help="inspect resolved data.raw prototypes or diff against vanilla")
@@ -864,16 +1136,19 @@ def _add_mod_parsers(sub) -> None:
     p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_mod_inspect)
 
-    p = msub.add_parser("test", help="run every test scenario (and migration/save tests) in a throwaway Factorio")
+    p = msub.add_parser("test", help="run every test scenario (and migration/upgrade/save tests) in a throwaway Factorio")
     common_args(p)
     p.add_argument("--tests", help="folder of test-only scenarios (default: <dir>/lab-tests if it exists)")
     p.add_argument("--only", nargs="+", metavar="NAME", help="run only these tests")
     p.add_argument("--ticks", type=int, default=None, help="max ticks per test (default: test.json ticks or 3600)")
     p.add_argument("--added-later", action="store_true",
                    help="test adding the mod to an existing vanilla save (runs migrations / on_configuration_changed)")
+    p.add_argument("--upgrade-from", metavar="DIR",
+                   help="create a save with an older version of this mod at DIR, swap in <dir>, and run --test-save")
     p.add_argument("--save", metavar="FILE", help="run tests against an existing .zip save via --test-save")
     p.add_argument("--keep", action="store_true", help="keep each throwaway instance for inspection")
     p.add_argument("--summary", help="append a markdown results table here (e.g. $GITHUB_STEP_SUMMARY)")
+    p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_mod_test)
 
     p = msub.add_parser("bench", help="UPS cost over the same fixed-seed map (or --save) without your mod")
@@ -885,8 +1160,24 @@ def _add_mod_parsers(sub) -> None:
     p.add_argument("--save", metavar="FILE", help="benchmark an existing .zip save instead of a fresh map")
     p.add_argument("--no-baseline", action="store_true",
                    help="skip vanilla baseline runs (for saves that depend on your mod's entities)")
+    p.add_argument("--verbose", action="store_true",
+                   help="pass --benchmark-verbose all and report per-subsystem ms/tick breakdown")
     p.add_argument("--summary", help="append a markdown result here (e.g. $GITHUB_STEP_SUMMARY)")
+    p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_mod_bench)
+
+    p = msub.add_parser("preview", help="render a headless mapgen PNG preview and optional entity/resource quantities")
+    common_args(p)
+    p.add_argument("--out", metavar="PATH", help="output PNG path (default: <dir>/lab-preview/map-preview.png)")
+    p.add_argument("--size", type=int, default=512, help="preview width/height in pixels (default: 512)")
+    p.add_argument("--offset", metavar="X,Y", help="map center offset in tiles (e.g. 128,-64)")
+    p.add_argument("--planet", help="planet prototype name to preview (e.g. nauvis or a custom planet)")
+    p.add_argument("--seed", type=int, default=None, help="map seed (default: fixed BENCH_SEED unless in --map-gen-settings)")
+    p.add_argument("--map-gen-settings", metavar="FILE", help="JSON file of Factorio map-gen-settings")
+    p.add_argument("--quantities", action="append", metavar="PROTO,...",
+                   help="entity prototype names to count/report (comma-separated or repeatable)")
+    p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
+    p.set_defaults(fn=cmd_mod_preview)
 
     p = msub.add_parser("render", help="run a Blender art script, pack sprites into <dir>/graphics")
     p.add_argument("dir")
@@ -924,6 +1215,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("doctor", help="show which Factorio, Python, Pillow, luac and Blender the workbench uses")
     p.add_argument("--blender", help="Blender binary (default: $BLENDER_BIN, PATH, usual installs)")
+    p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_doctor)
 
     p = sub.add_parser("lint", help="static contract + Lua + sprite checks")

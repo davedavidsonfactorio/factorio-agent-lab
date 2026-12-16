@@ -14,10 +14,11 @@ export PATH="$HOME/factorio-agent-lab/bin:$PATH"
 
 lab doctor                        # which Factorio, luac and Blender it found
 lab mod new my-mod                # or point it at your existing mod folder
-lab mod check my-mod              # lints Lua, loads headless, checks sprites + unused prototype fields
-lab mod inspect my-mod            # diff your data.raw prototypes against vanilla (or inspect one type/name)
-lab mod test my-mod               # runs in-game test scenarios and migration/save tests
-lab mod bench my-mod --budget-ms 1.0   # UPS cost over the same map without your mod
+lab mod check my-mod --strict --locale # lints Lua, loads headless, checks sprites, unused fields, locale
+lab mod inspect my-mod                 # diff your data.raw prototypes against vanilla (or inspect one type/name)
+lab mod test my-mod                    # runs in-game test scenarios and migration/upgrade/save tests
+lab mod bench my-mod --budget-ms 1.0   # UPS cost over vanilla (+ subsystem breakdown on --verbose or budget fail)
+lab mod preview my-mod --quantities iron-ore,copper-ore  # headless mapgen PNG preview + resource counts
 ```
 
 Runs never touch your saves or mods. Needs Python 3.11+ and Factorio 2.1: the Steam/standalone game, or the
@@ -42,11 +43,15 @@ set `FACTORIO_BIN`. Blender 4.2+ only for custom art. Same checks in GitHub Acti
   and a sprite spec check against every PNG (missing files, frame counts, sheet sizes).
 - **`lab mod inspect`**: dumps resolved `data.raw` after all data stages; lists every prototype your mod added,
   modified or removed vs vanilla, inspects any `type/name`, or diffs one prototype against another (`--diff`).
-- **`lab mod test`**: runs test scenarios (`--test-scenario`) and migration/save tests (`--test-save`,
-  `--added-later`, `--save FILE`) with `--settings` overrides and the in-game harness (`t.at`, `t.after`,
-  `t.wait_until`, `t.check`, `t.eq`, `t.near`, `t.done`). A test that never finishes or asserts nothing fails.
+- **`lab mod test`**: runs test scenarios (`--test-scenario`) and migration/upgrade/save tests (`--test-save`,
+  `--added-later`, `--upgrade-from DIR`, `--save FILE`) with `--settings` overrides and the in-game harness
+  (`t.at`, `t.after`, `t.wait_until`, `t.check`, `t.eq`, `t.near`, `t.done`). A test that never finishes or
+  asserts nothing fails.
 - **`lab mod bench`**: the same fixed-seed fresh map (or an existing `--save`) with and without your mod,
-  benchmarked in alternating rounds, so the ms/tick delta survives a busy machine.
+  benchmarked in alternating rounds, so the ms/tick delta survives a busy machine. Pass `--verbose` (or hit
+  `--budget-ms`) for per-subsystem timing deltas (`scriptUpdate`, `entityUpdate`, etc.).
+- **`lab mod preview`**: renders a deterministic headless mapgen PNG (`--generate-map-preview`) and reports
+  entity/resource quantities (`--quantities`). Every `lab mod` command and `lab doctor` supports `--json`.
 - **`lab mod render`**: runs your Blender script with a camera calibrated against vanilla sprites (45 degree
   ortho, sun from the left) on Cycles with the best GPU backend it finds, then packs sprite sheets, shadow,
   icon and previews.

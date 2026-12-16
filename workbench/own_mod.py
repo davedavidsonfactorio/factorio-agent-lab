@@ -21,7 +21,7 @@ import shutil
 from common import SETTINGS_MOD_NAME, TESTS_MOD_NAME
 
 TESTS_DIR = "lab-tests"
-VALID_TEST_MODES = ("scenario", "added-later", "save")
+VALID_TEST_MODES = ("scenario", "added-later", "save", "upgrade")
 
 
 def is_test_scenario(path: str) -> bool:
@@ -54,17 +54,19 @@ def load_test_config(path: str) -> dict:
         raise ValueError(f"{cfg_path}: 'map_gen_settings' must be a JSON object")
     if mode == "save" and not isinstance(cfg.get("save"), str):
         raise ValueError(f"{cfg_path}: mode 'save' requires a string 'save' path")
+    if mode == "upgrade" and not isinstance(cfg.get("from"), str):
+        raise ValueError(f"{cfg_path}: mode 'upgrade' requires a string 'from' path to the older mod folder")
     return cfg
 
 
 def is_save_test(path: str) -> bool:
-    """A test-only folder with test.lua + test.json declaring mode 'added-later' or 'save'."""
+    """A test-only folder with test.lua + test.json declaring mode 'added-later', 'save', or 'upgrade'."""
     if not os.path.isfile(os.path.join(path, "test.lua")):
         return False
     cfg_path = os.path.join(path, "test.json")
     if not os.path.isfile(cfg_path):
         return False
-    return load_test_config(path).get("mode") in ("added-later", "save")
+    return load_test_config(path).get("mode") in ("added-later", "save", "upgrade")
 
 
 def _subdirs(path: str) -> list[str]:
@@ -115,13 +117,15 @@ def make_tests_mod(tests_dir: str, out_root: str, depends: list[str], names: lis
 
 
 def make_save_test_mod(out_root: str, depends: list[str], test_dir: str | None = None,
-                       builtin_mod_name: str | None = None, require_cfg_change: bool = True) -> str:
+                       builtin_mod_name: str | None = None, require_cfg_change: bool = True,
+                       require_upgrade: bool = False) -> str:
     """Build a throwaway agent-lab-tests mod whose root control.lua runs a --test-save test.
 
     If test_dir is given, copies its files into the mod root (writing a thin control.lua if absent).
     If test_dir is None, writes a built-in smoke test using save-relative scheduling (`t.after`), so it
     works on both fresh saves and saves that have already advanced thousands of ticks. `require_cfg_change`
-    asserts `on_configuration_changed` saw `builtin_mod_name` (true for --added-later, false for --save)."""
+    asserts `on_configuration_changed` saw `builtin_mod_name`; `require_upgrade` also asserts `old_version`
+    and `new_version` were both present (v1 -> v2 upgrade)."""
     mod_dir = os.path.join(out_root, TESTS_MOD_NAME)
     if os.path.exists(mod_dir):
         shutil.rmtree(mod_dir)
@@ -133,21 +137,25 @@ def make_save_test_mod(out_root: str, depends: list[str], test_dir: str | None =
     else:
         os.makedirs(mod_dir)
         mod_lit = to_lua(builtin_mod_name or "")
-        cfg_check = '  t.check("on_configuration_changed_fired", saw_cfg)\n' if require_cfg_change else ""
+        cfg_check = '  t.check("on_configuration_changed_fired", saw_cfg)\n' if (require_cfg_change or require_upgrade) else ""
+        upg_check = '  t.check("upgrade_old_and_new_version_seen", saw_upgrade)\n' if require_upgrade else ""
         with open(os.path.join(mod_dir, "control.lua"), "w", encoding="utf-8", newline="\n") as f:
             f.write('if script.test_arg == "test" then require("test") end\n')
         with open(os.path.join(mod_dir, "test.lua"), "w", encoding="utf-8", newline="\n") as f:
             f.write(
                 'local t = require("__agent-lab-harness__.harness")\n'
                 'local saw_cfg = false\n'
+                'local saw_upgrade = false\n'
                 'local start_tick = nil\n'
                 'script.on_configuration_changed(function(ev)\n'
-                f'  saw_cfg = ev.mod_changes ~= nil and ev.mod_changes[{mod_lit}] ~= nil\n'
+                f'  local mc = ev.mod_changes and ev.mod_changes[{mod_lit}] or nil\n'
+                '  saw_cfg = mc ~= nil\n'
+                '  saw_upgrade = mc ~= nil and mc.old_version ~= nil and mc.new_version ~= nil\n'
                 'end)\n'
                 't.after(1, function()\n'
                 '  start_tick = game.tick\n'
                 f'  t.check("mod_active", script.active_mods[{mod_lit}] ~= nil)\n'
-                + cfg_check +
+                + cfg_check + upg_check +
                 'end)\n'
                 't.after(60, function()\n'
                 '  t.check("survived_60_ticks", start_tick ~= nil and (game.tick - start_tick) >= 59)\n'
@@ -460,16 +468,17 @@ This mod is built and checked with the Factorio Agent Lab engine
 (https://github.com/davedavidsonfactorio/factorio-agent-lab). `lab` is `bin/lab` in that checkout.
 
 ```bash
-lab mod check .        # static checks + loads the mod in headless Factorio + checks every sprite spec + unused data
-lab mod inspect .      # diff your data.raw prototypes against vanilla (or inspect a single type/name)
-lab mod test .         # runs every test scenario + migration tests (lab-tests/<name>/, scenarios/<name>/test.lua)
-lab mod bench .        # UPS cost over the same map without this mod (add --budget-ms 1.0 to enforce)
-lab api search <term>  # the 2.1 API reference that ships with the game: check before you call
+lab mod check . --strict --locale  # static lint + headless load + sprites + unused data + locale coverage
+lab mod inspect .                  # diff your data.raw prototypes against vanilla (or inspect a single type/name)
+lab mod test .                     # runs test scenarios + migration/upgrade tests (--added-later, --upgrade-from DIR)
+lab mod bench . --budget-ms 1.0    # UPS cost over vanilla (+ automatic subsystem breakdown when over budget)
+lab mod preview . --quantities iron-ore,copper-ore  # headless mapgen PNG preview + resource/entity counts
+lab api search <term>              # the 2.1 API reference that ships with the game: check before you call
 ```
 
-Skills in the engine checkout's `skills/`: factorio-2-1-api, headless-testing, blender-sprites. Do not trust
-memory of Factorio 1.1/2.0 APIs. Done means `lab mod check .` and `lab mod test .` pass; never claim a pass you
-did not see in the output.
+Every `lab mod` command accepts `--json` for structured output. Skills in the engine checkout's `skills/`:
+factorio-2-1-api, headless-testing, blender-sprites. Do not trust memory of Factorio 1.1/2.0 APIs. Done means
+`lab mod check .` and `lab mod test .` pass; never claim a pass you did not see in the output.
 '''
 
 

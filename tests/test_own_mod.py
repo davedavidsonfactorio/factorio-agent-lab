@@ -516,3 +516,241 @@ def test_engine_api_version_and_mod_check_strict_and_locale(tmp_path, monkeypatc
     assert "--prefix requires --locale" in capsys.readouterr().out
     assert lab.main(["mod", "check", str(d), "--locale", "--prefix", ""]) == 2
     assert "must not be empty" in capsys.readouterr().out
+
+
+def test_mod_files_safe_copy_traversal_and_symlink_rejection(tmp_path, monkeypatch):
+    monkeypatch.setattr(test_runner, "find_factorio", lambda f=None: "/bin/true")
+    monkeypatch.setattr(test_runner, "factorio_root", lambda b: str(tmp_path))
+
+    d = _mod(tmp_path / "src")
+    (d / "control.lua").write_text("-- original\n")
+    (d / "sub").mkdir()
+    (d / "sub" / "real.lua").write_text("return 1\n")
+    # Intra-mod symlink is allowed and dereferenced safely during copy.
+    os.symlink(str(d / "sub" / "real.lua"), str(d / "intra.lua"))
+
+    with test_runner.Instance({"my-mod": str(d)},
+                              mod_files={"my-mod": {"generated/cfg.lua": "return 42\n", "control.lua": "-- injected\n"}}) as inst:
+        injected_dir = os.path.join(inst.mods, "my-mod")
+        assert not os.path.islink(injected_dir)
+        assert open(os.path.join(injected_dir, "generated", "cfg.lua")).read() == "return 42\n"
+        assert open(os.path.join(injected_dir, "control.lua")).read() == "-- injected\n"
+        assert not os.path.islink(os.path.join(injected_dir, "intra.lua"))
+    # Source checkout must be completely untouched.
+    assert (d / "control.lua").read_text() == "-- original\n"
+    assert not (d / "generated").exists()
+
+    # Path traversal and invalid relative paths must be rejected.
+    for bad in ("../escape.lua", "/etc/passwd", "a/../../escape.lua", "", "a\x00b.lua", "C:\\evil.lua", "./a.lua"):
+        with pytest.raises(ValueError):
+            test_runner.Instance({"my-mod": str(d)}, mod_files={"my-mod": {bad: "x"}})
+
+    # Unknown mod in mod_files must be rejected.
+    with pytest.raises(ValueError, match="unknown mod"):
+        test_runner.Instance({"my-mod": str(d)}, mod_files={"ghost": {"a.lua": "x"}})
+
+    # Escaping symlink inside source mod must be rejected when copying for mod_files.
+    outside = tmp_path / "secret.txt"
+    outside.write_text("secret")
+    os.symlink(str(outside), str(d / "escape.lua"))
+    with pytest.raises(ValueError, match="escaping mod directory"):
+        test_runner.Instance({"my-mod": str(d)}, mod_files={"my-mod": {"cfg.lua": "return 1\n"}})
+
+
+def test_parse_verbose_timings_and_top_subsystems():
+    log = (
+        "log header\n"
+        + test_runner.STDOUT_MARK
+        + "  Performed 2 updates in 0.400 ms\n"
+        + "  avg: 0.200 ms, min: 0.150 ms, max: 0.250 ms\n"
+        + "run 1:\n"
+        + "tick,timestamp,wholeUpdate,gameUpdate,entityUpdate,scriptUpdate,\n"
+        + "t0,10,500000,490000,100000,300000,\n"
+        + "t1,20,300000,290000,100000,100000,\n"
+        + "run 2:\n"
+        + "tick,timestamp,wholeUpdate,gameUpdate,entityUpdate,scriptUpdate,\n"
+        + "t0,10,200000,195000,50000,120000,\n"
+        + "t1,20,240000,235000,70000,160000,\n"
+        + "   0.350 Goodbye\n"
+    )
+    runs = test_runner.parse_verbose_timings(log)
+    assert len(runs) == 2
+    assert "tick" not in runs[0] and "timestamp" not in runs[0]
+    assert abs(runs[0]["scriptUpdate"] - 0.200) < 1e-9
+    assert abs(runs[1]["wholeUpdate"] - 0.220) < 1e-9
+    assert abs(runs[1]["entityUpdate"] - 0.060) < 1e-9
+    assert abs(runs[1]["scriptUpdate"] - 0.140) < 1e-9
+
+    top = test_runner.top_subsystem_deltas(runs[1], limit=5)
+    assert [k for k, _ in top] == ["scriptUpdate", "entityUpdate"]
+
+
+def test_parse_quantities_deduplicates_stdout_echo():
+    line = "   0.317 iron-ore: totalEntityCount=642, totalRichness=314001, minRichness=1, avgRichness=489.0981, maxRichness=1602\n"
+    line2 = "   0.317 big-rock: totalEntityCount=49, totalRichness=0, minRichness=0, avgRichness=0.0000, maxRichness=0\n"
+    log = line + line2 + test_runner.STDOUT_MARK + line + line2
+    q = test_runner.parse_quantities(log)
+    assert q["iron-ore"] == {
+        "count": 642, "total_richness": 314001, "min_richness": 1, "avg_richness": 489.0981, "max_richness": 1602,
+    }
+    assert q["big-rock"]["count"] == 49 and q["big-rock"]["total_richness"] == 0
+
+
+def test_benchmark_configs_balanced_ab_ba_schedule_and_dispersion(tmp_path, monkeypatch):
+    created = []
+
+    class FakeCfgInstance:
+        def __init__(self, mods, factorio=None, keep=False, disabled=None, harness=False, mod_files=None):
+            self.work = str(tmp_path / f"w-{len(created)}")
+            os.makedirs(self.work, exist_ok=True)
+            self.tag = "b" if (mod_files and "heavy" in str(mod_files)) else "a"
+            created.append(self.tag)
+
+        def run(self, args, timeout):
+            if args[0] == "--create":
+                open(args[1], "w").close()
+            return 0, ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(test_runner, "Instance", FakeCfgInstance)
+
+    order = []
+    # Linear drift (+0.10 per invocation) PLUS order bias cancelled by AB / BA pairing.
+    def fake_bench(inst, save, ticks, timeout):
+        idx = len(order)
+        order.append(inst.tag)
+        drift = 0.10 * idx
+        true_cost = 0.50 if inst.tag == "b" else 0.10
+        return true_cost + drift, "", 0
+
+    monkeypatch.setattr(test_runner, "_bench_save", fake_bench)
+
+    with pytest.raises(ValueError, match="blocks"):
+        test_runner.benchmark_configs({"m": "x"}, blocks=0)
+
+    r = test_runner.benchmark_configs(
+        {"m": "x"},
+        config_a={"mod_files": {"m": {"c.lua": "light"}}},
+        config_b={"mod_files": {"m": {"c.lua": "heavy"}}},
+        ticks=120,
+        blocks=2,
+    )
+    assert r.ok, r.reason
+    # Exact AB, BA, AB, BA schedule across 2 blocks = 8 invocations, 4 pairs.
+    assert order == ["a", "b", "b", "a", "a", "b", "b", "a"]
+    assert len(r.deltas) == 4
+    # AB pairs give 0.40 + 0.10 = 0.50; BA pairs give 0.40 - 0.10 = 0.30; median is exact 0.40!
+    assert abs(r.delta_ms - 0.40) < 1e-9
+    assert abs(r.min_delta_ms - 0.30) < 1e-9
+    assert abs(r.max_delta_ms - 0.50) < 1e-9
+    assert abs(r.iqr_ms - 0.20) < 1e-9
+
+
+def test_run_mod_validation_errors():
+    with pytest.raises(ValueError, match="ticks > 0"):
+        test_runner.run_mod({"m": "x"}, ticks=0, player=True)
+    with pytest.raises(ValueError, match="ticks > 0"):
+        test_runner.run_mod({"m": "x"}, ticks=0, added_later=["m"])
+    with pytest.raises(ValueError, match="ticks > 0"):
+        test_runner.run_mod({"m": "x"}, ticks=0, phase2_mods={"m": "y"})
+    with pytest.raises(ValueError, match="unknown mod"):
+        test_runner.run_mod({"m": "x"}, ticks=10, added_later=["nope"])
+    with pytest.raises(ValueError, match="unknown mod"):
+        test_runner.run_mod({"m": "x"}, ticks=10, mod_files={"nope": {"a.lua": "x"}})
+    with pytest.raises(ValueError, match="result_prefix"):
+        test_runner.run_mod({"m": "x"}, ticks=10, result_prefix="")
+
+
+def test_cli_json_outputs_and_validations(tmp_path, monkeypatch, capsys):
+    assert common.ENGINE_API_VERSION == 2
+
+    # 1. lab doctor --json
+    with monkeypatch.context() as mp:
+        mp.setattr(common, "find_factorio", lambda f=None: "/fake/bin/x64/factorio")
+        mp.setattr(common, "find_blender", lambda b=None: (_ for _ in ()).throw(FileNotFoundError()))
+        mp.setattr(lab.subprocess, "run", lambda *a, **k: type("P", (), {"stdout": "Version: 2.1.28", "returncode": 0})())
+        assert lab.main(["doctor", "--json"]) == 0
+        doc = json.loads(capsys.readouterr().out)
+        assert doc["ready"] is True and doc["engine_api_version"] == 2 and doc["factorio"]["version"] == "2.1.28"
+
+    # 2. lab mod check --json (pass and data-stage failure)
+    d = _mod(tmp_path)
+    (d / "control.lua").write_text("local x = 1\n")
+    monkeypatch.setattr(test_runner, "load_data_stage", lambda *a, **k: test_runner.Result(ok=True, dump={}))
+    assert lab.main(["mod", "check", str(d), "--json"]) == 0
+    chk = json.loads(capsys.readouterr().out)
+    assert chk["ok"] is True and chk["data_stage_ok"] is True and chk["errors"] == 0
+
+    monkeypatch.setattr(test_runner, "load_data_stage", lambda *a, **k: test_runner.Result(ok=False, reason="boom"))
+    assert lab.main(["mod", "check", str(d), "--json"]) == 1
+    chk_fail = json.loads(capsys.readouterr().out)
+    assert chk_fail["ok"] is False and chk_fail["data_stage_ok"] is False and chk_fail["data_stage_reason"] == "boom"
+
+    # 3. lab mod test --json + --upgrade-from validations
+    _scenario(d / "lab-tests", "smoke")
+    monkeypatch.setattr(test_runner, "test_scenario", lambda *a, **k: test_runner.Result(ok=True, passes=["ok1"]))
+    assert lab.main(["mod", "test", str(d), "--json"]) == 0
+    tres = json.loads(capsys.readouterr().out)
+    assert tres["ok"] is True and tres["passed"] == 1 and tres["tests"][0]["name"] == "smoke"
+
+    other = _mod(tmp_path / "wrong-name", name="different-mod")
+    assert lab.main(["mod", "test", str(d), "--upgrade-from", str(other)]) == 2
+    assert "expected 'my-mod'" in capsys.readouterr().out
+    assert lab.main(["mod", "test", str(d), "--added-later", "--upgrade-from", str(d)]) == 2
+    assert "cannot be used together" in capsys.readouterr().out
+
+    # 4. lab mod bench --json + auto-verbose on budget failure
+    bench_calls = []
+
+    def fake_bench(mods, ticks, runs, factorio=None, **kw):
+        bench_calls.append((runs, kw.get("verbose", False)))
+        if kw.get("verbose"):
+            return test_runner.PairedResult(
+                ok=True, ms_per_tick=0.5, baseline_ms=0.1, delta_ms=0.4, deltas=[0.4],
+                subsystems_ms={"scriptUpdate": 0.42}, baseline_subsystems_ms={"scriptUpdate": 0.02},
+                subsystem_deltas_ms={"scriptUpdate": 0.40},
+            )
+        return test_runner.PairedResult(ok=True, ms_per_tick=0.5, baseline_ms=0.1, delta_ms=0.4, deltas=[0.4])
+
+    monkeypatch.setattr(test_runner, "benchmark_mod", fake_bench)
+    assert lab.main(["mod", "bench", str(d), "--budget-ms", "0.2", "--json"]) == 1
+    bres = json.loads(capsys.readouterr().out)
+    assert bres["ok"] is False and bres["over_budget"] is True
+    assert bench_calls == [(3, False), (1, True)]
+    assert bres["top_subsystems"][0]["name"] == "scriptUpdate"
+
+    # 5. lab mod preview --json + argument validation
+    monkeypatch.setattr(test_runner, "generate_map_preview", lambda mods, out, **kw: test_runner.PreviewResult(
+        ok=True, out_path=os.path.abspath(out),
+        quantities={"iron-ore": {"count": 100, "total_richness": 50000, "min_richness": 10, "avg_richness": 500.0, "max_richness": 900}},
+    ))
+    assert lab.main(["mod", "preview", str(d), "--out", str(tmp_path / "p.png"), "--size", "256",
+                     "--offset", "10,-20", "--quantities", "iron-ore", "--json"]) == 0
+    pres = json.loads(capsys.readouterr().out)
+    assert pres["ok"] is True and pres["size"] == 256 and pres["offset"] == [10, -20]
+    assert pres["quantities"]["iron-ore"]["count"] == 100
+
+    assert lab.main(["mod", "preview", str(d), "--offset", "bad"]) == 2
+    assert "--offset expects X,Y" in capsys.readouterr().out
+    assert lab.main(["mod", "preview", str(d), "--size", "0"]) == 2
+    assert "--size must be >= 1" in capsys.readouterr().out
+
+
+def test_render_injects_art_dir_via_python_expr(tmp_path, monkeypatch):
+    d = _mod(tmp_path)
+    script = d / "art" / "m.py"
+    script.parent.mkdir()
+    script.write_text("# dummy\n")
+    seen_cmd = []
+    monkeypatch.setattr(common, "find_blender", lambda b=None: "/usr/bin/blender")
+    monkeypatch.setattr(test_runner, "run_process", lambda cmd, **kw: seen_cmd.extend(cmd) or (1, "fail"))
+    assert lab.main(["mod", "render", str(d), "art/m.py"]) == 1
+    idx_expr = seen_cmd.index("--python-expr")
+    idx_p = seen_cmd.index("-P")
+    assert idx_expr < idx_p
+    assert "sys.path.insert(0," in seen_cmd[idx_expr + 1] and "art" in seen_cmd[idx_expr + 1]

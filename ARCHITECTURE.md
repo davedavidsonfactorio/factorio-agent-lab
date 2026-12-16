@@ -22,7 +22,7 @@ arguments, not the other way round.
 | `bin/lab` | launcher: runs `workbench/lab.py` from anywhere (resolves symlinks) | both |
 | `action.yml` | composite GitHub Action: caches Factorio headless and runs `lab mod check/test/bench` | own mod |
 | `workbench/lab.py` | the CLI: argument parsing, printing, exit codes. No Factorio logic of its own | both |
-| `workbench/test_runner.py` | throwaway instances (`Instance`), `test_scenario`, `test_save`, `benchmark_mod`, `benchmark_paired`, `load_data_stage`, `run_mod`, log parsing | both |
+| `workbench/test_runner.py` | throwaway instances (`Instance`), `test_scenario`, `test_save`, `benchmark_mod`, `benchmark_paired`, `benchmark_configs`, `generate_map_preview`, `load_data_stage`, `run_mod`, verbose timing & log parsing | both |
 | `workbench/validator.py` | static checks: `lint_lua`, `lint_mod`, `check_sprite_specs`, `check_unused_prototype_data`; sandbox contract `lint_scenario`, `check_scope` | both / sandbox |
 | `workbench/own_mod.py` | your-mod helpers: test discovery (`test.json`), generated `agent-lab-tests` & `agent-lab-settings` mods, prototype inspection/diffing, `lab mod new` scaffold | own mod |
 | `workbench/harness/` | the in-game test kit, as its own mod `agent-lab-harness`; enabled in every test instance | both |
@@ -48,14 +48,18 @@ asked. So runs never touch the user's saves or mods, and work while the game is 
 - **inspect**: dumps `data.raw` (and vanilla `data.raw` when diffing) to list added/modified/removed prototypes,
   print any resolved `type/name`, or structurally diff two prototypes.
 - **test**: `--test-scenario <mod>/<scenario> --test-arg test --test-ticks N` for scenarios, or
-  `--test-save <save> --test-arg test --test-ticks N` for `--added-later` / `--save` migration tests. Optional
-  `--settings` / `--setting` overrides are injected via a generated `agent-lab-settings` mod
-  (`settings-final-fixes.lua`). The harness logs `LAB-TEST PASS/FAIL` lines and calls `script.finish_test`.
-  `parse_test` needs exit 0, the "Test passed" line, at least one pass and no fails, because Factorio exits 0
-  when the ticks run out without a finish.
+  `--test-save <save> --test-arg test --test-ticks N` for `--added-later` / `--upgrade-from` / `--save`
+  migration tests. Optional `--settings` / `--setting` overrides are injected via a generated
+  `agent-lab-settings` mod (`settings-final-fixes.lua`). The harness logs `LAB-TEST PASS/FAIL` lines and
+  calls `script.finish_test`. `parse_test` needs exit 0, the "Test passed" line, at least one pass and no
+  fails, because Factorio exits 0 when the ticks run out without a finish.
 - **bench**: `--create` a fixed-seed map (or use `--save`) with the mods off and on, then `--benchmark` both in
-  alternating rounds, discarding a warm-up run each time; the delta is the median per-round difference. The
-  anthology does the same with `--scenario2map` saves of a scenario and the empty baseline scenario.
+  alternating rounds, discarding a warm-up run each time; the delta is the median per-round difference. Pass
+  `--verbose` (or hit `--budget-ms`) for per-subsystem breakdowns via `--benchmark-verbose all`. Python callers
+  comparing two configs use `benchmark_configs` (balanced AB/BA blocks with dispersion metrics). The anthology
+  does the same with `--scenario2map` saves of a scenario and the empty baseline scenario.
+- **preview**: `--generate-map-preview` + `--report-quantities` renders a deterministic headless mapgen PNG
+  and parses per-prototype entity/resource counts and richness.
 
 The Factorio behaviours this relies on are listed, with the version they were verified on, at the top of
 `workbench/test_runner.py`. Re-verify them when bumping `FACTORIO_VERSION` in CI.
@@ -65,9 +69,9 @@ The Factorio behaviours this relies on are listed, with the version they were ve
 | Piece | Status |
 |---|---|
 | `lab test`, `lab lint`, `lab render`, `lab api`, the harness API (`at`, `check`, `done`, `player`) | stable |
-| `lab mod check/test/bench/new/render/agents`, `agent-lab-harness` mod name, `lab-tests/` convention | new in 0.2, may still change |
-| `run_mod`, `benchmark_scenario` (Python only) | kept for scripts; prefer the `lab mod` commands |
-| Documented Python surface (`common.ENGINE_API_VERSION`, `test_runner.{Instance,load_data_stage,run_mod,benchmark_mod,benchmark_paired}`, `validator.{lint_mod,check_sprite_specs,derive_proto_categories,lint_locale_against_dump}`) | versioned via `ENGINE_API_VERSION` for external pytest suites |
+| `lab mod check/inspect/test/bench/preview/new/render/agents`, `agent-lab-harness` mod name, `lab-tests/` convention | new in 0.2, may still change |
+| `run_mod`, `benchmark_scenario` (Python only) | kept for scripts and overhaul pytest suites |
+| Documented Python surface (`common.ENGINE_API_VERSION`, `test_runner.{Instance,Result,PairedResult,PreviewResult,load_data_stage,run_mod,test_scenario,test_save,benchmark_mod,benchmark_paired,benchmark_configs,generate_map_preview,parse_verbose_timings,top_subsystem_deltas,parse_quantities}`, `validator.{lint_mod,check_sprite_specs,derive_proto_categories,lint_locale_against_dump}`) | versioned via `ENGINE_API_VERSION` (currently `2`) for external pytest suites |
 | Other `validator`/`test_runner` helpers | internal: callable, but no promise yet |
 
 ## Tests
