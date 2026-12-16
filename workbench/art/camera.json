@@ -1,0 +1,7 @@
+{
+  "tilt_deg": 45.0,
+  "square_ground": false,
+  "depth_stretch": 1.0,
+  "sun_dir": [1.0, 0.0, -1.1],
+  "sun_energy": 3.2
+}

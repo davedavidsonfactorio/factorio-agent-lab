@@ -1,0 +1,9 @@
+{
+  "title": "Template scenario",
+  "author": "your-github-handle",
+  "summary": "Starter scenario: a supply chest appears next to spawn. Copy with `python3 workbench/lab.py new-scenario <slug>`.",
+  "test_ticks": 300,
+  "ups_budget_ms": 2.0,
+  "agent": "which agent/model built this",
+  "multiplayer": false
+}

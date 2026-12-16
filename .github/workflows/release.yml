@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  FACTORIO_VERSION: "2.1.25"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Cache Factorio headless
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/factorio
+          key: factorio-headless-${{ env.FACTORIO_VERSION }}
+      - name: Download Factorio headless
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 3 -o /tmp/factorio.tar.xz \
+            "https://factorio.com/get-download/${FACTORIO_VERSION}/headless/linux64"
+          tar -xJf /tmp/factorio.tar.xz -C ~
+      - run: echo "FACTORIO_BIN=$HOME/factorio/bin/x64/factorio" >> "$GITHUB_ENV"
+      - name: Lint and test everything
+        run: |
+          python3 workbench/lab.py lint
+          python3 workbench/lab.py test --all --summary "$GITHUB_STEP_SUMMARY"
+      - name: Package
+        id: pkg
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          zip=$(python3 workbench/lab.py package --version "$version" --out dist)
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY' > dist/notes.md
+          import json, os
+          root = "sandbox/scenarios"
+          print("Drop the zip into your Factorio `mods` folder, enable the mod, then Play > Scenarios. Factorio 2.1, base game only.\n")
+          print("| Scenario | Summary | Author |\n|---|---|---|")
+          for slug in sorted(os.listdir(root)):
+              p = os.path.join(root, slug, "scenario.json")
+              if slug.startswith("_") or not os.path.isfile(p):
+                  continue
+              m = json.load(open(p))
+              print(f"| {m['title']} | {m['summary']} | {m['author']} |")
+          PY
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "${{ steps.pkg.outputs.zip }}" --title "$GITHUB_REF_NAME" --notes-file dist/notes.md

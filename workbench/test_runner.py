@@ -1,0 +1,220 @@
+"""Run Factorio 2.1 headless in a throwaway instance: scenario tests, UPS benchmarks, data-stage loads.
+
+Every call gets its own temp dir with a config.ini (write-data inside it), a mods/ dir holding the staged
+mod and a mod-list.json with the DLC mods off, so the user's saves, mods and settings are never touched
+and runs can happen while the game is open.
+
+Behaviour verified on Factorio 2.1.25:
+  --test-scenario MOD/NAME --test-ticks N --test-arg S
+      script.finish_test(true)  -> exit 0, log "Test passed at tick T"
+      script.finish_test(false) -> exit 1, log "Test failed at tick T"
+      Lua error                 -> exit 1
+      N ticks without finishing -> exit 0 (!), log "Ran N ticks without the test finishing"
+    so a pass needs exit 0 AND the "Test passed" line AND LAB-TEST passes >= 1 and fails == 0.
+  --scenario2map MOD/NAME  -> <write-data>/saves/MOD/NAME.zip (runs the scenario's on_init)
+  --benchmark SAVE --benchmark-ticks N --benchmark-runs R  -> one "avg: X ms" line per run
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+
+from common import BASELINE, DLC_MODS, MOD_NAME, find_factorio
+
+_RESULT = re.compile(r"LAB-TEST (PASS|FAIL) (\S+) ?(.*)")
+_DONE = re.compile(r"LAB-TEST DONE passes=(\d+) fails=(\d+)")
+_PASSED = re.compile(r"Test passed at tick (\d+)")
+_AVG = re.compile(r"avg:\s*([\d.]+)\s*ms")
+STDOUT_MARK = "\n--- stdout ---\n"
+_ERROR_LINE = re.compile(r"^.*\b(Error|error while|non-recoverable|Failed to load mods?)\b.*$", re.M)
+
+
+@dataclass
+class Result:
+    ok: bool = False
+    reason: str = ""
+    rc: int | None = None
+    passes: list = field(default_factory=list)
+    fails: list = field(default_factory=list)
+    ms_per_tick: float | None = None
+    log: str = ""
+    dump: dict | None = None
+
+    def tail(self, n: int = 40) -> str:
+        return "\n".join(self.log.splitlines()[-n:])
+
+
+class Instance:
+    """A throwaway Factorio instance. Use as a context manager; `keep=True` leaves the dir for debugging."""
+
+    def __init__(self, mods: dict[str, str], factorio: str | None = None, keep: bool = False,
+                 disabled: list[str] | None = None):
+        self.factorio = find_factorio(factorio)
+        self.keep = keep
+        self.work = tempfile.mkdtemp(prefix="lab-")
+        self.data = os.path.join(self.work, "data")
+        self.mods = os.path.join(self.work, "mods")
+        os.makedirs(self.data)
+        os.makedirs(self.mods)
+        self._mod_names = list(mods)
+        for name, src in mods.items():
+            os.symlink(os.path.abspath(src), os.path.join(self.mods, name), target_is_directory=True)
+        self.set_enabled({m: True for m in mods}, disabled if disabled is not None else DLC_MODS)
+        self.config = os.path.join(self.work, "config.ini")
+        with open(self.config, "w") as f:
+            f.write(f"[path]\nread-data=__PATH__system-read-data__\nwrite-data={self.data}\n")
+
+    def set_enabled(self, enabled: dict[str, bool], disabled: list[str] | None = None) -> None:
+        entries = [{"name": "base", "enabled": True}]
+        entries += [{"name": m, "enabled": bool(e)} for m, e in enabled.items()]
+        entries += [{"name": m, "enabled": False} for m in (disabled or DLC_MODS) if m not in enabled]
+        with open(os.path.join(self.mods, "mod-list.json"), "w") as f:
+            json.dump({"mods": entries}, f)
+
+    def run(self, args: list[str], timeout: int = 600) -> tuple[int, str]:
+        cmd = [self.factorio, "-c", self.config, "--mod-directory", self.mods, *args]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            rc, out = p.returncode, (p.stdout or "") + (p.stderr or "")
+        except subprocess.TimeoutExpired as e:
+            raw = e.stdout or b""
+            out = raw.decode(errors="replace") if isinstance(raw, bytes) else raw
+            rc, out = -1, f"TIMEOUT after {timeout}s\n{out}"
+        logf = os.path.join(self.data, "factorio-current.log")
+        log = open(logf, errors="replace").read() if os.path.exists(logf) else ""
+        return rc, log + STDOUT_MARK + out
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if not self.keep:
+            shutil.rmtree(self.work, ignore_errors=True)
+
+
+def _first_error(log: str) -> str:
+    m = _ERROR_LINE.search(log)
+    return m.group(0).strip() if m else ""
+
+
+def _logfile_part(log: str) -> str:
+    """Factorio echoes its log to stdout; count results from the log file only, else from stdout."""
+    head, sep, tail = log.partition(STDOUT_MARK)
+    return head if head.strip() else tail
+
+
+def parse_test(rc: int, log: str) -> Result:
+    res = Result(rc=rc, log=log)
+    for kind, name, detail in _RESULT.findall(_logfile_part(log)):
+        (res.passes if kind == "PASS" else res.fails).append(name if kind == "PASS" else f"{name} {detail}".strip())
+    passed_line = _PASSED.search(log) is not None
+    finished_failed = "Test failed at tick" in log
+    if res.fails:
+        res.reason = f"{len(res.fails)} failed check(s)"
+    elif finished_failed and not res.passes:
+        res.reason = "no passing checks (a test must assert something)"
+    elif rc != 0:
+        res.reason = f"factorio exited {rc}: {_first_error(log) or 'see log'}"
+    elif not passed_line:
+        res.reason = "test never called harness.done() before --test-ticks ran out"
+    elif not res.passes:
+        res.reason = "no passing checks (a test must assert something)"
+    else:
+        res.ok = True
+    return res
+
+
+def test_scenario(mod_dir: str, slug: str, ticks: int = 600, factorio: str | None = None,
+                  timeout: int = 600, keep: bool = False) -> Result:
+    """Phase 1: run sandbox scenario `slug` with --test-arg test until harness.done() or `ticks`."""
+    with Instance({MOD_NAME: mod_dir}, factorio, keep=keep) as inst:
+        rc, log = inst.run(["--test-scenario", f"{MOD_NAME}/{slug}", "--test-ticks", str(ticks),
+                            "--test-arg", "test"], timeout)
+        return parse_test(rc, log)
+
+
+def benchmark_scenario(mod_dir: str, slug: str, ticks: int = 600, runs: int = 3, factorio: str | None = None,
+                       timeout: int = 900, keep: bool = False) -> Result:
+    """Phase 2: convert the scenario to a save (runs on_init) and benchmark it. ms_per_tick = median avg."""
+    res = Result()
+    with Instance({MOD_NAME: mod_dir}, factorio, keep=keep) as inst:
+        rc, log = inst.run(["--scenario2map", f"{MOD_NAME}/{slug}"], timeout)
+        save = os.path.join(inst.data, "saves", MOD_NAME, f"{slug}.zip")
+        res.log, res.rc = log, rc
+        if rc != 0 or not os.path.isfile(save):
+            res.reason = f"--scenario2map failed (exit {rc}): {_first_error(log) or 'no save written'}"
+            return res
+        # One extra run, discarded: the first run in a fresh process carries warm-up cost.
+        rc, log = inst.run(["--benchmark", save, "--benchmark-ticks", str(ticks), "--benchmark-runs", str(runs + 1)], timeout)
+        res.log += "\n=== benchmark ===\n" + log
+        res.rc = rc
+        avgs = [float(x) for x in _AVG.findall(log)][1:]  # timings are printed to stdout only
+        if rc != 0 or not avgs:
+            res.reason = f"--benchmark failed (exit {rc}): {_first_error(log) or 'no timing output'}"
+            return res
+        res.ms_per_tick = statistics.median(avgs)
+        res.ok = True
+        return res
+
+
+def benchmark_delta(mod_dir: str, slug: str, ticks: int = 600, runs: int = 3, factorio: str | None = None,
+                    baseline: float | None = None) -> tuple[Result, float | None]:
+    """Benchmark `slug` and return (result, baseline_ms). Delta = result.ms_per_tick - baseline_ms."""
+    if baseline is None:
+        b = benchmark_scenario(mod_dir, BASELINE, ticks, runs, factorio)
+        if not b.ok:
+            return b, None
+        baseline = b.ms_per_tick
+    return benchmark_scenario(mod_dir, slug, ticks, runs, factorio), baseline
+
+
+def load_data_stage(mod_dirs: dict[str, str], factorio: str | None = None, timeout: int = 300) -> Result:
+    """Load the data stage only (--dump-data). ok means every mod loaded; the dump path is in reason."""
+    with Instance(mod_dirs, factorio) as inst:
+        rc, log = inst.run(["--dump-data"], timeout)
+        dump = os.path.join(inst.data, "script-output", "data-raw-dump.json")
+        res = Result(rc=rc, log=log, ok=rc == 0 and os.path.isfile(dump))
+        if not res.ok:
+            res.reason = _first_error(log) or f"exit {rc}"
+        else:
+            with open(dump, encoding="utf-8") as f:
+                res.dump = json.load(f)
+        return res
+
+
+def run_mod(mod_dirs: dict[str, str], ticks: int = 0, runs: int = 1, factorio: str | None = None,
+            map_gen_settings: dict | None = None, timeout: int = 600) -> Result:
+    """External-mod mode for your own standalone mods: --create a map with the mods enabled, then
+    (ticks > 0) --benchmark it. Lines `LAB-TEST PASS/FAIL name` your mod logs are collected."""
+    res = Result()
+    with Instance(mod_dirs, factorio) as inst:
+        save = os.path.join(inst.work, "t.zip")
+        args = ["--create", save]
+        if map_gen_settings is not None:
+            mgs = os.path.join(inst.work, "map-gen-settings.json")
+            with open(mgs, "w") as f:
+                json.dump(map_gen_settings, f)
+            args += ["--map-gen-settings", mgs]
+        rc, log = inst.run(args, timeout)
+        logs, rcs = [log], [rc]
+        if os.path.exists(save) and ticks > 0:
+            rc, log = inst.run(["--benchmark", save, "--benchmark-ticks", str(ticks), "--benchmark-runs", str(runs)], timeout)
+            logs.append(log)
+            rcs.append(rc)
+            avgs = [float(x) for x in _AVG.findall(log)]
+            if avgs:
+                res.ms_per_tick = statistics.median(avgs)
+        res.log = "\n=== phase ===\n".join(logs)
+        res.rc = rcs[-1]
+        for kind, name, detail in _RESULT.findall("\n".join(_logfile_part(x) for x in logs)):
+            (res.passes if kind == "PASS" else res.fails).append(name if kind == "PASS" else f"{name} {detail}".strip())
+        res.ok = os.path.exists(save) and all(r == 0 for r in rcs) and not res.fails
+        if not res.ok:
+            res.reason = _first_error(res.log) or f"exit codes {rcs}"
+        return res

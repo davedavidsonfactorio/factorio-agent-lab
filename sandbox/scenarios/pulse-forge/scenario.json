@@ -1,0 +1,9 @@
+{
+  "title": "Pulse forge",
+  "author": "davedavidsonfactorio",
+  "summary": "Your anvils craft at double speed with no power, but only while the pulse is on: 4 seconds out of every 10. Forge 200 items.",
+  "test_ticks": 900,
+  "ups_budget_ms": 1.0,
+  "agent": "Claude Code (Claude Opus)",
+  "multiplayer": true
+}

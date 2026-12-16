@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Pinned so upstream patch days never break unrelated PRs. Bump in one place.
+  FACTORIO_VERSION: "2.1.25"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Install Lua 5.2 (syntax checks + guard unit tests)
+        run: sudo apt-get update -q && sudo apt-get install -y -q lua5.2
+      - name: Lint (contract, Lua 5.2, assets, sprites)
+        if: github.event_name != 'pull_request'
+        run: python3 workbench/lab.py lint
+      - name: Lint changed scenarios + PR scope
+        if: github.event_name == 'pull_request'
+        run: python3 workbench/lab.py lint --changed-since "origin/${{ github.base_ref }}"
+      - name: Guard unit tests (pure Lua)
+        run: lua5.2 tests/lua/test_guard.lua
+      - name: Python unit tests (no engine)
+        run: python3 -m pytest -q -m "not engine" --ignore=tests/test_engine.py
+
+  engine:
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - name: Cache Factorio headless
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/factorio
+          key: factorio-headless-${{ env.FACTORIO_VERSION }}
+      - name: Download Factorio headless (free, base game only)
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 3 -o /tmp/factorio.tar.xz \
+            "https://factorio.com/get-download/${FACTORIO_VERSION}/headless/linux64"
+          tar -xJf /tmp/factorio.tar.xz -C ~
+      - name: Factorio version
+        run: |
+          echo "FACTORIO_BIN=$HOME/factorio/bin/x64/factorio" >> "$GITHUB_ENV"
+          ~/factorio/bin/x64/factorio --version | head -1
+      - name: Engine tests (harness + isolation guard)
+        run: python3 -m pytest -q tests/test_engine.py
+      - name: Scenario tests + UPS (all)
+        if: github.event_name != 'pull_request'
+        run: python3 workbench/lab.py test --all --summary "$GITHUB_STEP_SUMMARY"
+      - name: Scenario tests + UPS (changed)
+        if: github.event_name == 'pull_request'
+        run: python3 workbench/lab.py test --changed-since "origin/${{ github.base_ref }}" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Previews in the run summary
+        if: always()
+        env:
+          REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          shown=0
+          for d in sandbox/scenarios/*/preview; do
+            [ -d "$d" ] || continue
+            slug=$(basename "$(dirname "$d")")
+            for f in contact.png preview-working.gif; do
+              if [ -f "$d/$f" ]; then
+                [ $shown -eq 0 ] && echo "### Sprite previews" >> "$GITHUB_STEP_SUMMARY"
+                echo "**$slug** \`$f\`<br><img src=\"https://raw.githubusercontent.com/$REPO/$SHA/$d/$f\" height=\"200\">" >> "$GITHUB_STEP_SUMMARY"
+                shown=1
+              fi
+            done
+          done
+      - name: Upload previews
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: previews
+          path: sandbox/scenarios/*/preview/
+          if-no-files-found: ignore

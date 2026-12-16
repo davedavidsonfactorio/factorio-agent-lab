@@ -1,0 +1,49 @@
+---
+name: blender-sprites
+description: Scripted Blender sprite pipeline for Factorio entities (calibrated camera, lighting, materials, packing, previews, GPU backends). Use when creating or changing art/*.py scripts, rendering, or wiring sprites into prototypes.
+---
+
+# Blender sprites
+
+Art is a Python script run by Blender, so anyone can re-render or remix it. Start from
+`sandbox/scenarios/pulse-forge/art/anvil.py`.
+
+## Render and pack
+
+```bash
+python3 workbench/lab.py render <slug> art/<thing>.py --name <slug>-<thing> --footprint 2x2 --quick --emit-lua
+# look at sandbox/scenarios/<slug>/preview/contact.png, iterate, then the full render without --quick
+```
+
+It runs `blender -b -P art/<thing>.py -- <out_dir> [--quick]`, which writes `idle.png`, `working_NN.png` and
+`shadow.png` at 2x, then packs `graphics/<name>-{idle,working,shadow,icon}.png` and
+`preview/{preview-idle.png,preview-working.gif,contact.png}`. `--emit-lua` prints a `graphics_set` to paste.
+
+## Camera and light contract (workbench/art/camera.json)
+
+- Plain 45 degree orthographic camera, no depth stretch (`square_ground: false`). Calibrated against vanilla
+  assembling-machine-2 and wooden chest; `python3 workbench/art/calibrate.py` redoes the comparison sheet.
+- Sun `[1, 0, -1.1]`, energy 3.2: light from the left, shadows fall straight right, about 0.9x object height.
+- 1 Blender unit = 1 tile. Render at 128 px/tile; packing halves it to 64 px/tile, drawn with `scale = 0.5`.
+- Canvas (`TILES`) must hold the shadow: about `footprint + 2 * ceil(0.91 * height) + 1` tiles.
+- Model centred on the origin, sitting on z = 0; parent everything to the `root` from `camera.setup`.
+
+## Making it read well at 64 px/tile
+
+- Fill the footprint and stand tall (vanilla machines are 1.3 to 2.2 tiles high). Flat models look tiny.
+- One asymmetric feature (chimney, pipe, arm) so the silhouette is recognisable.
+- Working animation: 16 frames, seamless loop over `t in [0, 1)`; visible motion or a pulsing glow.
+- Materials: `workbench/art/materials.py` (ceramic, alloy, steel, stone, rust, glass, glow).
+
+## GPU
+
+`workbench/art/cycles_gpu.py` picks OptiX, then CUDA, HIP, oneAPI on Linux/Windows and Metal on macOS, with only
+GPU devices enabled; otherwise CPU. The render log prints `cycles device: <name>`. Force one with
+`LAB_CYCLES_DEVICE=CPU` (or `OPTIX`, `CUDA`, ...).
+
+## Wiring into prototypes
+
+- Paths: `__factorio-agent-lab__/scenarios/<slug>/graphics/...` only.
+- Idle layers need `repeat_count = <frames>` to match the working animation.
+- Shadow layers get `draw_as_shadow = true`.
+- `lab.py test` checks every sprite spec against its PNG via a data dump; headless Factorio itself never does.

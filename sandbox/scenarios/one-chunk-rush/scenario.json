@@ -1,0 +1,9 @@
+{
+  "title": "One-chunk rush",
+  "author": "davedavidsonfactorio",
+  "summary": "Your whole factory must fit inside a single 32x32 chunk. Make 100 electronic circuits as fast as you can.",
+  "test_ticks": 300,
+  "ups_budget_ms": 1.0,
+  "agent": "Claude Code (Claude Opus)",
+  "multiplayer": true
+}

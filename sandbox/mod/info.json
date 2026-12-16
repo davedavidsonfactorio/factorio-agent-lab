@@ -1,0 +1,10 @@
+{
+  "name": "factorio-agent-lab",
+  "version": "0.1.0",
+  "title": "Factorio Agent Lab: scenario anthology",
+  "author": "factorio-agent-lab contributors",
+  "homepage": "https://github.com/davedavidsonfactorio/factorio-agent-lab",
+  "factorio_version": "2.1",
+  "dependencies": ["base >= 2.1"],
+  "description": "Small playable scenarios built by humans with coding agents. Find them under Play > Scenarios."
+}

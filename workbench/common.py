@@ -1,0 +1,92 @@
+"""Shared paths and Factorio/Blender discovery for the workbench (macOS, Linux, Windows)."""
+from __future__ import annotations
+
+import os
+import platform
+import re
+import shutil
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WORKBENCH = os.path.join(ROOT, "workbench")
+SANDBOX = os.path.join(ROOT, "sandbox")
+HOST_MOD = os.path.join(SANDBOX, "mod")
+SCENARIOS = os.path.join(SANDBOX, "scenarios")
+BUILD = os.path.join(ROOT, "build")
+
+MOD_NAME = "factorio-agent-lab"
+TEMPLATE = "_template"
+BASELINE = "lab-baseline"
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,31}$")
+# Mods that ship with the game but are not part of the free headless server. Always off in test instances.
+DLC_MODS = ["space-age", "quality", "elevated-rails", "recycler"]
+
+
+def _candidates() -> list[str]:
+    home = os.path.expanduser("~")
+    system = platform.system()
+    if system == "Darwin":
+        return [
+            f"{home}/Library/Application Support/Steam/steamapps/common/Factorio/factorio.app/Contents/MacOS/factorio",
+            "/Applications/factorio.app/Contents/MacOS/factorio",
+        ]
+    if system == "Windows":
+        return [
+            r"C:\Program Files (x86)\Steam\steamapps\common\Factorio\bin\x64\factorio.exe",
+            r"C:\Program Files\Factorio\bin\x64\factorio.exe",
+        ]
+    return [
+        "/opt/factorio/bin/x64/factorio",
+        f"{home}/factorio/bin/x64/factorio",
+        f"{home}/.steam/steam/steamapps/common/Factorio/bin/x64/factorio",
+        f"{home}/.local/share/Steam/steamapps/common/Factorio/bin/x64/factorio",
+    ]
+
+
+def find_factorio(explicit: str | None = None) -> str:
+    """--factorio flag, then $FACTORIO_BIN, then `factorio` on PATH, then platform defaults."""
+    for c in (explicit, os.environ.get("FACTORIO_BIN"), shutil.which("factorio"), *_candidates()):
+        if c and os.path.isfile(os.path.expanduser(c)):
+            return os.path.expanduser(c)
+    raise FileNotFoundError(
+        "Factorio binary not found. Pass --factorio PATH or set FACTORIO_BIN "
+        "(free Linux headless server: https://factorio.com/get-download/stable/headless/linux64)."
+    )
+
+
+def factorio_root(binary: str) -> str:
+    """Directory holding data/ and doc-html/ for a Factorio binary."""
+    b = os.path.realpath(binary)
+    if ".app/Contents/MacOS" in b:
+        return os.path.dirname(os.path.dirname(b))  # factorio.app/Contents
+    return os.path.dirname(os.path.dirname(os.path.dirname(b)))  # <root>/bin/x64/factorio
+
+
+def find_blender(explicit: str | None = None) -> str:
+    cands = [
+        explicit,
+        os.environ.get("BLENDER_BIN"),
+        shutil.which("blender"),
+        "/Applications/Blender.app/Contents/MacOS/Blender",
+        r"C:\Program Files\Blender Foundation\Blender\blender.exe",
+    ]
+    for c in cands:
+        if c and os.path.isfile(os.path.expanduser(c)):
+            return os.path.expanduser(c)
+    raise FileNotFoundError("Blender not found. Pass --blender PATH or set BLENDER_BIN.")
+
+
+def scenario_dir(slug: str) -> str:
+    return os.path.join(SCENARIOS, slug)
+
+
+def list_scenarios(include_template: bool = False) -> list[str]:
+    out = []
+    for name in sorted(os.listdir(SCENARIOS)):
+        if not os.path.isdir(os.path.join(SCENARIOS, name)):
+            continue
+        if name == TEMPLATE and not include_template:
+            continue
+        if name.startswith(".") or (name.startswith("_") and name != TEMPLATE):
+            continue
+        out.append(name)
+    return out

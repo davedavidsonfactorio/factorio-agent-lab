@@ -1,0 +1,6 @@
+local t = require("__factorio-agent-lab__.lib.harness")
+t.at(10, function()
+  t.check("scenario_handler_still_runs", storage.scenario_ticked == true)
+  t.check("arg_seen", script.test_arg == "test")
+  t.done()
+end)

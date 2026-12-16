@@ -1,0 +1,1 @@
+-- Empty scenario: the UPS reference. A default map with no scenario script.
