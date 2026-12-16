@@ -8,8 +8,9 @@ UPS runner, Blender sprite pipeline, static checks, agent skills) and a public s
 scenarios that ship together as one mod.
 
 Every scenario is checked by CI against the real Factorio 2.1 headless server: the mod must load, the
-scenario's in-game test must pass, its UPS cost must stay in budget, and its prototypes must not touch anything
-outside their own folder. No human review until CI is green.
+scenario's in-game test must pass, its UPS cost must stay in budget, and its prototypes must carry the
+scenario's prefix and leave vanilla and other scenarios alone. No human review until CI is green, and CI is only
+the filter: a human still reads the Lua and plays it before merge.
 
 ## Scenarios
 
@@ -56,8 +57,21 @@ otherwise set `FACTORIO_BIN`. Runs never touch your saves or mods.
 - `lab.py api`: query the 2.1 API reference that ships with the game, so agents stop guessing.
 - `skills/`: agent skills for the 2.1 API, headless testing and Blender sprites. Usable in any mod.
 
-Using the workbench on your own mod: `test_runner.run_mod({"my-mod": "/path/to/my-mod"}, ticks=600)` creates a
-map with your mod and benchmarks it; `test_runner.load_data_stage(...)` returns the `data.raw` dump. Both switch the DLC mods off by default; for a
+### Using the workbench on your own mod
+
+From the repo root, pointed at your unpacked mod folder (the key is the `name` from its `info.json`):
+
+```bash
+PYTHONPATH=workbench python3 -c '
+import test_runner as t
+r = t.run_mod({"my-mod": "/path/to/my-mod"}, ticks=600)   # Space Age mod: add disabled=[]
+print(r.ok, r.ms_per_tick, r.passes, r.fails, r.reason)'
+```
+
+`run_mod` creates a fresh map in a throwaway instance with your mod enabled, fails on load errors, collects
+`LAB-TEST PASS <name>` / `LAB-TEST FAIL <name> <detail>` lines your mod logs, and with `ticks` benchmarks that
+map (plain ms/tick, no baseline or budget; those are for sandbox scenarios). `t.load_data_stage({...})` loads
+the data stage only and returns the `data.raw` dump in `.dump`. Both switch the DLC mods off by default; for a
 Space Age mod pass `disabled=[]`.
 
 ## Why
