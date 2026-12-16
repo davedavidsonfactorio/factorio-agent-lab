@@ -21,7 +21,12 @@ local STARTER = {
   { name = "wooden-chest", count = 4 },
   { name = "coal", count = 30 },
   { name = "iron-plate", count = 40 },
+  -- The chunk has no trees, and small electric poles need wood: without these power is impossible.
+  { name = "small-electric-pole", count = 20 },
+  { name = "wood", count = 20 },
 }
+-- Researched at start so the layout can be planned from the first second.
+local START_TECHS = { "automation", "logistics", "steam-power", "electronics" }
 
 local function build_world()
   local surface = game.create_surface(SURFACE, {
@@ -102,8 +107,8 @@ script.on_init(function()
   storage.equipped = {}
   build_world()
   local force = game.forces.player
-  force.technologies["automation"].researched = true
-  force.technologies["logistics"].researched = true
+  force.set_spawn_position({ 0, 0 }, game.surfaces[SURFACE])
+  for _, name in ipairs(START_TECHS) do force.technologies[name].researched = true end
   for _, player in pairs(game.players) do welcome(player) end
 end)
 

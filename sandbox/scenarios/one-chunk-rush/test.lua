@@ -18,7 +18,13 @@ t.at(1, function()
   local player = t.player()
   t.check("player_moved_in", player.surface.name == "one-chunk", player.surface.name)
   t.check("player_equipped", player.get_item_count("burner-mining-drill") == 6, player.get_item_count("burner-mining-drill"))
-  t.check("automation_unlocked", game.forces.player.recipes["assembling-machine-1"].enabled)
+  local recipes = game.forces.player.recipes
+  for _, r in ipairs({ "assembling-machine-1", "offshore-pump", "boiler", "steam-engine", "small-electric-pole", "electronic-circuit" }) do
+    t.check("recipe_" .. r, recipes[r].enabled)
+  end
+  -- Power needs poles, poles need wood, and the chunk has no trees.
+  t.check("has_poles_or_wood", player.get_item_count("small-electric-pole") > 0 and player.get_item_count("wood") > 0)
+  t.check("spawn_on_chunk", game.forces.player.get_spawn_position(surface).x == 0)
 end)
 
 t.at(70, function()
