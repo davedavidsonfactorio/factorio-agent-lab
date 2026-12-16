@@ -112,7 +112,9 @@ def test_lab_forwards_global_factorio_flag(monkeypatch, tmp_path, capsys):
 def test_instance_keeps_dlc_when_asked(tmp_path):
     import json
     import test_runner
-    inst = test_runner.Instance({"x": str(tmp_path)}, disabled=[])
+    fake = tmp_path / "factorio"
+    fake.write_text("")
+    inst = test_runner.Instance({"x": str(tmp_path)}, factorio=str(fake), disabled=[])
     inst.set_enabled({"x": True}, [])
     names = [m["name"] for m in json.load(open(f"{inst.mods}/mod-list.json"))["mods"]]
     assert names == ["base", "x"]

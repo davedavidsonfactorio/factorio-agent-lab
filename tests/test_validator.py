@@ -60,7 +60,8 @@ def test_lua_rules(tmp_path):
         "e.active = false\nlocal s = \"math.random in a string is fine // too\"\n"
         "local ok = (1 ~= 2)\n-- os.time() in a comment is fine\nlocal q = math.random() -- lab:allow-no-math-random\n")
     issues = [i for i in validator.lint_scenario(str(d)) if i.path.endswith("extra.lua")]
-    rules = sorted((i.rule, i.line) for i in issues)
+    # a Lua 5.2 luac (CI, and Factorio's dialect) also rejects `//` as a syntax error; 5.3+ luac does not
+    rules = sorted((i.rule, i.line) for i in issues if i.rule != "lua-syntax")
     assert rules == [("lua52", 1), ("lua52", 2), ("no-active-write", 5), ("no-global", 3), ("no-math-random", 4)], rules
 
 
