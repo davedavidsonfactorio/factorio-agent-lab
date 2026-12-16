@@ -81,21 +81,22 @@ jobs:
           BASE: ${{ github.base_ref }}
         run: |
           shown=0
-          dirs=$(ls -d sandbox/scenarios/*/preview 2>/dev/null || true)
           if [ -n "$BASE" ]; then  # pull request: only the scenarios it touches
-            dirs=$(git diff --name-only "origin/$BASE...HEAD" | sed -n 's#^\(sandbox/scenarios/[^/]*\)/.*#\1/preview#p' | sort -u)
+            git diff --name-only "origin/$BASE...HEAD" | sed -n 's#^sandbox/scenarios/\([a-z0-9][a-z0-9-]*\)/.*#\1#p' | sort -u > /tmp/slugs
+          else
+            ls sandbox/scenarios | grep -E '^[a-z0-9][a-z0-9-]*$' > /tmp/slugs || true
           fi
-          for d in $dirs; do
+          while IFS= read -r slug; do
+            d="sandbox/scenarios/$slug/preview"
             [ -d "$d" ] || continue
-            slug=$(basename "$(dirname "$d")")
             for f in contact.png preview-working.gif; do
               if [ -f "$d/$f" ]; then
-                [ $shown -eq 0 ] && echo "### Sprite previews" >> "$GITHUB_STEP_SUMMARY"
+                [ "$shown" -eq 0 ] && echo "### Sprite previews" >> "$GITHUB_STEP_SUMMARY"
                 echo "**$slug** \`$f\`<br><img src=\"https://raw.githubusercontent.com/$REPO/$SHA/$d/$f\" height=\"200\">" >> "$GITHUB_STEP_SUMMARY"
                 shown=1
               fi
             done
-          done
+          done < /tmp/slugs
       - name: Upload previews
         if: always()
         uses: actions/upload-artifact@v7

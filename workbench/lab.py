@@ -197,15 +197,8 @@ def cmd_test(a) -> int:
         return _print_issues(sprite_issues)
     print("data stage: loads; sprite specs match their PNGs")
 
-    baseline = None
-    if not a.no_bench:
-        b = test_runner.benchmark_scenario(mod, common.BASELINE, a.ticks, a.runs, a.factorio)
-        if not b.ok:
-            print(f"baseline benchmark failed: {b.reason}\n{b.tail()}")
-            return 1
-        baseline = b.ms_per_tick
-        print(f"baseline: {baseline:.3f} ms/tick (empty map, {a.ticks} ticks x {a.runs} runs)")
-
+    bench = not a.no_bench
+    baselines = []
     rows, failed = [], 0
     for slug in slugs:
         meta = mod_builder.load_meta(common.scenario_dir(slug))
@@ -214,13 +207,14 @@ def cmd_test(a) -> int:
         r = test_runner.test_scenario(mod, slug, ticks, a.factorio)
         status = "PASS" if r.ok else "FAIL"
         delta_s, bench_s = "-", "-"
-        if r.ok and baseline is not None:
-            br = test_runner.benchmark_scenario(mod, slug, a.ticks, a.runs, a.factorio)
+        if r.ok and bench:
+            br = test_runner.benchmark_paired(mod, slug, a.ticks, a.runs, a.factorio)
             if not br.ok:
                 status, r.reason = "FAIL", br.reason
                 print(br.tail())
             else:
-                delta = br.ms_per_tick - baseline
+                delta = br.delta_ms
+                baselines.append(br.baseline_ms)
                 bench_s, delta_s = f"{br.ms_per_tick:.3f}", f"{delta:+.3f}"
                 if delta > budget:
                     status, r.reason = "FAIL", f"UPS cost {delta:+.3f} ms/tick over budget {budget}"
@@ -235,9 +229,10 @@ def cmd_test(a) -> int:
         rows.append(_md_row(slug, status, len(r.passes), len(r.fails), bench_s, delta_s, budget, r.reason or ""))
 
     if a.summary:
-        sbase = f"{baseline:.3f}" if baseline is not None else "-"
+        sbase = f"{min(baselines):.3f} to {max(baselines):.3f}" if baselines else "-"
         with open(a.summary, "a") as f:
-            f.write(f"### Scenario tests (Factorio headless)\n\nBaseline: {sbase} ms/tick\n\n")
+            f.write(f"### Scenario tests (Factorio headless)\n\nEmpty-map baseline: {sbase} ms/tick, measured "
+                    f"in alternating rounds with each scenario; delta is the median per-round difference\n\n")
             f.write(_md_row("scenario", "result", "checks passed", "checks failed", "ms/tick", "delta", "budget", "note") + "\n")
             f.write(_md_row(*["---"] * 8) + "\n" + "\n".join(rows) + "\n\n")
     print(f"test: {len(slugs) - failed}/{len(slugs)} scenario(s) passed")
@@ -250,11 +245,12 @@ def cmd_bench(a) -> int:
     if _unknown_slugs([a.slug]):
         return 2
     mod = mod_builder.build(slugs=[a.slug], include_test_assets=True)
-    r, base = test_runner.benchmark_delta(mod, a.slug, a.ticks, a.runs, a.factorio)
-    if not r.ok or base is None:
+    r = test_runner.benchmark_paired(mod, a.slug, a.ticks, a.runs, a.factorio)
+    if not r.ok:
         print(f"bench failed: {r.reason}\n{r.tail()}")
         return 1
-    print(f"{a.slug}: {r.ms_per_tick:.3f} ms/tick, baseline {base:.3f}, delta {r.ms_per_tick - base:+.3f}")
+    print(f"{a.slug}: {r.ms_per_tick:.3f} ms/tick, baseline {r.baseline_ms:.3f}, delta {r.delta_ms:+.3f} "
+          f"(median of {a.runs} alternating rounds)")
     return 0
 
 
@@ -375,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--changed-since", help="git ref: test changed scenarios (all when shared code changed)")
     p.add_argument("--no-bench", action="store_true")
     p.add_argument("--ticks", type=int, default=600, help="benchmark ticks per run")
-    p.add_argument("--runs", type=int, default=3, help="benchmark runs (median)")
+    p.add_argument("--runs", type=int, default=3, help="alternating baseline/scenario rounds (median delta)")
     p.add_argument("--summary", help="append a markdown results table here (e.g. $GITHUB_STEP_SUMMARY)")
     p.set_defaults(fn=cmd_test)
 

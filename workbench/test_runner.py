@@ -284,6 +284,63 @@ def benchmark_scenario(mod_dir: str, slug: str, ticks: int = 600, runs: int = 3,
         return res
 
 
+@dataclass
+class PairedResult(Result):
+    """benchmark_paired: ms_per_tick is the scenario's median, baseline_ms the baseline's, delta_ms the median
+    of per-round (scenario - baseline) differences."""
+    baseline_ms: float | None = None
+    delta_ms: float | None = None
+
+
+def _bench_save(inst: "Instance", save: str, ticks: int, timeout: int) -> tuple[float | None, str, int]:
+    # Two runs, the first discarded: the first run in a fresh process carries warm-up cost.
+    rc, log = inst.run(["--benchmark", save, "--benchmark-ticks", str(ticks), "--benchmark-runs", "2"], timeout)
+    avgs = [float(x) for x in _AVG.findall(log)][1:]
+    return (avgs[0] if rc == 0 and avgs else None), log, rc
+
+
+def benchmark_paired(mod_dir: str, slug: str, ticks: int = 600, rounds: int = 3, factorio: str | None = None,
+                     timeout: int = 900) -> PairedResult:
+    """UPS cost of `slug` over the empty baseline, measured in alternating rounds in one instance.
+
+    A single baseline taken once, before every scenario, drifts with machine load and warm-up (on a busy
+    laptop the same empty map ranged 0.13 to 0.32 ms/tick), which made deltas negative and the budget loose.
+    Alternating baseline and scenario and taking the median of the per-round differences cancels that drift.
+    """
+    res = PairedResult()
+    with Instance({MOD_NAME: mod_dir}, factorio) as inst:
+        saves = {}
+        for name in (BASELINE, slug):
+            rc, log = inst.run(["--scenario2map", f"{MOD_NAME}/{name}"], timeout)
+            save = os.path.join(inst.data, "saves", MOD_NAME, f"{name}.zip")
+            res.log += log
+            if rc != 0 or not os.path.isfile(save):
+                res.rc = rc
+                res.reason = f"--scenario2map {name} failed (exit {rc}): {_first_error(log) or 'no save written'}"
+                return res
+            saves[name] = save
+        base, scen, deltas = [], [], []
+        for _ in range(max(1, rounds)):
+            pair = []
+            for name in (BASELINE, slug):
+                ms, log, rc = _bench_save(inst, saves[name], ticks, timeout)
+                res.log += f"\n=== benchmark {name} ===\n" + log
+                if ms is None:
+                    res.rc = rc
+                    res.reason = f"--benchmark {name} failed (exit {rc}): {_first_error(log) or 'no timing output'}"
+                    return res
+                pair.append(ms)
+            base.append(pair[0])
+            scen.append(pair[1])
+            deltas.append(pair[1] - pair[0])
+        res.rc = 0
+        res.baseline_ms = statistics.median(base)
+        res.ms_per_tick = statistics.median(scen)
+        res.delta_ms = statistics.median(deltas)
+        res.ok = True
+        return res
+
+
 def benchmark_delta(mod_dir: str, slug: str, ticks: int = 600, runs: int = 3, factorio: str | None = None,
                     baseline: float | None = None) -> tuple[Result, float | None]:
     """Benchmark `slug` and return (result, baseline_ms). Delta = result.ms_per_tick - baseline_ms."""

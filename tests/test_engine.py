@@ -71,3 +71,13 @@ def test_benchmark_reports_timing(tmp_path):
     mod = mod_builder.build(str(tmp_path), slugs=[], include_test_assets=True)
     r = test_runner.benchmark_scenario(mod, "lab-baseline", 60, 1)
     assert r.ok and r.ms_per_tick is not None and r.ms_per_tick > 0
+
+
+def test_paired_benchmark_cancels_baseline_drift(tmp_path):
+    # The template does almost nothing, so its paired delta must sit near zero, not far below it as the
+    # old once-only baseline produced on a loaded machine.
+    mod = mod_builder.build(str(tmp_path), slugs=["_template"], include_test_assets=True)
+    r = test_runner.benchmark_paired(mod, "_template", 120, 3)
+    assert r.ok, r.reason
+    assert r.baseline_ms > 0 and r.ms_per_tick > 0
+    assert abs(r.delta_ms) < 0.1, r.delta_ms

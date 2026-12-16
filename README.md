@@ -45,7 +45,8 @@ otherwise set `FACTORIO_BIN`. Runs never touch your saves or mods.
 ## What's in the workbench
 
 - `lab.py test`: `--test-scenario` in an isolated instance, parses `LAB-TEST` results, then
-  `--scenario2map` + `--benchmark` against an empty baseline map for a ms/tick delta.
+  `--scenario2map` + `--benchmark`, alternating with an empty baseline map, for a ms/tick delta that
+  survives a busy machine.
 - `lab.py lint`: scenario contract, Lua 5.2 traps, locale, asset paths, PNG format/size, PR scope.
 - Sprite spec check: headless Factorio never loads sprites, so `lab.py test` checks every sprite in a
   `--dump-data` dump against its PNG (frame counts, sheet sizes, missing files).
@@ -65,4 +66,8 @@ To see what humans and agents can invent together when the feedback loop is a re
 Each scenario's `NOTES.md` records the agent and model used, what worked and what the agent got wrong. If a
 crew forms around this, maybe a bigger community mod comes out of it. If not, it is a fun lab.
 
-Questions and ideas: [Discussions](https://github.com/davedavidsonfactorio/factorio-agent-lab/discussions). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md). MIT licensed.
+Questions and ideas: [Discussions](https://github.com/davedavidsonfactorio/factorio-agent-lab/discussions). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
+Security: [SECURITY.md](SECURITY.md). MIT licensed.
+
+Unofficial community project, not affiliated with or endorsed by Wube Software. Factorio is a trademark of
+Wube Software Ltd.

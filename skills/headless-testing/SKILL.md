@@ -41,7 +41,7 @@ end)
 | `factorio exited 1: ...` | Lua error or load failure; the log tail follows |
 | `isolation violation in <slug>` | `prototypes.lua` changed or overlapped something; see the guard rules in AGENTS.md |
 | `sprite-spec` | a sprite's frames or size do not fit the PNG; headless Factorio would not notice |
-| `UPS cost ... over budget` | your scenario's ms/tick minus the empty baseline exceeds `ups_budget_ms` |
+| `UPS cost ... over budget` | median of (scenario minus empty baseline) over alternating runs exceeds `ups_budget_ms` |
 
 ## Performance
 

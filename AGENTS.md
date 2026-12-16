@@ -30,7 +30,8 @@ Optional custom entity with Blender art: `prototypes.lua` + `art/<thing>.py`, th
 - `locale/<lang>/prototypes.cfg` is merged mod-wide: every key starts with `<slug>-`, no `[mod-name]` sections.
 - Fill in `scenario.json` `author`, `agent` and `summary`; lint rejects the template's placeholders.
 - Files outside `graphics/` stay under 1 MB each (no `.blend` files or saves in git).
-- UPS: cost over an empty map must stay under `ups_budget_ms` (default 2.0 ms/tick).
+- UPS: cost over an empty map must stay under `ups_budget_ms` (default 2.0 ms/tick), measured as the median
+  difference over alternating baseline and scenario runs.
 - `graphics/` holds packed RGBA PNGs (<= 4096 px, 10 MB per scenario) and needs the `art/*.py` that made them.
 - Factorio runs Lua 5.2: no `//`, bitwise operators, `goto`, `math.random`, `os`/`io`, `global` (it is `storage`).
 
@@ -51,7 +52,9 @@ Skills: `skills/factorio-2-1-api` (API traps), `skills/headless-testing` (writin
 ## Done means
 
 `lab.py lint` and `lab.py test <slug>` pass, `NOTES.md` says what the agent did well and badly, and for art you
-looked at `preview/contact.png`. Never claim a pass you did not see in the output. Push straight to `main` (or the active branch) without asking once lint, tests, and review are green, and verify CI passes.
+looked at `preview/contact.png`. Never claim a pass you did not see in the output. Then open a pull request
+from a fork or branch, never a push to `main`. A scenario PR touches only `sandbox/scenarios/<slug>/`; CI must
+be green before a maintainer reviews it.
 
 ## Repo map
 
