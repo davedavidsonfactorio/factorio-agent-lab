@@ -351,6 +351,17 @@ def resolve_prototype(dump: dict, target: str) -> tuple[str | None, dict | None,
     return None, None, []
 
 
+def _json_eq(a, b) -> bool:
+    """JSON-aware equality that does not conflate bool with int/float (Python has True == 1, False == 0)."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_eq(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_eq(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def diff_dumps(base_dump: dict, mod_dump: dict) -> dict:
     """Compare vanilla and modded data.raw dumps: added, removed, and modified prototypes (with top-level keys)."""
     added: list[str] = []
@@ -366,10 +377,11 @@ def diff_dumps(base_dump: dict, mod_dump: dict) -> dict:
                 added.append(key)
             elif name not in mod_t:
                 removed.append(key)
-            elif base_t[name] != mod_t[name]:
+            elif not _json_eq(base_t[name], mod_t[name]):
                 b, m = base_t[name], mod_t[name]
                 if isinstance(b, dict) and isinstance(m, dict):
-                    keys = sorted(k for k in (set(b) | set(m)) if b.get(k) != m.get(k))
+                    keys = sorted(k for k in (set(b) | set(m))
+                                  if (k in b) != (k in m) or not _json_eq(b.get(k), m.get(k)))
                 else:
                     keys = ["<value>"]
                 modified[key] = keys
@@ -387,7 +399,7 @@ def diff_prototypes(mod_proto: dict, base_proto: dict, prefix: str = "") -> list
             changes.append(("-", path, base_proto[k], None))
         else:
             bv, mv = base_proto[k], mod_proto[k]
-            if bv == mv:
+            if _json_eq(bv, mv):
                 continue
             if isinstance(bv, dict) and isinstance(mv, dict):
                 changes.extend(diff_prototypes(mv, bv, path))

@@ -602,6 +602,9 @@ def cmd_mod_test(a) -> int:
     try:
         for slug in own_mod.shipped_tests(main_dir):
             cfg = own_mod.load_test_config(os.path.join(main_dir, "scenarios", slug))
+            if cfg.get("mode", "scenario") != "scenario":
+                raise ValueError(f"scenarios/{slug}/test.json: shipped scenarios only support mode 'scenario' "
+                                 f"(put '{cfg['mode']}' tests in {own_mod.TESTS_DIR}/)")
             runs.append(("scenario", main_name, main_dir, slug, cfg))
         extra = own_mod.extra_tests(tests_dir)
         scenario_extra: list[tuple[str, dict]] = []

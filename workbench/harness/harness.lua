@@ -23,6 +23,17 @@ local pending_after = {}
 local waiters = {}
 local installed = false
 local finished = false
+local dispatching = false
+local done_requested = false
+
+local function finalize()
+  if finished then return end
+  finished = true
+  done_requested = false
+  local passed = harness.fails == 0 and harness.passes > 0
+  log("LAB-TEST DONE passes=" .. harness.passes .. " fails=" .. harness.fails)
+  script.finish_test(passed)
+end
 
 local function fmt(v)
   if type(v) == "table" and serpent and serpent.line then
@@ -56,6 +67,7 @@ local function run_waiters(tick)
   -- Snapshot current list so a callback registering a new waiter does not run on the same tick.
   local active = waiters
   waiters = {}
+  dispatching = true
   for _, w in ipairs(active) do
     if not w.deadline then
       w.deadline = tick + w.max_ticks - 1
@@ -77,12 +89,13 @@ local function run_waiters(tick)
       table.insert(remaining, w)
     end
   end
+  dispatching = false
   for _, w in ipairs(waiters) do
     table.insert(remaining, w)
   end
   waiters = remaining
-  if not finished and timed_out and next(steps) == nil and #waiters == 0 then
-    harness.done()
+  if done_requested or (not finished and timed_out and next(steps) == nil and #waiters == 0) then
+    finalize()
   end
 end
 
@@ -192,12 +205,14 @@ function harness.near(name, actual, expected, tol, detail)
 end
 
 -- Ends the test run. Passed means: no failed check and at least one passing check.
+-- If called while run_waiters is evaluating same-tick waiters, defers script.finish_test until that pass finishes.
 function harness.done()
   if finished then return end
-  finished = true
-  local passed = harness.fails == 0 and harness.passes > 0
-  log("LAB-TEST DONE passes=" .. harness.passes .. " fails=" .. harness.fails)
-  script.finish_test(passed)
+  if dispatching then
+    done_requested = true
+    return
+  end
+  finalize()
 end
 
 -- The single player that --test-scenario / --test-save creates.

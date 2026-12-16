@@ -329,6 +329,13 @@ def test_prototype_resolve_and_diffs():
     assert by_path["max_health"] == ("~", 100, 350)
     assert by_path["picture.width"] == ("~", 64, 128)
 
+    # Bool vs int must not be conflated (Python has True == 1, False == 0).
+    b_bool = {"item": {"x": {"flag": False, "nested": {"v": True}}}}
+    m_int = {"item": {"x": {"flag": 0, "nested": {"v": 1}}}}
+    assert own_mod.diff_dumps(b_bool, m_int)["modified"] == {"item/x": ["flag", "nested"]}
+    bd = {p: (op, ov, nv) for op, p, ov, nv in own_mod.diff_prototypes(m_int["item"]["x"], b_bool["item"]["x"])}
+    assert bd["flag"] == ("~", False, 0) and bd["nested.v"] == ("~", True, 1)
+
 
 def test_mod_inspect_cli_summary_diff_and_json(tmp_path, monkeypatch, capsys):
     d = _mod(tmp_path)
@@ -400,6 +407,12 @@ def test_mod_test_added_later_builtin_smoke(tmp_path, monkeypatch, capsys):
     # --added-later and --save are mutually exclusive.
     assert lab.main(["mod", "test", str(d), "--added-later", "--save", str(save_file)]) == 2
     assert "cannot be used together" in capsys.readouterr().out
+
+    # Shipped scenarios cannot declare mode: added-later or save.
+    ship = _scenario(d / "scenarios", "bad-ship")
+    (ship / "test.json").write_text(json.dumps({"mode": "added-later"}))
+    assert lab.main(["mod", "test", str(d)]) == 2
+    assert "shipped scenarios only support mode 'scenario'" in capsys.readouterr().out
 
 
 def test_test_save_merges_seed_into_map_gen_settings(tmp_path, monkeypatch):

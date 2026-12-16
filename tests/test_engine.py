@@ -191,6 +191,17 @@ end)
     assert "mod_one_tick timed out after 1 ticks" in joined
     assert "step_one_tick timed out after 1 ticks" in joined
 
+    # Concurrent waiters on the same tick: first calls t.done(), second fails -> failure must NOT be skipped.
+    t.write_text('''
+local t = require("__agent-lab-harness__.harness")
+t.wait_until("first_ok", function() return true end, 5, function() t.done() end)
+t.wait_until("second_fails", function() return false end, 1)
+''')
+    tmod2 = own_mod.make_tests_mod(str(d / "lab-tests"), str(tmp_path / "tmod2"), ["harness-extras"])
+    r2 = test_runner.test_scenario(tmod2, "smoke", 60, mod_name="agent-lab-tests",
+                                   extra_mods={"harness-extras": str(d)})
+    assert not r2.ok and any("second_fails" in f for f in r2.fails), (r2.ok, r2.passes, r2.fails)
+
 
 def test_mod_check_flags_unused_prototype_data_and_inspect_diffs(tmp_path, capsys):
     import json
@@ -280,6 +291,7 @@ end)
     # Create a save that ALREADY has cfg-mig enabled and has advanced past tick 200 (persists cfg-mig-flag=false).
     import signal
     import subprocess
+    import threading
     adv_helper = tmp_path / "adv-helper"
     adv_helper.mkdir()
     (adv_helper / "info.json").write_text(json.dumps({
@@ -306,14 +318,39 @@ end)
         cmd = [inst.factorio, "-c", inst.config, "--mod-directory", inst.mods,
                "--start-server", adv_save, "--server-settings", str(ss), "--bind", "127.0.0.1:0"]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        reached = False
-        for line in proc.stdout:
-            if "ADV_READY_" in line:
-                reached = True
-                proc.send_signal(signal.SIGINT)
-                break
-        proc.wait(timeout=30)
-        assert reached, "server did not reach tick 220"
+        ready = threading.Event()
+        lines: list[str] = []
+
+        def _read():
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                lines.append(line)
+                if "ADV_READY_" in line and not ready.is_set():
+                    ready.set()
+                    try:
+                        proc.send_signal(signal.SIGINT)
+                    except OSError:
+                        pass
+
+        reader = threading.Thread(target=_read, daemon=True)
+        reader.start()
+        try:
+            reached = ready.wait(timeout=30)
+            if not reached and proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            reader.join(timeout=5)
+            if proc.stdin:
+                proc.stdin.close()
+        assert reached, "server did not reach tick 220:\n" + "".join(lines[-20:])
 
     # Built-in --save smoke test works on an advanced save (> tick 200) that already had cfg-mig active.
     assert lab.main(["mod", "test", str(d), "--save", adv_save]) == 0, capsys.readouterr().out
