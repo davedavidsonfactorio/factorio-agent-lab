@@ -678,13 +678,20 @@ def test_cli_json_outputs_and_validations(tmp_path, monkeypatch, capsys):
         doc = json.loads(capsys.readouterr().out)
         assert doc["ready"] is True and doc["engine_api_version"] == 2 and doc["factorio"]["version"] == "2.1.28"
 
-    # 2. lab mod check --json (pass and data-stage failure)
+    # 2. lab mod check --json (pass, real issues serialization, and data-stage failure)
     d = _mod(tmp_path)
     (d / "control.lua").write_text("local x = 1\n")
     monkeypatch.setattr(test_runner, "load_data_stage", lambda *a, **k: test_runner.Result(ok=True, dump={}))
     assert lab.main(["mod", "check", str(d), "--json"]) == 0
     chk = json.loads(capsys.readouterr().out)
     assert chk["ok"] is True and chk["data_stage_ok"] is True and chk["errors"] == 0
+
+    (d / "control.lua").write_text("global.bad = 1\nlocal r = math.random()\n")
+    assert lab.main(["mod", "check", str(d), "--json"]) == 1
+    chk_iss = json.loads(capsys.readouterr().out)
+    assert chk_iss["ok"] is False and chk_iss["errors"] >= 1 and chk_iss["warnings"] >= 1
+    assert any(it["rule"] == "no-global" and it["path"].endswith("control.lua") for it in chk_iss["issues"])
+    (d / "control.lua").write_text("local x = 1\n")
 
     monkeypatch.setattr(test_runner, "load_data_stage", lambda *a, **k: test_runner.Result(ok=False, reason="boom"))
     assert lab.main(["mod", "check", str(d), "--json"]) == 1

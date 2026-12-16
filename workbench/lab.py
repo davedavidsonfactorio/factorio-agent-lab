@@ -468,7 +468,7 @@ def cmd_mod_agents(a) -> int:
 
 
 def _issue_dict(i) -> dict:
-    return {"severity": i.severity, "rule": i.rule, "file": i.file, "line": i.line, "message": i.message}
+    return {"severity": i.severity, "rule": i.rule, "path": i.path, "line": i.line, "message": i.message}
 
 
 def cmd_mod_check(a) -> int:
