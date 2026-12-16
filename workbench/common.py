@@ -36,6 +36,7 @@ def _candidates() -> list[str]:
         ]
     return [
         "/opt/factorio/bin/x64/factorio",
+        f"{home}/.local/opt/factorio/bin/x64/factorio",
         f"{home}/factorio/bin/x64/factorio",
         f"{home}/.steam/steam/steamapps/common/Factorio/bin/x64/factorio",
         f"{home}/.local/share/Steam/steamapps/common/Factorio/bin/x64/factorio",
