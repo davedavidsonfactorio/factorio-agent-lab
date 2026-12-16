@@ -1,5 +1,8 @@
 # Factorio Agent Lab
 
+[![CI](https://github.com/davedavidsonfactorio/factorio-agent-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/davedavidsonfactorio/factorio-agent-lab/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/davedavidsonfactorio/factorio-agent-lab)](https://github.com/davedavidsonfactorio/factorio-agent-lab/releases/latest)
+
 A shared lab for **building Factorio 2.1 mods with coding agents**: a reusable workbench (headless test and
 UPS runner, Blender sprite pipeline, static checks, agent skills) and a public sandbox of small, playable
 scenarios that ship together as one mod.
@@ -17,7 +20,7 @@ outside their own folder. No human review until CI is green.
 
 ![Pulse forge anvil](sandbox/scenarios/pulse-forge/preview/preview-working.gif)
 
-**Play:** download `factorio-agent-lab_<version>.zip` from [Releases](../../releases), drop it in your
+**Play:** download `factorio-agent-lab_<version>.zip` from [Releases](https://github.com/davedavidsonfactorio/factorio-agent-lab/releases), drop it in your
 Factorio `mods` folder (or run `python3 workbench/lab.py install`), then **Play > Scenarios**. Needs Factorio
 2.1, base game only. Note that a scenario's custom entities exist in every game while the mod is enabled;
 their recipes stay locked outside their scenario.
@@ -30,6 +33,8 @@ for custom art.
 
 ```bash
 git clone https://github.com/davedavidsonfactorio/factorio-agent-lab && cd factorio-agent-lab
+python3 -m pip install -r requirements.txt
+python3 workbench/lab.py doctor                # shows which Factorio, luac and Blender it found
 python3 workbench/lab.py test --all            # runs every scenario in a throwaway headless Factorio
 python3 workbench/lab.py new-scenario my-idea  # then point your agent at AGENTS.md
 ```
@@ -51,7 +56,8 @@ otherwise set `FACTORIO_BIN`. Runs never touch your saves or mods.
 - `skills/`: agent skills for the 2.1 API, headless testing and Blender sprites. Usable in any mod.
 
 Using the workbench on your own mod: `test_runner.run_mod({"my-mod": "/path/to/my-mod"}, ticks=600)` creates a
-map with your mod and benchmarks it; `test_runner.load_data_stage(...)` returns the `data.raw` dump.
+map with your mod and benchmarks it; `test_runner.load_data_stage(...)` returns the `data.raw` dump. Both switch the DLC mods off by default; for a
+Space Age mod pass `disabled=[]`.
 
 ## Why
 
@@ -59,4 +65,4 @@ To see what humans and agents can invent together when the feedback loop is a re
 Each scenario's `NOTES.md` records the agent and model used, what worked and what the agent got wrong. If a
 crew forms around this, maybe a bigger community mod comes out of it. If not, it is a fun lab.
 
-Questions and ideas: [Discussions](../../discussions). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md). MIT licensed.
+Questions and ideas: [Discussions](https://github.com/davedavidsonfactorio/factorio-agent-lab/discussions). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md). MIT licensed.

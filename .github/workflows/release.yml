@@ -3,6 +3,11 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "X.Y.Z to package (dry run: builds and tests, publishes nothing)"
+        default: "0.0.1"
 
 permissions:
   contents: write
@@ -15,14 +20,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
+      - name: Install Lua 5.2 (lint syntax checks)
+        run: sudo apt-get update -q && sudo apt-get install -y -q lua5.2
       - name: Cache Factorio headless
         id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/factorio
           key: factorio-headless-${{ env.FACTORIO_VERSION }}
@@ -39,23 +46,35 @@ jobs:
           python3 workbench/lab.py test --all --summary "$GITHUB_STEP_SUMMARY"
       - name: Package
         id: pkg
+        env:
+          VERSION_INPUT: ${{ inputs.version }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${VERSION_INPUT:-${GITHUB_REF_NAME#v}}"
           zip=$(python3 workbench/lab.py package --version "$version" --out dist)
           echo "zip=$zip" >> "$GITHUB_OUTPUT"
           python3 - <<'PY' > dist/notes.md
           import json, os
+          def cell(v):
+              return str(v).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
           root = "sandbox/scenarios"
-          print("Drop the zip into your Factorio `mods` folder, enable the mod, then Play > Scenarios. Factorio 2.1, base game only.\n")
+          print("Drop the zip into your Factorio `mods` folder, enable the mod, then Play > Scenarios. Factorio 2.1, base game only.")
+          print("A save keeps the scenario script it started with: start a new game to play a scenario's updates.\n")
           print("| Scenario | Summary | Author |\n|---|---|---|")
           for slug in sorted(os.listdir(root)):
               p = os.path.join(root, slug, "scenario.json")
               if slug.startswith("_") or not os.path.isfile(p):
                   continue
               m = json.load(open(p))
-              print(f"| {m['title']} | {m['summary']} | {m['author']} |")
+              print(f"| {cell(m['title'])} | {cell(m['summary'])} | {cell(m['author'])} |")
           PY
+      - name: Keep the package (dry run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dry-run
+          path: dist/
       - name: Publish release
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" "${{ steps.pkg.outputs.zip }}" --title "$GITHUB_REF_NAME" --notes-file dist/notes.md

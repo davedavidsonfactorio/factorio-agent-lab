@@ -17,10 +17,10 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
@@ -42,16 +42,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - name: Cache Factorio headless
         id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/factorio
           key: factorio-headless-${{ env.FACTORIO_VERSION }}
@@ -78,9 +78,14 @@ jobs:
         env:
           REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE: ${{ github.base_ref }}
         run: |
           shown=0
-          for d in sandbox/scenarios/*/preview; do
+          dirs=$(ls -d sandbox/scenarios/*/preview 2>/dev/null || true)
+          if [ -n "$BASE" ]; then  # pull request: only the scenarios it touches
+            dirs=$(git diff --name-only "origin/$BASE...HEAD" | sed -n 's#^\(sandbox/scenarios/[^/]*\)/.*#\1/preview#p' | sort -u)
+          fi
+          for d in $dirs; do
             [ -d "$d" ] || continue
             slug=$(basename "$(dirname "$d")")
             for f in contact.png preview-working.gif; do
@@ -93,7 +98,7 @@ jobs:
           done
       - name: Upload previews
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: previews
           path: sandbox/scenarios/*/preview/
