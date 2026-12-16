@@ -817,32 +817,78 @@ def test_upgrade_direction_and_json_validation_errors_and_bench_summary_and_stal
             return test_runner.PairedResult(ok=False, reason="no verbose timing output")
         return test_runner.PairedResult(ok=True, ms_per_tick=0.6, baseline_ms=0.1, delta_ms=0.5, deltas=[0.5])
 
-    monkeypatch.setattr(test_runner, "benchmark_mod", fake_bench_diag_fail)
-    assert lab.main(["mod", "bench", str(v1), "--budget-ms", "0.2", "--summary", str(summary_file), "--json"]) == 1
-    out = json.loads(capsys.readouterr().out)
-    assert out["ok"] is False and out["over_budget"] is True
-    assert out["diagnostic_error"] == "no verbose timing output"
-    assert "### Mod UPS:" in summary_file.read_text() and "FAIL" in summary_file.read_text()
+    with monkeypatch.context() as mp:
+        mp.setattr(test_runner, "benchmark_mod", fake_bench_diag_fail)
+        assert lab.main(["mod", "bench", str(v1), "--budget-ms", "0.2", "--summary", str(summary_file), "--json"]) == 1
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is False and out["over_budget"] is True
+        assert out["diagnostic_error"] == "no verbose timing output"
+        assert "### Mod UPS:" in summary_file.read_text() and "FAIL" in summary_file.read_text()
 
-    # 4. _bench_save_verbose fails when avg is present but verbose CSV block is missing.
+    # 4. _bench_save_verbose preserves avg but sets subs=None when verbose CSV is missing, and
+    #    benchmark_mod(verbose=True) surfaces "no verbose timing output" through the real path.
     class FakeNoVerboseInst:
+        def __init__(self, mods, factorio=None, disabled=None):
+            self.work = str(tmp_path / "nv-work")
+            os.makedirs(self.work, exist_ok=True)
+
+        def set_enabled(self, enabled, disabled=None):
+            pass
+
         def run(self, args, timeout):
+            if args[0] == "--create":
+                open(args[1], "w").close()
+                return 0, ""
             return 0, "log" + test_runner.STDOUT_MARK + "  avg: 0.1 ms\n  avg: 0.2 ms\n"
 
-    ms, subs, _, _ = test_runner._bench_save_verbose(FakeNoVerboseInst(), "s.zip", 10, 60)
-    assert ms is None and subs is None
+        def __enter__(self):
+            return self
 
-    # 5. generate_map_preview does not falsely pass because of a stale pre-existing PNG at out_path.
+        def __exit__(self, *exc):
+            return False
+
+    ms, subs, _, _ = test_runner._bench_save_verbose(FakeNoVerboseInst({}), "s.zip", 10, 60)
+    assert ms == 0.2 and subs is None
+    with monkeypatch.context() as mp:
+        mp.setattr(test_runner, "Instance", FakeNoVerboseInst)
+        br = test_runner.benchmark_mod({"upg": str(v1)}, ticks=10, rounds=1, verbose=True)
+        assert not br.ok and "no verbose timing output" in br.reason
+
+    # 4b. parse_verbose_timings rejects truncated tick counts, malformed numeric rows, and empty columns.
+    trunc_log = (
+        test_runner.STDOUT_MARK
+        + "run 1:\ntick,timestamp,scriptUpdate,\nt0,10,100000,\n"
+        + "run 2:\ntick,timestamp,scriptUpdate,\nt0,10,100000,\n"
+    )
+    assert test_runner.parse_verbose_timings(trunc_log, expected_ticks=2) == [None, None]
+    malformed_log = (
+        test_runner.STDOUT_MARK
+        + "run 1:\ntick,timestamp,scriptUpdate,\nt0,10,100000,\nt1,20,NaN_BAD,\n"
+    )
+    assert test_runner.parse_verbose_timings(malformed_log, expected_ticks=2) == [None]
+    no_cols_log = test_runner.STDOUT_MARK + "run 1:\ntick,timestamp,\nt0,10,\n"
+    assert test_runner.parse_verbose_timings(no_cols_log, expected_ticks=1) == [None]
+
+    # 5. generate_map_preview rejects stale-only, invalid-PNG, and missing-quantity runs without clobbering dest.
     stale = tmp_path / "stale.png"
     stale.write_bytes(b"stale-bytes")
 
-    class FakeFailPreviewInst:
+    class FakePreviewInst:
+        mode = "empty"
+
         def __init__(self, mods, factorio=None, disabled=None):
-            self.work = str(tmp_path / "prev-work")
+            self.work = str(tmp_path / f"prev-work-{self.mode}")
             os.makedirs(self.work, exist_ok=True)
 
         def run(self, args, timeout):
-            # Exits 0 without producing the requested preview file (stale file must not satisfy check).
+            out = args[args.index("--generate-map-preview") + 1]
+            if self.mode == "garbage":
+                with open(out, "wb") as f:
+                    f.write(b"not a real png at all")
+            elif self.mode == "missing-qty":
+                from PIL import Image
+                Image.new("RGB", (64, 64), (10, 20, 30)).save(out, format="PNG")
+                return 0, "   0.1 iron-ore: totalEntityCount=5, totalRichness=10, minRichness=1, avgRichness=2.0, maxRichness=3\n"
             return 0, "no output"
 
         def __enter__(self):
@@ -851,11 +897,29 @@ def test_upgrade_direction_and_json_validation_errors_and_bench_summary_and_stal
         def __exit__(self, *exc):
             return False
 
-    monkeypatch.setattr(test_runner, "Instance", FakeFailPreviewInst)
-    pr = test_runner.generate_map_preview({"upg": str(v1)}, str(stale), size=64)
-    assert not pr.ok
-    assert stale.read_bytes() == b"stale-bytes"
+    with monkeypatch.context() as mp:
+        mp.setattr(test_runner, "Instance", FakePreviewInst)
+        FakePreviewInst.mode = "empty"
+        pr = test_runner.generate_map_preview({"upg": str(v1)}, str(stale), size=64)
+        assert not pr.ok and stale.read_bytes() == b"stale-bytes"
 
-    # 6. run_mod(require_finish=True) requires player=True.
+        FakePreviewInst.mode = "garbage"
+        pr2 = test_runner.generate_map_preview({"upg": str(v1)}, str(stale), size=64)
+        assert not pr2.ok and "invalid preview PNG" in pr2.reason and stale.read_bytes() == b"stale-bytes"
+
+        FakePreviewInst.mode = "missing-qty"
+        pr3 = test_runner.generate_map_preview({"upg": str(v1)}, str(stale), size=64, quantities=["iron-ore", "copper-ore"])
+        assert not pr3.ok and "copper-ore" in pr3.reason and stale.read_bytes() == b"stale-bytes"
+
+    # 6. argparse type errors emit valid JSON when --json is passed.
+    assert lab.main(["mod", "preview", str(v1), "--size", "invalid", "--json"]) == 2
+    ap_err1 = json.loads(capsys.readouterr().out)
+    assert ap_err1["ok"] is False and "invalid" in ap_err1["error"]
+
+    assert lab.main(["mod", "bench", str(v1), "--budget-ms", "bad", "--json"]) == 2
+    ap_err2 = json.loads(capsys.readouterr().out)
+    assert ap_err2["ok"] is False and "bad" in ap_err2["error"]
+
+    # 7. run_mod(require_finish=True) requires player=True.
     with pytest.raises(ValueError, match="require_finish"):
         test_runner.run_mod({"upg": str(v1)}, ticks=10, player=False, require_finish=True)

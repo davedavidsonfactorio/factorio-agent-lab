@@ -119,8 +119,8 @@ but they make the download bigger.
 Large mods with Python-level assertions can import `workbench.test_runner` directly (versioned via
 `common.ENGINE_API_VERSION`, currently `2`):
 
-- `test_runner.run_mod(mod_dirs, ticks=..., player=True, added_later=[...], phase2_mods={...}, mod_files={...}, result_prefix="LAB-TEST")`:
-  - `player=True` runs Phase 2 via `--test-save` so `game.players[1]` joins (`on_player_created`, GUI, translations).
+- `test_runner.run_mod(mod_dirs, ticks=..., player=True, require_finish=None, added_later=[...], phase2_mods={...}, mod_files={...}, result_prefix="LAB-TEST")`:
+  - `player=True` runs Phase 2 via `--test-save` so `game.players[1]` joins (`on_player_created`, GUI, translations). Requires `script.finish_test(true)` by default so timed-out tests cannot falsely pass; pass `require_finish=False` for fixed-duration runs that do not call `script.finish_test`.
   - `phase2_mods` swaps mod folders between `--create` and Phase 2 inside the throwaway instance (v1 -> v2 upgrades).
   - `mod_files` copies a mod safely (rejecting path traversal and escaping symlinks) and writes generated Lua/config files into the throwaway copy without touching your checkout.
 - `test_runner.benchmark_configs(mod_dirs, config_a=..., config_b=..., ticks=600, blocks=2, verbose=False)`:

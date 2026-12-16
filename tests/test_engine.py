@@ -382,18 +382,21 @@ def test_run_mod_player_added_later_phase2_upgrade_and_mod_files(tmp_path):
         '  end\n'
         'end)\n',
     )
-    r = test_runner.run_mod({"lab-standalone": pmod}, ticks=30, player=True, require_checks=True, require_finish=True)
+    r = test_runner.run_mod({"lab-standalone": pmod}, ticks=30, player=True, require_checks=True)
     assert r.ok, r.reason + "\n" + r.tail()
     assert "player_created" in r.passes and "player_1_exists" in r.passes
 
-    # 1b. player=True with require_finish=True fails if a test logs PASS but times out without finish_test.
+    # 1b. player=True defaults to require_finish=True: a test that logs PASS without finish_test fails,
+    #     while explicit require_finish=False allows fixed-duration player runs.
     p_nofinish = _standalone_mod(
         tmp_path / "pnf",
         'script.on_init(function() log("LAB-TEST PASS init_only") end)\n',
     )
-    r_nf = test_runner.run_mod({"lab-standalone": p_nofinish}, ticks=5, player=True,
-                               require_checks=True, require_finish=True)
+    r_nf = test_runner.run_mod({"lab-standalone": p_nofinish}, ticks=5, player=True, require_checks=True)
     assert not r_nf.ok and "finish_test" in r_nf.reason, (r_nf.ok, r_nf.reason)
+    r_fixed = test_runner.run_mod({"lab-standalone": p_nofinish}, ticks=5, player=True,
+                                  require_checks=True, require_finish=False)
+    assert r_fixed.ok and r_fixed.passes == ["init_only"], r_fixed.reason
 
     # 2. added_later: mod is disabled during --create and triggers on_configuration_changed in Phase 2.
     amod = _standalone_mod(

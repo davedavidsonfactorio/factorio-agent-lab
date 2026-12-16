@@ -457,30 +457,42 @@ def _dispersion(deltas: list[float]) -> tuple[float | None, float | None, float 
     return q3 - q1, lo, hi
 
 
-def parse_verbose_timings(log: str) -> list[dict[str, float]]:
+def parse_verbose_timings(log: str, expected_ticks: int | None = None) -> list[dict[str, float] | None]:
     """Parse Factorio `--benchmark-verbose` stdout CSV blocks into per-run subsystem mean ms/tick dicts.
 
     Factorio logs each run as `run N:` followed by a header (`tick,timestamp,wholeUpdate,...`) and `t<k>,...`
     rows whose values are nanoseconds per tick. `tick` and `timestamp` are excluded.
+    A run block with malformed rows, zero subsystem columns, or (when expected_ticks is set) a row count
+    other than expected_ticks is recorded as None so callers cannot silently accept truncated profiling data.
     """
     _, sep, tail = log.partition(STDOUT_MARK)
     text = tail if sep else log
-    runs: list[dict[str, float]] = []
+    runs: list[dict[str, float] | None] = []
+    in_run = False
     cols: list[str] | None = None
     totals: list[float] | None = None
     count = 0
+    malformed = False
 
     def _flush() -> None:
-        nonlocal cols, totals, count
-        if cols and totals is not None and count > 0:
-            runs.append({
+        nonlocal in_run, cols, totals, count, malformed
+        if not in_run and cols is None:
+            return
+        if cols and totals is not None and count > 0 and not malformed:
+            sub_map = {
                 name: (total / count) / 1_000_000.0
                 for name, total in zip(cols, totals)
                 if name not in ("tick", "timestamp")
-            })
+            }
+            ticks_ok = expected_ticks is None or count == expected_ticks
+            runs.append(sub_map if (sub_map and ticks_ok) else None)
+        else:
+            runs.append(None)
+        in_run = False
         cols = None
         totals = None
         count = 0
+        malformed = False
 
     for raw in text.splitlines():
         line = raw.strip()
@@ -488,24 +500,33 @@ def parse_verbose_timings(log: str) -> list[dict[str, float]]:
             continue
         if _VERBOSE_RUN_RE.match(line):
             _flush()
+            in_run = True
             continue
         if line.startswith("tick,"):
+            if cols is not None:
+                _flush()
+            in_run = True
             cols = [c.strip() for c in line.split(",") if c.strip()]
             totals = [0.0] * len(cols)
             count = 0
+            malformed = False
             continue
         if cols is not None and totals is not None and line.startswith("t") and "," in line:
             parts = line.split(",")
-            if len(parts) >= len(cols) and parts[0][1:].isdigit():
+            if parts[0][1:].isdigit():
+                if len(parts) < len(cols):
+                    malformed = True
+                    continue
                 try:
                     vals = [float(parts[i]) for i in range(1, len(cols))]
                 except ValueError:
+                    malformed = True
                     continue
                 for idx, val in enumerate(vals, start=1):
                     totals[idx] += val
                 count += 1
                 continue
-        if cols is not None and count > 0:
+        if in_run or cols is not None:
             _flush()
     _flush()
     return runs
@@ -556,10 +577,10 @@ def _bench_save_verbose(inst: "Instance", save: str, ticks: int, timeout: int,
     rc, log = inst.run(["--benchmark", save, "--benchmark-ticks", str(ticks), "--benchmark-runs", "2",
                         "--benchmark-verbose", verbose_metrics], timeout)
     avgs = [float(x) for x in _AVG.findall(log)][1:]
-    vruns = parse_verbose_timings(log)[1:]
-    if rc != 0 or not avgs or not vruns:
-        return None, None, log, rc
-    return avgs[0], vruns[0], log, rc
+    vruns = parse_verbose_timings(log, expected_ticks=ticks)[1:]
+    ms = avgs[0] if rc == 0 and avgs else None
+    subs = vruns[0] if (rc == 0 and ms is not None and vruns and vruns[0] is not None) else None
+    return ms, subs, log, rc
 
 
 def benchmark_paired(mod_dir: str, slug: str, ticks: int = 600, rounds: int = 3, factorio: str | None = None,
@@ -691,7 +712,8 @@ def run_mod(mod_dirs: dict[str, str], ticks: int = 0, runs: int = 1, factorio: s
       result_prefix:  log marker prefix (default "LAB-TEST") for "<PREFIX> PASS/FAIL <name> [detail]" lines
       harness:        enable agent-lab-harness alongside your mods (default False)
       require_finish: require Factorio's "Test passed at tick" marker in Phase 2 (defaults to True when
-                      player=True and harness=True; False for fixed-tick player runs without harness)
+                      player=True so timed-out tests cannot falsely pass; pass require_finish=False for
+                      fixed-duration player runs that do not call script.finish_test)
     """
     if not result_prefix or not result_prefix.strip():
         raise ValueError("run_mod: result_prefix must be a non-empty string")
@@ -711,7 +733,7 @@ def run_mod(mod_dirs: dict[str, str], ticks: int = 0, runs: int = 1, factorio: s
         if unknown_files:
             raise ValueError(f"run_mod: mod_files references unknown mod(s): {', '.join(unknown_files)}")
 
-    enforce_finish = bool(player and harness) if require_finish is None else bool(require_finish)
+    enforce_finish = bool(player) if require_finish is None else bool(require_finish)
     phase1_files = {k: v for k, v in (mod_files or {}).items() if k in mod_dirs} or None
     result_re = _RESULT if result_prefix == "LAB-TEST" else re.compile(
         rf"{re.escape(result_prefix)} (PASS|FAIL) (\S+) ?(.*)"
@@ -983,6 +1005,23 @@ def benchmark_configs(mod_dirs: dict[str, str], *, config_a: dict | None = None,
         return res
 
 
+def _verify_png(path: str, expected_size: int) -> str | None:
+    """Verify a preview file is a readable PNG with the expected dimensions; return error string or None."""
+    if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+        return "no preview PNG written"
+    from PIL import Image, UnidentifiedImageError
+    try:
+        with Image.open(path) as img:
+            img.load()
+            if img.format != "PNG":
+                return f"expected PNG preview, got {img.format or 'unknown'}"
+            if img.size != (expected_size, expected_size):
+                return f"expected {expected_size}x{expected_size} PNG, got {img.size[0]}x{img.size[1]}"
+    except (OSError, UnidentifiedImageError, ValueError) as e:
+        return f"invalid preview PNG: {e}"
+    return None
+
+
 def generate_map_preview(mod_dirs: dict[str, str], out_path: str, size: int = 512,
                          seed: int | None = BENCH_SEED, planet: str | None = None,
                          offset: tuple[int, int] | None = None,
@@ -997,6 +1036,7 @@ def generate_map_preview(mod_dirs: dict[str, str], out_path: str, size: int = 51
     parent = os.path.dirname(abs_out)
     if parent:
         os.makedirs(parent, exist_ok=True)
+    clean_q = [q.strip() for q in (quantities or []) if q and q.strip()]
     res = PreviewResult(out_path=abs_out)
     with Instance(mod_dirs, factorio, disabled=disabled) as inst:
         tmp_out = os.path.join(inst.work, "preview.png")
@@ -1012,18 +1052,25 @@ def generate_map_preview(mod_dirs: dict[str, str], out_path: str, size: int = 51
             args += ["--map-gen-settings", mgs]
         if seed is not None:
             args += ["--map-gen-seed", str(seed)]
-        if quantities:
-            clean_q = [q.strip() for q in quantities if q and q.strip()]
-            if clean_q:
-                args += ["--report-quantities", ",".join(clean_q)]
+        if clean_q:
+            args += ["--report-quantities", ",".join(clean_q)]
         rc, log = inst.run(args, timeout)
         res.rc = rc
         res.log = log
         res.quantities = parse_quantities(log)
-        produced = rc == 0 and os.path.isfile(tmp_out) and os.path.getsize(tmp_out) > 0
-        if not produced:
+        if rc != 0:
             res.ok = False
             res.reason = _first_error(log) or f"--generate-map-preview failed (exit {rc})"
+            return res
+        png_err = _verify_png(tmp_out, size)
+        if png_err:
+            res.ok = False
+            res.reason = _first_error(log) or png_err
+            return res
+        missing_q = [q for q in clean_q if q not in res.quantities]
+        if missing_q:
+            res.ok = False
+            res.reason = f"missing quantity report for: {', '.join(missing_q)}"
             return res
         # Stage in destination directory before os.replace so cross-filesystem moves stay atomic.
         fd, stage_path = tempfile.mkstemp(prefix=".lab-preview-", suffix=".tmp", dir=parent or ".")

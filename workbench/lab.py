@@ -1219,6 +1219,18 @@ def _add_mod_parsers(sub) -> None:
     p.set_defaults(fn=cmd_mod_render)
 
 
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser subclass that emits JSON error envelopes when `--json` is requested."""
+
+    _json_mode: bool = False
+
+    def error(self, message: str):
+        if self._json_mode:
+            print(json.dumps({"ok": False, "error": message}, indent=2))
+            raise SystemExit(2)
+        super().error(message)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] and argv[0].startswith("--factorio="):
@@ -1234,7 +1246,8 @@ def main(argv: list[str] | None = None) -> int:
         import pack
         return pack.main(argv[1:], prog="lab.py pack")
 
-    ap = argparse.ArgumentParser(prog="lab.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    _JsonArgumentParser._json_mode = "--json" in argv
+    ap = _JsonArgumentParser(prog="lab.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--factorio", help="Factorio binary (default: $FACTORIO_BIN, PATH, usual installs)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     _add_mod_parsers(sub)
@@ -1295,7 +1308,14 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("api", help="query the shipped Factorio API reference (see api.py --help)")
     sub.add_parser("pack", help="pack renders into sprites (see art/pack.py --help)")
 
-    a = ap.parse_args(argv)
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        if _JsonArgumentParser._json_mode and isinstance(e.code, int) and e.code != 0:
+            return e.code
+        raise
+    finally:
+        _JsonArgumentParser._json_mode = False
     return a.fn(a)
 
 
