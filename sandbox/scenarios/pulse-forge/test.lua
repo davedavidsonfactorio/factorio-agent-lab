@@ -1,4 +1,4 @@
-local t = require("__factorio-agent-lab__.lib.harness")
+local t = require("__agent-lab-harness__.harness")
 
 local anvil, frozen_at
 

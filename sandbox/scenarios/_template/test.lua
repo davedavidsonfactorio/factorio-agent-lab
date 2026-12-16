@@ -1,5 +1,5 @@
 -- In-engine test, loaded only under `--test-arg test`. Assert real game state, then call t.done().
-local t = require("__factorio-agent-lab__.lib.harness")
+local t = require("__agent-lab-harness__.harness")
 
 t.at(1, function()
   local chest = storage.chest

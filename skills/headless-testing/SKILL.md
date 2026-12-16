@@ -1,18 +1,43 @@
 ---
 name: headless-testing
-description: Writing and debugging in-engine scenario tests and UPS benchmarks with the workbench's headless Factorio runner. Use when writing test.lua, when lab.py test fails, or when measuring performance.
+description: Writing and debugging in-engine tests and UPS benchmarks with the Factorio Agent Lab headless runner, for your own mod (lab mod test/bench) or a sandbox scenario (lab test). Use when writing test.lua, when a lab test or bench fails, or when measuring performance.
 ---
 
 # Headless testing
 
-`python3 workbench/lab.py test <slug>` stages the mod, loads the data stage once (and checks sprite specs), then
-for each scenario runs `factorio --test-scenario factorio-agent-lab/<slug> --test-arg test --test-ticks N`
-in a throwaway instance and benchmarks it against an empty map.
+`lab` is the engine CLI: `bin/lab` in the factorio-agent-lab checkout (put that `bin/` on PATH), or
+`python3 workbench/lab.py` inside the engine repo. Every run uses a throwaway Factorio instance: your saves,
+mods and settings are never touched, and runs work while the game is open.
+
+## Your own mod
+
+```bash
+lab mod check my-mod        # static checks, loads the data stage, checks every sprite spec against its PNG
+lab mod test my-mod         # runs every test scenario: my-mod/lab-tests/<name>/ and my-mod/scenarios/<name>/test.lua
+lab mod bench my-mod --budget-ms 1.0   # UPS cost over the same fixed-seed map without your mod
+```
+
+- A test scenario is a folder with `control.lua` (sets up the map in `on_init`, last line
+  `if script.test_arg == "test" then require("test") end`) and `test.lua` (the checks).
+- `lab-tests/<name>/` holds test-only scenarios. Factorio ignores that folder, so players never see them; the
+  runner wraps them in a generated `agent-lab-tests` mod inside the throwaway instance. `scenarios/<name>/`
+  with a `test.lua` also runs, but players see those scenarios.
+- Each mod and the scenario have their **own `storage`**: a test cannot read your mod's `storage`. Expose what
+  tests need with `remote.add_interface("<mod>", {...})` and read it with `remote.call`. `lab mod new` shows it.
+- `--with DIR` enables another mod alongside (a dependency, or a companion mod). `--space-age` loads the DLC
+  mods; the free headless server in CI is base game only.
+- Each test runs for at most `--ticks` (default 3600) and stops at `t.done()`.
+
+## Sandbox scenario (this repo's showcase)
+
+`lab test <slug>` stages the anthology mod, loads the data stage once (and checks sprite specs), then per
+scenario runs `factorio --test-scenario factorio-agent-lab/<slug> --test-arg test --test-ticks N` and benchmarks
+it against an empty map. Keep `test_ticks` in scenario.json a bit above your last step.
 
 ## Writing test.lua
 
 ```lua
-local t = require("__factorio-agent-lab__.lib.harness")
+local t = require("__agent-lab-harness__.harness")   -- enabled by the runner; no dependency to declare
 
 t.at(1, function()                       -- game tick >= 1; on_init has run by then
   t.check("chest_exists", storage.chest and storage.chest.valid)
@@ -27,9 +52,10 @@ end)
 - Assert real game state (entities, inventories, tiles, production stats), not your own flags only.
 - Drive the game from the test when waiting would take too long: place entities with `create_entity`,
   insert items, or add production with `get_item_production_statistics(surface).on_flow(item, n)`.
-- An error inside a step becomes a failed check `step_at_tick_<n>`; a crash in your scenario fails the run.
-- `t.at` chains onto your scenario's `on_tick`; it does not replace it.
-- Keep `test_ticks` in scenario.json a bit above your last step.
+- An error inside a step becomes a failed check `step_at_tick_<n>`; a crash fails the run.
+- `t.at` chains onto the scenario's `on_tick`; it does not replace it.
+- Check names are one word (spaces become `_`). Results go to the log as `LAB-TEST PASS/FAIL` lines.
+- Older sandbox tests require `__factorio-agent-lab__.lib.harness`; that still works (it re-exports this one).
 
 ## Reading results
 
@@ -39,21 +65,26 @@ end)
 | `test never called harness.done()` | Factorio hit `--test-ticks` first (it exits 0 then; we fail it) |
 | `no passing checks` | `t.done()` ran with nothing asserted |
 | `factorio exited 1: ...` | Lua error or load failure; the log tail follows |
-| `isolation violation in <slug>` | `prototypes.lua` changed or overlapped something; see the guard rules in AGENTS.md |
-| `sprite-spec` | a sprite's frames or size do not fit the PNG; headless Factorio would not notice |
-| `UPS cost ... over budget` | median of (scenario minus empty baseline) over alternating runs exceeds `ups_budget_ms` |
+| `no test scenarios found` | `lab mod test` found no `lab-tests/<name>/` or `scenarios/<name>/test.lua` |
+| `isolation violation in <slug>` | sandbox only: `prototypes.lua` changed or overlapped something (AGENTS.md) |
+| `sprite-spec` / `sprite-missing` | a sprite's frames or size do not fit the PNG, or the file is missing; headless Factorio would not notice |
+| `UPS cost ... over budget` / `OVER budget` | median of (with minus without) over alternating runs exceeds the budget |
 
 ## Performance
 
-- Budgets are relative to an empty map on the same machine, so CI noise mostly cancels; still, expect a few
-  tenths of a ms/tick of jitter between runs (a negative delta just means "free"). Each benchmark discards
-  one warm-up run and takes the median of the rest.
-- The benchmark runs the map made by `--scenario2map` (your `on_init` has run, no player, `test_arg` nil).
+- Deltas are relative to a run without your code on the same machine, alternating rounds, so machine noise
+  mostly cancels; expect a few hundredths to tenths of a ms/tick of jitter (a negative delta just means
+  "free"). Each benchmark discards one warm-up run and takes the median.
+- `lab mod bench` creates the same fixed-seed fresh map with and without your mod. A mod that changes map
+  generation is measured against the vanilla world. Nothing is built on it: if your cost only shows with a
+  factory, build one in `on_init` behind a setting, or benchmark a scenario.
+- Sandbox: the benchmark runs the map made by `--scenario2map` (your `on_init` has run, no player).
 - Cheap patterns: `on_nth_tick` instead of `on_tick`, area-bounded `find_entities_filtered`, no per-tick scans of
-  whole surfaces. Measure before and after with `python3 workbench/lab.py bench <slug>`.
+  whole surfaces. Measure before and after.
 
 ## Debugging
 
-- Re-run one scenario: `python3 workbench/lab.py test <slug> --no-bench`.
+- One test: `lab mod test my-mod --only smoke --keep` (keeps the throwaway instance: a `lab-*` folder in your temp dir), or
+  `lab test <slug> --no-bench` for a scenario.
 - Use `log(serpent.block(x))` in Lua; output is in the printed log tail.
-- Python: `test_runner.test_scenario(mod_dir, slug, ticks, keep=True)` keeps the temp dir for inspection.
+- Python: `test_runner.test_scenario(mod_dir, slug, ticks, keep=True, mod_name="my-mod")`.

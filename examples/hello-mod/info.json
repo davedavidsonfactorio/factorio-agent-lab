@@ -1,0 +1,11 @@
+{
+  "name": "hello-mod",
+  "title": "Hello mod",
+  "author": "factorio-agent-lab contributors",
+  "version": "0.1.0",
+  "factorio_version": "2.1",
+  "dependencies": [
+    "base >= 2.1"
+  ],
+  "description": "Built with a coding agent on Factorio Agent Lab."
+}

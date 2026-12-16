@@ -12,6 +12,12 @@ SANDBOX = os.path.join(ROOT, "sandbox")
 HOST_MOD = os.path.join(SANDBOX, "mod")
 SCENARIOS = os.path.join(SANDBOX, "scenarios")
 BUILD = os.path.join(ROOT, "build")
+# The in-game test kit as its own tiny mod. The runner enables it in every test instance, so a mod's tests can
+# `require("__agent-lab-harness__.harness")` without declaring a dependency or shipping the kit.
+HARNESS_MOD = os.path.join(WORKBENCH, "harness")
+HARNESS_NAME = "agent-lab-harness"
+# Generated in test instances to hold a mod's out-of-mod test scenarios (lab.py mod test --tests DIR).
+TESTS_MOD_NAME = "agent-lab-tests"
 
 MOD_NAME = "factorio-agent-lab"
 TEMPLATE = "_template"

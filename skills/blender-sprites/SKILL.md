@@ -6,13 +6,16 @@ description: Scripted Blender sprite pipeline for Factorio entities (calibrated 
 # Blender sprites
 
 Art is a Python script run by Blender, so anyone can re-render or remix it. Start from
-`sandbox/scenarios/pulse-forge/art/anvil.py`.
+`sandbox/scenarios/pulse-forge/art/anvil.py` in the engine checkout. `lab` is the engine CLI (`bin/lab` there).
 
 ## Render and pack
 
 ```bash
-python3 workbench/lab.py render <slug> art/<thing>.py --name <slug>-<thing> --footprint 2x2 --quick --emit-lua
-# look at sandbox/scenarios/<slug>/preview/contact.png, iterate, then the full render without --quick
+# your own mod: sheets into my-mod/graphics/, previews into my-mod/lab-preview/
+lab mod render my-mod art/<thing>.py --footprint 2x2 --quick --emit-lua
+# a sandbox scenario: sheets into sandbox/scenarios/<slug>/graphics/, previews into .../preview/
+lab render <slug> art/<thing>.py --name <slug>-<thing> --footprint 2x2 --quick --emit-lua
+# look at contact.png in the preview folder, iterate, then the full render without --quick
 ```
 
 It runs `blender -b -P art/<thing>.py -- <out_dir> [--quick]`, which writes `idle.png`, `working_NN.png` and
@@ -46,7 +49,9 @@ glass/alpha). The render log prints `cycles device: <name>` and elapsed time. Fo
 
 ## Wiring into prototypes
 
-- Paths: `__factorio-agent-lab__/scenarios/<slug>/graphics/...` only.
+- Paths: `__<your-mod>__/graphics/...` (what `--emit-lua` prints). Sandbox scenarios:
+  `__factorio-agent-lab__/scenarios/<slug>/graphics/...` only.
 - Idle layers need `repeat_count = <frames>` to match the working animation.
 - Shadow layers get `draw_as_shadow = true`.
-- `lab.py test` checks every sprite spec against its PNG via a data dump; headless Factorio itself never does.
+- `lab mod check` (and `lab test` for scenarios) checks every sprite spec against its PNG via a data dump;
+  headless Factorio itself never does.

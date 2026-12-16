@@ -1,0 +1,75 @@
+# Architecture
+
+One page for people who want to change the engine. The engine is plain Python 3.11+ (stdlib plus Pillow)
+driving a real Factorio binary, plus a little Lua that runs inside the game.
+
+## The two clients
+
+The engine has two clients, and most code serves both:
+
+- **Your own mod** (`lab mod ...`): any folder with an info.json.
+- **The sandbox anthology** (`lab test`, `lab lint`, ...): `sandbox/`, many small scenarios staged into one
+  mod, `factorio-agent-lab`. It adds rules of its own on top (prototype isolation, PR scope, scenario
+  contract), because strangers' scenarios share one mod.
+
+If a feature is useful to a mod author, put it in the engine and let the anthology call it with its own
+arguments, not the other way round.
+
+## Module map
+
+| Path | What | Client |
+|---|---|---|
+| `bin/lab` | launcher: runs `workbench/lab.py` from anywhere (resolves symlinks) | both |
+| `workbench/lab.py` | the CLI: argument parsing, printing, exit codes. No Factorio logic of its own | both |
+| `workbench/test_runner.py` | throwaway instances (`Instance`), `test_scenario`, `benchmark_mod`, `benchmark_paired`, `load_data_stage`, `run_mod`, log parsing | both |
+| `workbench/validator.py` | static checks: `lint_lua`, `lint_mod`, `check_sprite_specs`; sandbox contract `lint_scenario`, `check_scope` | both / sandbox |
+| `workbench/own_mod.py` | your-mod helpers: test discovery, the generated `agent-lab-tests` mod, `lab mod new` scaffold | own mod |
+| `workbench/harness/` | the in-game test kit, as its own mod `agent-lab-harness`; enabled in every test instance | both |
+| `workbench/api.py` | `lab api`: queries the API reference (`doc-html/`, JSON) and vanilla Lua that ship with the game | both |
+| `workbench/art/` | Blender pipeline: camera, materials, GPU backend, `pack.py` (sheets, shadow, icon, previews) | both |
+| `workbench/common.py` | paths, names, Factorio/Blender discovery | both |
+| `workbench/mod_builder.py` | stages `sandbox/` into the anthology mod, packages the release zip | sandbox |
+| `workbench/baseline/` | the empty `lab-baseline` scenario, the anthology's UPS reference | sandbox |
+| `sandbox/mod/` | the anthology host mod: `data.lua`, `lib/guard.lua` (isolation guard), `lib/harness.lua` (re-export) | sandbox |
+| `examples/hello-mod/` | the smallest mod using the engine; CI runs `lab mod check/test/bench` on it | own mod |
+| `skills/` | agent skills; written for any mod, with sandbox rules marked as such | both |
+| `tests/` | pytest; `engine`-marked tests need Factorio; `tests/lua/` runs the guard in plain Lua | |
+
+## How a run works
+
+Every Factorio call gets its own temp dir with a `config.ini` (write-data inside it), a `mods/` folder of
+symlinks (copies on Windows without symlink rights) and a `mod-list.json` that switches the DLC mods off unless
+asked. So runs never touch the user's saves or mods, and work while the game is open.
+
+- **check**: `--dump-data` loads the data stage only; the dump is `data.raw` as JSON. `check_sprite_specs`
+  walks it for files under `__<mod>__/` and compares each spec with the PNG.
+- **test**: `--test-scenario <mod>/<scenario> --test-arg test --test-ticks N`. The scenario's control.lua
+  requires `test.lua` only under that argument. The harness logs `LAB-TEST PASS/FAIL` lines and calls
+  `script.finish_test`. `parse_test` needs exit 0, the "Test passed" line, at least one pass and no fails,
+  because Factorio exits 0 when the ticks run out without a finish.
+- **bench**: `--create` a fixed-seed map with the mods off and one with them on, then `--benchmark` both in
+  alternating rounds, discarding a warm-up run each time; the delta is the median per-round difference. The
+  anthology does the same with `--scenario2map` saves of a scenario and the empty baseline scenario.
+
+The Factorio behaviours this relies on are listed, with the version they were verified on, at the top of
+`workbench/test_runner.py`. Re-verify them when bumping `FACTORIO_VERSION` in CI.
+
+## Stable and experimental
+
+| Piece | Status |
+|---|---|
+| `lab test`, `lab lint`, `lab render`, `lab api`, the harness API (`at`, `check`, `done`, `player`) | stable |
+| `lab mod check/test/bench/new/render/agents`, `agent-lab-harness` mod name, `lab-tests/` convention | new in 0.2, may still change |
+| `run_mod`, `benchmark_scenario` (Python only) | kept for scripts; prefer the `lab mod` commands |
+| `validator`/`test_runner` function signatures | internal: callable, but no promise yet |
+
+## Tests
+
+```bash
+python3 -m pytest -q                       # everything; engine tests skip without Factorio
+python3 -m pytest -q -m "not engine"       # fast, no Factorio
+lua5.2 tests/lua/test_guard.lua            # the isolation guard in plain Lua
+```
+
+CI runs the fast tests and lint on every push, then the engine tests, every sandbox scenario and the example
+mod on the pinned Linux headless server.

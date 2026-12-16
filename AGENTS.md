@@ -1,9 +1,18 @@
 # AGENTS.md
 
-You are working in **Factorio Agent Lab**: a workbench for agentic Factorio 2.1 mod development plus a
-sandbox of small scenarios that ship together as one mod. Humans and agents both read this file. Keep it short.
+You are working in **Factorio Agent Lab**: an engine for building Factorio 2.1 mods with coding agents
+(`workbench/`, `bin/lab`), plus a sandbox of small scenarios that ship together as one mod and serve as its
+showcase and proving ground. Humans and agents both read this file. Keep it short.
 
-## The loop
+Three kinds of work happen here; pick the one you are doing:
+
+- **Building someone's own mod with the engine**: that mod's repo is the place, not this one. Follow
+  [docs/your-mod.md](docs/your-mod.md): `lab mod check|test|bench <dir>`.
+- **Adding a sandbox scenario**: the loop below.
+- **Changing the engine**: read [ARCHITECTURE.md](ARCHITECTURE.md); run `python3 -m pytest -q` and
+  `lab test --all`; keep `examples/hello-mod` passing.
+
+## The scenario loop
 
 ```bash
 python3 workbench/lab.py new-scenario my-idea          # copy the template
@@ -33,7 +42,8 @@ Optional custom entity with Blender art: `prototypes.lua` + `art/<thing>.py`, th
 - UPS: cost over an empty map must stay under `ups_budget_ms` (default 2.0 ms/tick), measured as the median
   difference over alternating baseline and scenario runs.
 - `graphics/` holds packed RGBA PNGs (<= 4096 px, 10 MB per scenario) and needs the `art/*.py` that made them.
-- Factorio runs Lua 5.2: no `//`, bitwise operators, `goto`, `math.random`, `os`/`io`, `global` (it is `storage`).
+- Factorio runs Lua 5.2: no `//`, bitwise operators, `os`/`io`, `global` (it is `storage`). Sandbox style on top:
+  no `goto`, and `game.create_random_generator()` instead of `math.random`.
 
 ## Before you write Factorio code
 
@@ -58,7 +68,10 @@ be green before a maintainer reviews it.
 
 ## Repo map
 
-- `workbench/`: `lab.py` CLI, `mod_builder.py`, `validator.py`, `test_runner.py`, `api.py`, `art/`.
-- `sandbox/mod/`: host mod (`data.lua`, `lib/guard.lua`, `lib/harness.lua`). Changes here affect every scenario.
+- `workbench/`: the engine. `lab.py` CLI, `test_runner.py`, `validator.py`, `own_mod.py`, `api.py`, `art/`,
+  `harness/` (the in-game test kit, its own mod). Details in ARCHITECTURE.md.
+- `bin/lab`: runs `workbench/lab.py` from anywhere.
+- `examples/hello-mod/`: the smallest mod built on the engine.
+- `sandbox/mod/`: anthology host mod (`data.lua`, `lib/guard.lua`). Changes here affect every scenario.
 - `sandbox/scenarios/`: one folder per scenario; `_template` is the starter.
 - `tests/`: `python3 -m pytest` (engine tests skip without Factorio; `lua tests/lua/test_guard.lua`).

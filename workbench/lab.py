@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
-"""Factorio Agent Lab workbench CLI.
+"""Factorio Agent Lab engine CLI.
 
+Your own mod (any folder with an info.json):
+  python3 workbench/lab.py mod new <dir> [--name N] [--title T]
+  python3 workbench/lab.py mod check <dir> [--with DIR ...] [--space-age]
+  python3 workbench/lab.py mod test <dir> [--tests DIR] [--with DIR ...] [--space-age] [--ticks N]
+  python3 workbench/lab.py mod bench <dir> [--with DIR ...] [--budget-ms X] [--ticks N] [--runs R]
+  python3 workbench/lab.py mod render <dir> <art/script.py> [--name N] [--footprint 2x2] [--quick]
+  python3 workbench/lab.py mod agents          (the AGENTS.md block for your mod: lab mod agents >> AGENTS.md)
+
+Sandbox scenarios (the showcase anthology in sandbox/):
   python3 workbench/lab.py new-scenario <slug> [--title T] [--author A]
   python3 workbench/lab.py lint [slug ...] [--changed-since REF]
   python3 workbench/lab.py build [slug ...] [--release]
@@ -36,7 +45,7 @@ import common  # noqa: E402
 import mod_builder  # noqa: E402
 import validator  # noqa: E402
 
-CORE_TRIGGERS = ("workbench/", "sandbox/mod/", ".github/workflows/", "tests/")
+CORE_TRIGGERS = ("workbench/", "sandbox/mod/", ".github/workflows/", "tests/", "examples/", "bin/")
 
 
 def _print_issues(issues) -> int:
@@ -255,21 +264,12 @@ def cmd_bench(a) -> int:
     return 0
 
 
-def cmd_render(a) -> int:
+def _render(a, script: str, gfx_dir: str, preview_dir: str, name: str, asset_dir: str) -> int:
+    """Run a Blender art script, then pack sheets into gfx_dir and previews into preview_dir."""
     import time
     import pack
     import test_runner
 
-    if _unknown_slugs([a.slug]):
-        return 2
-    sdir = common.scenario_dir(a.slug)
-    script = a.script if os.path.isabs(a.script) else os.path.join(sdir, a.script)
-    if not os.path.isfile(script):
-        script = os.path.abspath(a.script)
-    if not os.path.isfile(script):
-        print(f"no such Blender script: {a.script}")
-        return 2
-    name = a.name or f"{a.slug}-{os.path.splitext(os.path.basename(script))[0]}"
     out = tempfile.mkdtemp(prefix=f"lab-render-{name}-")
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(
         p for p in (os.path.join(HERE, "art"), os.environ.get("PYTHONPATH")) if p))
@@ -284,16 +284,36 @@ def cmd_render(a) -> int:
         print(f"render failed (exit {rc}, {elapsed:.1f}s)")
         return 1
     print(f"rendered with {device[0] if device else '?'} in {elapsed:.1f}s ({out})")
-    info = pack.pack(out, os.path.join(sdir, "graphics"), os.path.join(sdir, "preview"), name=name,
+    info = pack.pack(out, gfx_dir, preview_dir, name=name,
                      footprint=pack.parse_footprint(a.footprint), line_length=a.line_length,
                      shadow_boost=a.shadow_boost)
-    print(f"packed {info['frames']} frames of {info['frame'][0]}x{info['frame'][1]} into sandbox/scenarios/{a.slug}/graphics")
+    print(f"packed {info['frames']} frames of {info['frame'][0]}x{info['frame'][1]} into {gfx_dir}; "
+          f"previews in {preview_dir}")
     if a.emit_lua:
-        print(pack.lua_snippet(name, info["frame"][0], info["frame"][1], info["frames"], info["line_length"],
-                               f"__{common.MOD_NAME}__/scenarios/{a.slug}/graphics"))
+        print(pack.lua_snippet(name, info["frame"][0], info["frame"][1], info["frames"], info["line_length"], asset_dir))
     if not a.keep:
         shutil.rmtree(out, ignore_errors=True)
     return 0
+
+
+def _resolve_script(base: str, script: str) -> str | None:
+    for cand in (script if os.path.isabs(script) else os.path.join(base, script), os.path.abspath(script)):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def cmd_render(a) -> int:
+    if _unknown_slugs([a.slug]):
+        return 2
+    sdir = common.scenario_dir(a.slug)
+    script = _resolve_script(sdir, a.script)
+    if not script:
+        print(f"no such Blender script: {a.script}")
+        return 2
+    name = a.name or f"{a.slug}-{os.path.splitext(os.path.basename(script))[0]}"
+    return _render(a, script, os.path.join(sdir, "graphics"), os.path.join(sdir, "preview"), name,
+                   f"__{common.MOD_NAME}__/scenarios/{a.slug}/graphics")
 
 
 def user_mods_dir() -> str:
@@ -326,6 +346,224 @@ def cmd_package(a) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- your own mod
+
+
+def _mods_from(a) -> dict[str, str] | None:
+    """{name: dir} for the mod under test (first) and every --with mod, from their info.json."""
+    mods = {}
+    for d in [a.dir, *(a.with_mods or [])]:
+        try:
+            info = validator.read_info(d)
+        except (FileNotFoundError, ValueError) as e:
+            print(f"mod: {e}")
+            return None
+        mods[info["name"]] = os.path.abspath(d)
+    return mods
+
+
+def _disabled(a) -> list[str] | None:
+    return [] if a.space_age else None
+
+
+def cmd_mod_new(a) -> int:
+    import own_mod
+
+    name = a.name or os.path.basename(os.path.normpath(a.dir))
+    if not validator.MOD_NAME_RE.match(name):
+        print(f"mod name '{name}' must match {validator.MOD_NAME_RE.pattern} (pass --name)")
+        return 2
+    try:
+        files = own_mod.scaffold(a.dir, name, a.title, a.author or "you")
+    except FileExistsError as e:
+        print(f"mod new: {e}")
+        return 2
+    for f in files:
+        print(f"  {os.path.join(a.dir, f)}")
+    print(f"created mod '{name}'. Next: lab mod test {a.dir}  (and point your agent at {os.path.join(a.dir, 'AGENTS.md')})")
+    return 0
+
+
+def cmd_mod_agents(a) -> int:
+    import own_mod
+
+    print(own_mod.AGENTS_BLOCK, end="")
+    return 0
+
+
+def cmd_mod_check(a) -> int:
+    import test_runner
+
+    mods = _mods_from(a)
+    if mods is None:
+        return 2
+    issues = []
+    for d in mods.values():
+        issues += validator.lint_mod(d)
+    load = test_runner.load_data_stage(mods, a.factorio, disabled=_disabled(a))
+    if not load.ok:
+        _print_issues(issues)
+        print(f"FAIL data stage: {', '.join(mods)} did not load: {load.reason}\n{load.tail(30)}")
+        return 1
+    for name, d in mods.items():
+        issues += validator.check_sprite_specs(load.dump, d, name)
+    rc = _print_issues(issues)
+    if rc == 0:
+        print(f"check: {', '.join(mods)} load(s) in headless Factorio; sprite specs match their PNGs")
+    return rc
+
+
+def cmd_mod_test(a) -> int:
+    import own_mod
+    import test_runner
+
+    mods = _mods_from(a)
+    if mods is None:
+        return 2
+    tests_dir = own_mod.tests_dir_for(a.dir, a.tests)
+    if a.tests and not os.path.isdir(a.tests):
+        print(f"mod test: no such tests folder: {a.tests}")
+        return 2
+    runs = [(name, d, slug) for name, d in mods.items() for slug in own_mod.shipped_tests(d)]
+    extra = own_mod.extra_tests(tests_dir)
+    work = tempfile.mkdtemp(prefix="lab-tests-")
+    try:
+        if extra:
+            tmod = own_mod.make_tests_mod(tests_dir, work, list(mods), extra)
+            runs += [(common.TESTS_MOD_NAME, tmod, slug) for slug in extra]
+        if a.only:
+            runs = [r for r in runs if r[2] in a.only]
+        if not runs:
+            print(f"mod test: no test scenarios found. Add {os.path.join(a.dir, own_mod.TESTS_DIR)}/<name>/"
+                  "{control.lua,test.lua} (lab mod new shows the shape) or scenarios/<name>/test.lua")
+            return 1
+        rows, failed = [], 0
+        for owner, d, slug in runs:
+            others = {n: p for n, p in mods.items() if n != owner}
+            r = test_runner.test_scenario(d, slug, a.ticks, a.factorio, keep=a.keep, mod_name=owner,
+                                          extra_mods=others, disabled=_disabled(a))
+            status = "PASS" if r.ok else "FAIL"
+            failed += not r.ok
+            label = slug if owner == common.TESTS_MOD_NAME else f"{owner}/{slug}"
+            print(f"{status} {label}: {len(r.passes)} passed, {len(r.fails)} failed checks {r.reason}")
+            for f in r.fails:
+                print(f"    FAIL {f}")
+            if not r.ok and r.reason and not r.fails:
+                print(r.tail(30))
+            rows.append(_md_row(label, status, len(r.passes), len(r.fails), r.reason or ""))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if a.summary:
+        with open(a.summary, "a") as f:
+            f.write(f"### Mod tests: {', '.join(mods)} (Factorio headless)\n\n")
+            f.write(_md_row("test", "result", "checks passed", "checks failed", "note") + "\n")
+            f.write(_md_row(*["---"] * 5) + "\n" + "\n".join(rows) + "\n\n")
+    print(f"test: {len(runs) - failed}/{len(runs)} test scenario(s) passed")
+    return 1 if failed else 0
+
+
+def cmd_mod_bench(a) -> int:
+    import test_runner
+
+    mods = _mods_from(a)
+    if mods is None:
+        return 2
+    if a.seed is None:
+        a.seed = test_runner.BENCH_SEED
+    r = test_runner.benchmark_mod(mods, a.ticks, a.runs, a.factorio, disabled=_disabled(a), seed=a.seed)
+    if not r.ok:
+        print(f"bench failed: {r.reason}\n{r.tail()}")
+        return 1
+    over = a.budget_ms is not None and r.delta_ms > a.budget_ms
+    verdict = "" if a.budget_ms is None else (f"; OVER budget {a.budget_ms}" if over else f"; within budget {a.budget_ms}")
+    print(f"{', '.join(mods)}: {r.ms_per_tick:.3f} ms/tick, vanilla {r.baseline_ms:.3f}, delta {r.delta_ms:+.3f} "
+          f"(median of {a.runs} alternating rounds, {a.ticks} ticks, seed {a.seed}){verdict}")
+    if a.summary:
+        with open(a.summary, "a") as f:
+            f.write(f"### Mod UPS: {', '.join(mods)}\n\n")
+            f.write(_md_row("ms/tick", "vanilla", "delta", "budget", "result") + "\n" + _md_row(*["---"] * 5) + "\n")
+            f.write(_md_row(f"{r.ms_per_tick:.3f}", f"{r.baseline_ms:.3f}", f"{r.delta_ms:+.3f}",
+                            a.budget_ms if a.budget_ms is not None else "-", "FAIL" if over else "PASS") + "\n\n")
+    return 1 if over else 0
+
+
+def cmd_mod_render(a) -> int:
+    try:
+        info = validator.read_info(a.dir)
+    except (FileNotFoundError, ValueError) as e:
+        print(f"mod: {e}")
+        return 2
+    script = _resolve_script(a.dir, a.script)
+    if not script:
+        print(f"no such Blender script: {a.script}")
+        return 2
+    name = a.name or f"{info['name']}-{os.path.splitext(os.path.basename(script))[0]}"
+    preview = a.preview_dir or os.path.join(a.dir, "lab-preview")
+    return _render(a, script, os.path.join(a.dir, "graphics"), preview, name, f"__{info['name']}__/graphics")
+
+
+def _render_args(p) -> None:
+    p.add_argument("--name", help="sprite prefix")
+    p.add_argument("--footprint", default="3x3")
+    p.add_argument("--line-length", type=int, default=8)
+    p.add_argument("--shadow-boost", type=float, default=1.0)
+    p.add_argument("--quick", action="store_true", help="few samples and 4 frames, for drafts")
+    p.add_argument("--emit-lua", action="store_true", help="print a graphics_set snippet")
+    p.add_argument("--keep", action="store_true", help="keep the raw renders")
+    p.add_argument("--blender")
+
+
+def _add_mod_parsers(sub) -> None:
+    mod = sub.add_parser("mod", help="your own mod: new, check, test, bench, render (see lab.py mod -h)")
+    msub = mod.add_subparsers(dest="mod_cmd", required=True)
+
+    def common_args(p):
+        p.add_argument("dir", help="mod folder (holds info.json)")
+        p.add_argument("--with", dest="with_mods", action="append", metavar="DIR",
+                       help="another mod folder to enable alongside (a dependency, a companion mod); repeatable")
+        p.add_argument("--space-age", action="store_true", help="load the DLC mods too (local only: the free "
+                       "headless server is base game only)")
+
+    p = msub.add_parser("new", help="scaffold a 2.1 mod with a test scenario and an AGENTS.md block")
+    p.add_argument("dir")
+    p.add_argument("--name", help="mod name (default: the folder name)")
+    p.add_argument("--title")
+    p.add_argument("--author")
+    p.set_defaults(fn=cmd_mod_new)
+
+    p = msub.add_parser("agents", help="print the AGENTS.md block that tells your agent how to use the engine")
+    p.set_defaults(fn=cmd_mod_agents)
+
+    p = msub.add_parser("check", help="static checks, load in headless Factorio, sprite specs vs PNGs")
+    common_args(p)
+    p.set_defaults(fn=cmd_mod_check)
+
+    p = msub.add_parser("test", help="run every test scenario in a throwaway headless Factorio")
+    common_args(p)
+    p.add_argument("--tests", help="folder of test-only scenarios (default: <dir>/lab-tests if it exists)")
+    p.add_argument("--only", nargs="+", metavar="NAME", help="run only these test scenarios")
+    p.add_argument("--ticks", type=int, default=3600, help="max ticks per test before it counts as never finishing")
+    p.add_argument("--keep", action="store_true", help="keep each throwaway instance for inspection")
+    p.add_argument("--summary", help="append a markdown results table here (e.g. $GITHUB_STEP_SUMMARY)")
+    p.set_defaults(fn=cmd_mod_test)
+
+    p = msub.add_parser("bench", help="UPS cost over the same fixed-seed map without your mod")
+    common_args(p)
+    p.add_argument("--ticks", type=int, default=600)
+    p.add_argument("--runs", type=int, default=3, help="alternating vanilla/mod rounds (median delta)")
+    p.add_argument("--budget-ms", type=float, help="fail when the delta exceeds this many ms/tick")
+    p.add_argument("--seed", type=int, default=None, help="map seed (default: a fixed one)")
+    p.add_argument("--summary", help="append a markdown result here (e.g. $GITHUB_STEP_SUMMARY)")
+    p.set_defaults(fn=cmd_mod_bench)
+
+    p = msub.add_parser("render", help="run a Blender art script, pack sprites into <dir>/graphics")
+    p.add_argument("dir")
+    p.add_argument("script", help="Blender script, relative to the mod dir (e.g. art/machine.py)")
+    p.add_argument("--preview-dir", help="where contact sheet and GIF go (default: <dir>/lab-preview)")
+    _render_args(p)
+    p.set_defaults(fn=cmd_mod_render)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] and argv[0].startswith("--factorio="):
@@ -344,6 +582,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="lab.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--factorio", help="Factorio binary (default: $FACTORIO_BIN, PATH, usual installs)")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    _add_mod_parsers(sub)
 
     p = sub.add_parser("new-scenario", help="copy _template into sandbox/scenarios/<slug>")
     p.add_argument("slug")
@@ -385,14 +624,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("render", help="run a Blender art script and pack sprites into the scenario")
     p.add_argument("slug")
     p.add_argument("script", help="Blender script, relative to the scenario dir (e.g. art/machine.py)")
-    p.add_argument("--name", help="sprite prefix (default <slug>-<script name>)")
-    p.add_argument("--footprint", default="3x3")
-    p.add_argument("--line-length", type=int, default=8)
-    p.add_argument("--shadow-boost", type=float, default=1.0)
-    p.add_argument("--quick", action="store_true", help="few samples and 4 frames, for drafts")
-    p.add_argument("--emit-lua", action="store_true", help="print a graphics_set snippet")
-    p.add_argument("--keep", action="store_true", help="keep the raw renders")
-    p.add_argument("--blender")
+    _render_args(p)
     p.set_defaults(fn=cmd_render)
 
     p = sub.add_parser("install", help="build and copy the mod into your Factorio mods dir")

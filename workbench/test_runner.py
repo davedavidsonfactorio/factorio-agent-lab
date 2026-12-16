@@ -26,7 +26,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 
-from common import factorio_root, BASELINE, DLC_MODS, MOD_NAME, find_factorio
+from common import factorio_root, BASELINE, DLC_MODS, HARNESS_MOD, HARNESS_NAME, MOD_NAME, find_factorio
 
 _RESULT = re.compile(r"LAB-TEST (PASS|FAIL) (\S+) ?(.*)")
 _DONE = re.compile(r"LAB-TEST DONE passes=(\d+) fails=(\d+)")
@@ -52,10 +52,13 @@ class Result:
 
 
 class Instance:
-    """A throwaway Factorio instance. Use as a context manager; `keep=True` leaves the dir for debugging."""
+    """A throwaway Factorio instance. Use as a context manager; `keep=True` leaves the dir for debugging.
+    harness=True also enables the agent-lab-harness mod, so test.lua can require "__agent-lab-harness__.harness"."""
 
     def __init__(self, mods: dict[str, str], factorio: str | None = None, keep: bool = False,
-                 disabled: list[str] | None = None):
+                 disabled: list[str] | None = None, harness: bool = False):
+        if harness and HARNESS_NAME not in mods:
+            mods = {**mods, HARNESS_NAME: HARNESS_MOD}
         self.factorio = find_factorio(factorio)
         self.keep = keep
         self.work = tempfile.mkdtemp(prefix="lab-")
@@ -252,10 +255,14 @@ def parse_test(rc: int, log: str) -> Result:
 
 
 def test_scenario(mod_dir: str, slug: str, ticks: int = 600, factorio: str | None = None,
-                  timeout: int = 600, keep: bool = False) -> Result:
-    """Phase 1: run sandbox scenario `slug` with --test-arg test until harness.done() or `ticks`."""
-    with Instance({MOD_NAME: mod_dir}, factorio, keep=keep) as inst:
-        rc, log = inst.run(["--test-scenario", f"{MOD_NAME}/{slug}", "--test-ticks", str(ticks),
+                  timeout: int = 600, keep: bool = False, mod_name: str = MOD_NAME,
+                  extra_mods: dict[str, str] | None = None, disabled: list[str] | None = None) -> Result:
+    """Run scenario `slug` of mod `mod_name` (default: the sandbox anthology) with --test-arg test until
+    harness.done() or `ticks`. extra_mods are enabled alongside; the harness mod always is.
+    disabled: mods to switch off (default: the DLC mods; pass [] to load Space Age and friends)."""
+    mods = {mod_name: mod_dir, **(extra_mods or {})}
+    with Instance(mods, factorio, keep=keep, disabled=disabled, harness=True) as inst:
+        rc, log = inst.run(["--test-scenario", f"{mod_name}/{slug}", "--test-ticks", str(ticks),
                             "--test-arg", "test"], timeout)
         return parse_test(rc, log)
 
@@ -341,17 +348,6 @@ def benchmark_paired(mod_dir: str, slug: str, ticks: int = 600, rounds: int = 3,
         return res
 
 
-def benchmark_delta(mod_dir: str, slug: str, ticks: int = 600, runs: int = 3, factorio: str | None = None,
-                    baseline: float | None = None) -> tuple[Result, float | None]:
-    """Benchmark `slug` and return (result, baseline_ms). Delta = result.ms_per_tick - baseline_ms."""
-    if baseline is None:
-        b = benchmark_scenario(mod_dir, BASELINE, ticks, runs, factorio)
-        if not b.ok:
-            return b, None
-        baseline = b.ms_per_tick
-    return benchmark_scenario(mod_dir, slug, ticks, runs, factorio), baseline
-
-
 def load_data_stage(mod_dirs: dict[str, str], factorio: str | None = None, timeout: int = 300,
                     disabled: list[str] | None = None) -> Result:
     """Load the data stage only (--dump-data). ok means every mod loaded; the parsed data.raw dump is in .dump.
@@ -370,10 +366,12 @@ def load_data_stage(mod_dirs: dict[str, str], factorio: str | None = None, timeo
 
 def run_mod(mod_dirs: dict[str, str], ticks: int = 0, runs: int = 1, factorio: str | None = None,
             map_gen_settings: dict | None = None, timeout: int = 600,
-            disabled: list[str] | None = None) -> Result:
-    """External-mod mode for your own standalone mods: --create a map with the mods enabled, then
-    (ticks > 0) --benchmark it. Lines `LAB-TEST PASS/FAIL name` your mod logs are collected.
-    disabled: mods to switch off (default: the DLC mods; pass [] for a Space Age mod)."""
+            disabled: list[str] | None = None, require_checks: bool = False) -> Result:
+    """Load your own mods on a fresh map: --create a map with the mods enabled, then (ticks > 0) --benchmark
+    it. Lines `LAB-TEST PASS/FAIL name` your mod logs are collected. ok means the mods loaded, the map was
+    created and no check failed; with require_checks it also needs at least one passing check.
+    disabled: mods to switch off (default: the DLC mods; pass [] for a Space Age mod).
+    For tests and a UPS delta prefer `lab.py mod test` / `lab.py mod bench` (test_scenario, benchmark_mod)."""
     res = Result()
     with Instance(mod_dirs, factorio, disabled=disabled) as inst:
         save = os.path.join(inst.work, "t.zip")
@@ -397,9 +395,62 @@ def run_mod(mod_dirs: dict[str, str], ticks: int = 0, runs: int = 1, factorio: s
         for kind, name, detail in _RESULT.findall("\n".join(_logfile_part(x) for x in logs)):
             (res.passes if kind == "PASS" else res.fails).append(name if kind == "PASS" else f"{name} {detail}".strip())
         clean = os.path.exists(save) and all(r == 0 for r in rcs)
-        res.ok = clean and not res.fails
+        res.ok = bool(clean and not res.fails and (res.passes or not require_checks))
         if clean and res.fails:
             res.reason = f"{len(res.fails)} failed check(s)"
+        elif clean and not res.ok:
+            res.reason = "no passing checks (require_checks: the mod must log at least one LAB-TEST PASS)"
         elif not res.ok:
             res.reason = _first_error(res.log) or f"exit codes {rcs}"
+        return res
+
+
+# Fixed so the with-mod and without-mod maps are the same world, and runs compare across machines.
+BENCH_SEED = 123456789
+
+
+def benchmark_mod(mod_dirs: dict[str, str], ticks: int = 600, rounds: int = 3, factorio: str | None = None,
+                  disabled: list[str] | None = None, seed: int = BENCH_SEED, timeout: int = 900) -> PairedResult:
+    """UPS cost of your mods over vanilla: the same fixed-seed fresh map created and benchmarked once with the
+    mods off (baseline) and once with them on, alternating per round like benchmark_paired. delta_ms is the
+    median per-round difference. A mod that changes map generation is measured against the vanilla world.
+    disabled: mods to switch off (default: the DLC mods; pass [] for a Space Age mod)."""
+    res = PairedResult()
+    off = {m: False for m in mod_dirs}
+    on = {m: True for m in mod_dirs}
+    with Instance(mod_dirs, factorio, disabled=disabled) as inst:
+        mgs = os.path.join(inst.work, "map-gen-settings.json")
+        with open(mgs, "w") as f:
+            json.dump({"seed": seed}, f)
+        saves = {}
+        for name, enabled in (("baseline", off), ("mod", on)):
+            inst.set_enabled(enabled, disabled)
+            save = os.path.join(inst.work, f"{name}.zip")
+            rc, log = inst.run(["--create", save, "--map-gen-settings", mgs], timeout)
+            res.log += f"\n=== create {name} ===\n" + log
+            if rc != 0 or not os.path.isfile(save):
+                res.rc = rc
+                res.reason = f"--create {name} failed (exit {rc}): {_first_error(log) or 'no save written'}"
+                return res
+            saves[name] = save
+        base, mod, deltas = [], [], []
+        for _ in range(max(1, rounds)):
+            pair = []
+            for name, enabled in (("baseline", off), ("mod", on)):
+                inst.set_enabled(enabled, disabled)
+                ms, log, rc = _bench_save(inst, saves[name], ticks, timeout)
+                res.log += f"\n=== benchmark {name} ===\n" + log
+                if ms is None:
+                    res.rc = rc
+                    res.reason = f"--benchmark {name} failed (exit {rc}): {_first_error(log) or 'no timing output'}"
+                    return res
+                pair.append(ms)
+            base.append(pair[0])
+            mod.append(pair[1])
+            deltas.append(pair[1] - pair[0])
+        res.rc = 0
+        res.baseline_ms = statistics.median(base)
+        res.ms_per_tick = statistics.median(mod)
+        res.delta_ms = statistics.median(deltas)
+        res.ok = True
         return res

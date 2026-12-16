@@ -1,4 +1,4 @@
-local t = require("__factorio-agent-lab__.lib.harness")
+local t = require("__agent-lab-harness__.harness")
 
 local function count_tiles(surface, name)
   return surface.count_tiles_filtered({ area = { { -16, -16 }, { 16, 16 } }, name = name })

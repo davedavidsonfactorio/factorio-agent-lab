@@ -113,11 +113,11 @@ def strip_lua(src: str, keep_strings: bool = False) -> str:
 LUA_RULES = [
     ("lua52", re.compile(r"//"), "'//' integer division is Lua 5.3+; Factorio runs Lua 5.2 (use math.floor)"),
     ("lua52", re.compile(r"<<|>>|&|\||~(?!=)"), "bitwise operators are Lua 5.3+; use bit32"),
-    ("lua52", re.compile(r"\bgoto\b|::\w+::"), "goto/labels: keep scenario code to plain Lua 5.2 control flow"),
+    ("no-goto", re.compile(r"\bgoto\b|::\w+::"), "goto/labels: keep scenario code to plain Lua 5.2 control flow"),
     ("lua52", re.compile(r"\butf8\.|\bmath\.(type|tointeger|ult|maxinteger|mininteger)\b"), "Lua 5.3+ stdlib, not in Factorio"),
     ("no-os-io", re.compile(r"(?<![.\w])(os|io)\.\w"), "os/io do not exist in Factorio's Lua sandbox"),
     ("no-global", re.compile(r"(?<![.\w])global\s*[.\[]"), "Factorio 2.0+ renamed `global` to `storage`"),
-    ("no-math-random", re.compile(r"\bmath\.random(seed)?\b"), "math.random desyncs saves/multiplayer; use game.create_random_generator()"),
+    ("no-math-random", re.compile(r"\bmath\.random(seed)?\b"), "sandbox style: use game.create_random_generator() kept in storage (math.random shares the map's generator)"),
     ("no-active-write", re.compile(r"\.active\s*=(?!=)"), "LuaEntity.active is read-only in 2.1; use disabled_by_script"),
     ("no-fluidbox", re.compile(r"\.fluidbox\b"), "LuaEntity.fluidbox is gone in 2.1 for pumps/pipes; use get_fluid_count etc."),
 ]
@@ -169,7 +169,12 @@ def _luac() -> str | None:
     return _luac_info()[0]
 
 
-def lint_lua(path: str, rel: str, issues: list[Issue]) -> None:
+# Sandbox style rules that are legal Factorio Lua: in your own mod (lint_mod) they are warnings, not errors.
+# Factorio's math.random is deterministic (seeded per map), and Lua 5.2 has goto.
+MOD_WARN_RULES = frozenset({"no-goto", "no-math-random"})
+
+
+def lint_lua(path: str, rel: str, issues: list[Issue], warn_rules: frozenset = frozenset()) -> None:
     raw = open(path, encoding="utf-8", errors="replace").read()
     raw_lines = raw.splitlines()
     luac, is_52, warn = _luac_info()
@@ -185,7 +190,7 @@ def lint_lua(path: str, rel: str, issues: list[Issue]) -> None:
         raw_line = raw_lines[i - 1] if i <= len(raw_lines) else ""
         for rule, pat, msg in LUA_RULES:
             if pat.search(line) and f"lab:allow-{rule}" not in raw_line:
-                issues.append(Issue("ERROR", rule, rel, i, msg))
+                issues.append(Issue("WARN" if rule in warn_rules else "ERROR", rule, rel, i, msg))
 
 
 def _assets(path: str, rel: str, slug: str, mod_root_for_assets: str, issues: list[Issue]) -> None:
@@ -431,16 +436,17 @@ def check_scope(changed: list[str]) -> tuple[list[Issue], list[str], bool]:
     return issues, slugs, bool(core)
 
 
-def check_sprite_specs(dump: dict, mod_dir: str) -> list[Issue]:
-    """Headless Factorio never loads sprites, so check every lab sprite spec in a --dump-data dump
-    against the real PNG: file exists, icon_size fits, and width/height x frames x lines fit the sheet."""
+def check_sprite_specs(dump: dict, mod_dir: str, mod_name: str = MOD_NAME) -> list[Issue]:
+    """Headless Factorio never loads sprites, so check every sprite spec of mod `mod_name` (files under
+    __<mod_name>__/, read from mod_dir) in a --dump-data dump against the real PNG: file exists, icon_size
+    fits, and width/height x frames x lines fit the sheet. Default: the sandbox anthology."""
     try:
         from PIL import Image
     except ImportError:
         return [Issue("WARN", "pillow", "", 0, "Pillow not installed: sprite spec checks skipped "
                                                "(python3 -m pip install -r requirements.txt)")]
 
-    prefix = f"__{MOD_NAME}__/"
+    prefix = f"__{mod_name}__/"
     issues: list[Issue] = []
     sizes: dict[str, tuple[int, int] | None] = {}
 
@@ -524,4 +530,67 @@ def check_sprite_specs(dump: dict, mod_dir: str) -> list[Issue]:
     for ptype, protos in dump.items():
         for name, proto in (protos or {}).items():
             walk(proto, f"{ptype}/{name}")
+    return issues
+
+
+# ---------------------------------------------------------------- your own mod (lab.py mod check)
+
+MOD_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+MOD_SKIP_DIRS = {"__pycache__", "node_modules"}
+
+
+def read_info(mod_dir: str) -> dict:
+    """info.json of a mod folder; raises FileNotFoundError / ValueError with a readable message."""
+    path = os.path.join(mod_dir, "info.json")
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"{mod_dir} has no info.json: point lab at the folder that holds it")
+    try:
+        info = json.load(open(path, encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{path}: invalid JSON: {e}") from e
+    if not isinstance(info, dict) or not isinstance(info.get("name"), str):
+        raise ValueError(f"{path}: needs a string 'name'")
+    return info
+
+
+def lint_mod(mod_dir: str) -> list[Issue]:
+    """Static checks for any mod folder: info.json, Lua 5.2 and 2.x API traps in every .lua, locale syntax,
+    readable PNGs without local paths in their metadata. No sandbox contract (prefixes, scope, budgets)."""
+    issues: list[Issue] = []
+    rel_base = os.path.dirname(os.path.abspath(mod_dir))
+    info_rel = os.path.relpath(os.path.join(mod_dir, "info.json"), rel_base)
+    try:
+        info = read_info(mod_dir)
+    except (FileNotFoundError, ValueError) as e:
+        return [Issue("ERROR", "info-json", info_rel, 0, str(e))]
+    if not MOD_NAME_RE.match(info["name"]):
+        issues.append(Issue("ERROR", "info-json", info_rel, 0, "name: letters, digits, '-' and '_' only, max 100"))
+    if not isinstance(info.get("version"), str) or not VERSION_RE.match(info["version"]):
+        issues.append(Issue("ERROR", "info-json", info_rel, 0, "version must be X.Y.Z"))
+    if info.get("factorio_version") != "2.1":
+        issues.append(Issue("WARN", "info-json", info_rel, 0,
+                            f"factorio_version is {info.get('factorio_version')!r}; this engine targets 2.1"))
+    try:
+        from PIL import Image
+    except ImportError:
+        Image = None
+        issues.append(Issue("WARN", "pillow", info_rel, 0, "Pillow not installed: PNG checks skipped"))
+    for dirpath, dirnames, files in os.walk(mod_dir):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in MOD_SKIP_DIRS)
+        for fn in sorted(files):
+            full = os.path.join(dirpath, fn)
+            rel = os.path.relpath(full, rel_base)
+            parts = os.path.relpath(full, mod_dir).split(os.sep)
+            if fn.endswith(".lua"):
+                lint_lua(full, rel, issues, warn_rules=MOD_WARN_RULES)
+            elif fn.endswith(".cfg") and parts[0] == "locale" and len(parts) == 3:
+                _locale(full, rel, issues, forbid_title_keys=False)
+            elif fn.lower().endswith(".png") and Image is not None:
+                try:
+                    with Image.open(full) as im:
+                        im.load()
+                        _png_metadata(im, rel, issues)
+                except Exception as e:  # noqa: BLE001 - any decode failure is a lint error
+                    issues.append(Issue("ERROR", "sprite-format", rel, 0, f"unreadable PNG: {e}"))
     return issues

@@ -1,5 +1,9 @@
 # Contributing
 
+Two ways to help: improve the engine, or build things on it (your own mod, or a sandbox scenario). Using it
+on your own mod and telling us what it missed is a contribution too: open an issue with the "Tried it on my
+mod" template.
+
 ## Adding a scenario
 
 1. `python3 workbench/lab.py new-scenario <slug>` (lowercase kebab-case, max 32 chars).
@@ -34,10 +38,31 @@ the Blender script in `art/`, and render with `python3 workbench/lab.py render <
 Commit the packed PNGs in `graphics/` and small previews (< 1 MB each) in `preview/`. CI does not run Blender.
 Prototype locale goes in `locale/<lang>/prototypes.cfg`; scenario strings in any other `.cfg`.
 
-## Changing the workbench or host mod
+## Improving the engine
 
-Separate PRs from scenarios. Run `python3 -m pytest` (engine tests need Factorio) and
-`lua tests/lua/test_guard.lua`. Changes to `sandbox/mod/` or `workbench/` re-test every scenario in CI.
+Start with [ARCHITECTURE.md](ARCHITECTURE.md). Engine PRs are separate from scenario PRs. Run
+`python3 -m pytest -q` (engine tests need Factorio) and `lua5.2 tests/lua/test_guard.lua`. Changes to
+`workbench/`, `sandbox/mod/`, `examples/` or `bin/` re-test every scenario and the example mod in CI.
+
+Rules of thumb:
+
+- A feature that helps a mod author belongs in the engine (`lab mod ...`); the sandbox calls it with its own
+  arguments.
+- Verify Factorio behaviour against the real binary and write down the version, like the notes at the top of
+  `workbench/test_runner.py`. Training data about Factorio is mostly 1.1 and 2.0.
+- Every new check gets a test that fails without it.
+
+Good first changes (comment on or open an issue before you start, so two people do not build the same one):
+
+- `lab mod test --settings FILE`: pass mod settings into a test run (write them into the instance).
+- `lab mod test --added-later`: create the map without your mod, then enable it, to test migrations and
+  adding the mod to an existing save.
+- A reusable GitHub Action wrapping the headless download, cache and `lab mod check/test/bench`.
+- `lab mod bench --save FILE`: benchmark a save made in the game instead of a fresh map.
+- A `lab api` mode that prints the prototype fields an existing data.raw entry sets, for diffing against vanilla.
+- Windows: run the test suite there and fix what breaks (symlinks fall back to copies; paths untested).
+
+### The sandbox host mod
 
 What the guard does and does not promise: all scenarios' `prototypes.lua` run in one Lua state, so the
 guard catches mistakes and casual bypasses (edits to existing prototypes, metatables, a swapped `data.raw`,

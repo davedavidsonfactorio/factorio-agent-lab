@@ -5,7 +5,7 @@ import pytest
 
 import mod_builder
 import test_runner
-from conftest import FIXTURES, engine
+from conftest import FIXTURES, ROOT, engine
 
 pytestmark = engine
 
@@ -67,6 +67,14 @@ def test_guard_blocks_bypass(tmp_path, case, needle):
     assert f"isolation violation in {case}" in r.log and needle in r.log
 
 
+def test_old_harness_path_still_works(harness_mod):
+    # h-fail requires "__factorio-agent-lab__.lib.harness", the re-export kept for older scenarios.
+    src = open(os.path.join(FIXTURES, "harness", "h-fail", "test.lua")).read()
+    assert "__factorio-agent-lab__.lib.harness" in src
+    r = test_runner.test_scenario(harness_mod, "h-fail", 120)
+    assert "failed check" in r.reason, r.reason + "\n" + r.tail()
+
+
 def test_benchmark_reports_timing(tmp_path):
     mod = mod_builder.build(str(tmp_path), slugs=[], include_test_assets=True)
     r = test_runner.benchmark_scenario(mod, "lab-baseline", 60, 1)
@@ -101,3 +109,31 @@ def test_run_mod_standalone_pass_and_fail_reason(tmp_path):
     r = test_runner.run_mod({"lab-standalone": bad})
     assert not r.ok and r.fails == ["init_ran boom"]
     assert r.reason == "1 failed check(s)", r.reason
+
+
+def test_run_mod_require_checks(tmp_path):
+    quiet = _standalone_mod(tmp_path / "q", "script.on_init(function() end)")
+    assert test_runner.run_mod({"lab-standalone": quiet}).ok, "loading alone is fine by default"
+    r = test_runner.run_mod({"lab-standalone": quiet}, require_checks=True)
+    assert not r.ok and "no passing checks" in r.reason
+
+
+def test_example_mod_check_test_bench(capsys):
+    import lab
+    example = os.path.join(ROOT, "examples", "hello-mod")
+    assert lab.main(["mod", "check", example]) == 0, capsys.readouterr().out
+    assert lab.main(["mod", "test", example]) == 0, capsys.readouterr().out
+    assert lab.main(["mod", "bench", example, "--ticks", "120", "--runs", "1", "--budget-ms", "1.0"]) == 0, \
+        capsys.readouterr().out
+
+
+def test_mod_test_reports_failing_lab_test(tmp_path, capsys):
+    import lab
+    import own_mod
+    d = tmp_path / "fail-mod"
+    own_mod.scaffold(str(d), "fail-mod")
+    t = d / "lab-tests" / "smoke" / "test.lua"
+    t.write_text(t.read_text().replace("== 1)", "== 2)"))
+    assert lab.main(["mod", "test", str(d)]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL smoke" in out and "FAIL chest_placed" in out

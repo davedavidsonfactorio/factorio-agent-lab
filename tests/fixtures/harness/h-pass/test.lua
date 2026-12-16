@@ -1,4 +1,4 @@
-local t = require("__factorio-agent-lab__.lib.harness")
+local t = require("__agent-lab-harness__.harness")
 t.at(10, function()
   t.check("scenario_handler_still_runs", storage.scenario_ticked == true)
   t.check("arg_seen", script.test_arg == "test")

@@ -1,0 +1,10 @@
+{
+  "name": "agent-lab-harness",
+  "version": "0.2.0",
+  "title": "Factorio Agent Lab: test harness",
+  "author": "factorio-agent-lab contributors",
+  "homepage": "https://github.com/davedavidsonfactorio/factorio-agent-lab",
+  "factorio_version": "2.1",
+  "dependencies": ["base >= 2.1"],
+  "description": "In-game test kit used by the Factorio Agent Lab runner. Enabled only in throwaway test instances; never ship it."
+}

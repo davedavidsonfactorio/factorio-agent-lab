@@ -73,6 +73,11 @@ jobs:
       - name: Scenario tests + UPS (changed)
         if: github.event_name == 'pull_request'
         run: python3 workbench/lab.py test --changed-since "origin/${{ github.base_ref }}" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Engine on an outside mod (examples/hello-mod)
+        run: |
+          bin/lab mod check examples/hello-mod
+          bin/lab mod test examples/hello-mod --summary "$GITHUB_STEP_SUMMARY"
+          bin/lab mod bench examples/hello-mod --budget-ms 1.0 --summary "$GITHUB_STEP_SUMMARY"
       - name: Previews in the run summary
         if: always()
         env:
