@@ -104,8 +104,33 @@ LUA_RULES = [
 ]
 
 
+_LUAC_CACHE: tuple[str | None, str | None] | None = None
+
+
 def _luac() -> str | None:
-    return shutil.which("luac5.2") or shutil.which("luac")
+    """Return a Lua 5.2 `luac` binary path, or None if only non-5.2 `luac` (or none) is installed."""
+    global _LUAC_CACHE
+    if _LUAC_CACHE is not None:
+        return _LUAC_CACHE[0]
+    exe = shutil.which("luac5.2")
+    if exe:
+        _LUAC_CACHE = (exe, None)
+        return exe
+    generic = shutil.which("luac")
+    if generic:
+        try:
+            r = subprocess.run([generic, "-v"], capture_output=True, text=True, timeout=5)
+            ver = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+            v0 = ver[0] if ver else "unknown"
+            if "Lua 5.2" in v0:
+                _LUAC_CACHE = (generic, None)
+                return generic
+            _LUAC_CACHE = (None, f"luac5.2 not installed (system luac is {v0}; install lua5.2 for full 5.2 compile checks)")
+            return None
+        except (OSError, subprocess.SubprocessError):
+            pass
+    _LUAC_CACHE = (None, None)
+    return None
 
 
 def lint_lua(path: str, rel: str, issues: list[Issue]) -> None:
@@ -116,8 +141,7 @@ def lint_lua(path: str, rel: str, issues: list[Issue]) -> None:
         p = subprocess.run([luac, "-p", path], capture_output=True, text=True)
         if p.returncode != 0:
             err = ((p.stderr or p.stdout).strip().splitlines() or ["syntax error"])[0]
-            if not ("5.2" not in luac and "const variable" in err):  # 5.5-only complaint about valid 5.2
-                issues.append(Issue("ERROR", "lua-syntax", rel, 0, err))
+            issues.append(Issue("ERROR", "lua-syntax", rel, 0, err))
     for i, line in enumerate(strip_lua(raw).splitlines(), 1):
         raw_line = raw_lines[i - 1] if i <= len(raw_lines) else ""
         for rule, pat, msg in LUA_RULES:

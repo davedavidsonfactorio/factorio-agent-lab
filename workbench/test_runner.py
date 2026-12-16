@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import tempfile
@@ -85,13 +86,7 @@ class Instance:
 
     def run(self, args: list[str], timeout: int = 600) -> tuple[int, str]:
         cmd = [self.factorio, "-c", self.config, "--mod-directory", self.mods, *args]
-        try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-            rc, out = p.returncode, (p.stdout or "") + (p.stderr or "")
-        except subprocess.TimeoutExpired as e:
-            raw = e.stdout or b""
-            out = raw.decode(errors="replace") if isinstance(raw, bytes) else raw
-            rc, out = -1, f"TIMEOUT after {timeout}s\n{out}"
+        rc, out = run_process(cmd, timeout=timeout)
         logf = os.path.join(self.data, "factorio-current.log")
         log = open(logf, errors="replace").read() if os.path.exists(logf) else ""
         return rc, log + STDOUT_MARK + out
@@ -104,9 +99,89 @@ class Instance:
             shutil.rmtree(self.work, ignore_errors=True)
 
 
-def _first_error(log: str) -> str:
-    m = _ERROR_LINE.search(log)
-    return m.group(0).strip() if m else ""
+_FACTORIO_TS = re.compile(r"^\s*\d+\.\d+\s+")
+
+
+def _kill_group(proc: subprocess.Popen, sig: int) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except OSError:
+            pass
+    try:
+        proc.send_signal(sig)
+    except OSError:
+        pass
+
+
+def run_process(cmd: list[str], timeout: int | None = 600, env: dict | None = None) -> tuple[int, str]:
+    """Run a child command in its own process group (on POSIX) with escalating SIGINT/SIGTERM/SIGKILL forwarding."""
+    kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True, "env": env}
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **kwargs)
+    sig_count = [0]
+
+    def _forward(signum, _frame):
+        sig_count[0] += 1
+        if sig_count[0] == 1:
+            _kill_group(proc, signum)
+        elif sig_count[0] == 2:
+            _kill_group(proc, signal.SIGTERM)
+        else:
+            _kill_group(proc, signal.SIGKILL if os.name == "posix" else signal.SIGTERM)
+
+    install_sigs = hasattr(signal, "SIGINT") and hasattr(signal, "SIGTERM")
+    prev_int = signal.getsignal(signal.SIGINT) if install_sigs else None
+    prev_term = signal.getsignal(signal.SIGTERM) if install_sigs else None
+    if install_sigs:
+        try:
+            signal.signal(signal.SIGINT, _forward)
+            signal.signal(signal.SIGTERM, _forward)
+        except ValueError:  # non-main thread
+            install_sigs = False
+    try:
+        try:
+            out, _ = proc.communicate(timeout=timeout if (timeout and timeout > 0) else None)
+            if sig_count[0] > 0:
+                return 130, (out or "") + "\nINTERRUPTED\n"
+            return proc.returncode, out or ""
+        except subprocess.TimeoutExpired:
+            _kill_group(proc, signal.SIGTERM)
+            try:
+                out, _ = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                _kill_group(proc, signal.SIGKILL if os.name == "posix" else signal.SIGTERM)
+                out, _ = proc.communicate()
+            return -1, f"TIMEOUT after {timeout}s\n{out or ''}"
+    finally:
+        if proc.poll() is None:
+            _kill_group(proc, signal.SIGKILL if os.name == "posix" else signal.SIGTERM)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        if install_sigs:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
+
+
+def _first_error(log: str, max_follow: int = 6) -> str:
+    """Return the first error line plus up to `max_follow` lines of Lua stack traceback."""
+    lines = log.splitlines()
+    for i, ln in enumerate(lines):
+        if _ERROR_LINE.search(ln):
+            chunk = [ln.strip()]
+            for nxt in lines[i + 1:i + 1 + max_follow]:
+                s_nxt = nxt.strip()
+                if not s_nxt:
+                    break
+                if _FACTORIO_TS.match(nxt) and not _ERROR_LINE.search(nxt):
+                    break
+                chunk.append(s_nxt)
+            return "\n".join(chunk)
+    return ""
 
 
 def _logfile_part(log: str) -> str:

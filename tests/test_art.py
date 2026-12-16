@@ -85,3 +85,33 @@ def test_pack_tall_sprite_fits_preview(tmp_path):
     pack.pack(str(tmp_path / "r"), str(tmp_path / "g"), str(tmp_path / "p"), name="demo-t", footprint=(3, 3))
     prev = Image.open(tmp_path / "p" / "preview-idle.png")
     assert min(prev.size) >= 550, f"preview {prev.size} clips a 550 px sprite"
+
+
+def test_cycles_gpu_sprite_bounces_and_persistent_data(monkeypatch):
+    from types import SimpleNamespace
+
+    dev_gpu = SimpleNamespace(type="OPTIX", name="RTX", use=False)
+    dev_cpu = SimpleNamespace(type="CPU", name="CPU", use=True)
+    prefs = SimpleNamespace(compute_device_type="", devices=[dev_gpu, dev_cpu], get_devices=lambda: None)
+    fake_bpy = SimpleNamespace(
+        context=SimpleNamespace(preferences=SimpleNamespace(addons={"cycles": SimpleNamespace(preferences=prefs)}))
+    )
+    monkeypatch.setitem(sys.modules, "bpy", fake_bpy)
+    monkeypatch.delenv("LAB_CYCLES_DEVICE", raising=False)
+
+    scene = SimpleNamespace(
+        render=SimpleNamespace(engine="", film_transparent=False, use_persistent_data=False),
+        cycles=SimpleNamespace(
+            samples=0, use_adaptive_sampling=False, adaptive_threshold=0.0,
+            use_denoising=False, denoising_input_passes="", device="", denoiser="",
+            max_bounces=12, diffuse_bounces=4, glossy_bounces=4,
+            transmission_bounces=12, transparent_max_bounces=8, volume_bounces=0,
+        ),
+    )
+    chosen = cycles_gpu.configure_cycles(scene, samples=64, prefer=("OPTIX",), persistent_data=True, sprite_bounces=True)
+    assert chosen == "OPTIX"
+    assert dev_gpu.use is True and dev_cpu.use is False
+    assert scene.render.use_persistent_data is True
+    assert scene.render.film_transparent is True
+    assert scene.cycles.denoising_input_passes == "RGB_ALBEDO_NORMAL"
+    assert scene.cycles.max_bounces == 4 and scene.cycles.diffuse_bounces == 2 and scene.cycles.glossy_bounces == 2

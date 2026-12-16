@@ -36,13 +36,10 @@ def setup(scene, tiles, px_per_tile, cfg=None, samples=96, gpu=True):
     cfg = cfg or load()
     if gpu:
         import cycles_gpu as lab_gpu
-        backend = lab_gpu.configure_cycles(scene, samples=samples)
+        backend = lab_gpu.configure_cycles(scene, samples=samples, persistent_data=True, sprite_bounces=True)
     else:
-        scene.render.engine = "CYCLES"
-        scene.cycles.samples = samples
-        scene.cycles.use_denoising = True
-        scene.cycles.device = "CPU"
-        backend = "CPU"
+        import cycles_gpu as lab_gpu
+        backend = lab_gpu.configure_cycles(scene, samples=samples, prefer=(), persistent_data=True, sprite_bounces=True)
     print("cycles device:", backend)
     scene.render.film_transparent = True
     scene.render.resolution_x = scene.render.resolution_y = int(tiles * px_per_tile)

@@ -132,3 +132,20 @@ def test_asset_path_traversal(tmp_path):
     (d / "graphics").mkdir()
     (d / "prototypes.lua").write_text('local a = "__factorio-agent-lab__/scenarios/demo/../other/x.png"\n')
     assert "asset-scope" in errors(validator.lint_scenario(str(d)))
+
+
+def test_runner_first_error_preserves_lua_traceback():
+    import test_runner
+
+    log = "\n".join([
+        "   0.100 Info ModManager.cpp:100: Loading",
+        "   1.234 Error MainLoop.cpp:1429: Exception at tick 12: non-recoverable error",
+        "__factorio-agent-lab__/scenarios/demo/control.lua:42: attempt to index nil",
+        "stack traceback:",
+        "    __factorio-agent-lab__/scenarios/demo/control.lua:42: in function tick",
+        "   1.500 Info ServerMultiplayerManager.cpp:900: Goodbye",
+    ])
+    err = test_runner._first_error(log)
+    assert "__factorio-agent-lab__/scenarios/demo/control.lua:42" in err
+    assert "stack traceback:" in err
+    assert "Goodbye" not in err

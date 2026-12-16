@@ -210,7 +210,9 @@ def cmd_bench(a) -> int:
 
 
 def cmd_render(a) -> int:
+    import time
     import pack
+    import test_runner
 
     sdir = common.scenario_dir(a.slug)
     script = a.script if os.path.isabs(a.script) else os.path.join(sdir, a.script)
@@ -224,13 +226,15 @@ def cmd_render(a) -> int:
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([os.path.join(HERE, "art"), os.environ.get("PYTHONPATH", "")]))
     cmd = [common.find_blender(a.blender), "-b", "--factory-startup", "-P", script, "--", out] + (["--quick"] if a.quick else [])
     print("render:", " ".join(cmd))
-    p = subprocess.run(cmd, env=env, capture_output=True, text=True)
-    device = re.findall(r"cycles device: (\S+)", p.stdout)
-    if p.returncode != 0 or not os.path.isfile(os.path.join(out, "idle.png")):
-        print((p.stdout + p.stderr)[-4000:])
-        print(f"render failed (exit {p.returncode})")
+    t0 = time.monotonic()
+    rc, output = test_runner.run_process(cmd, timeout=None, env=env)
+    elapsed = time.monotonic() - t0
+    device = re.findall(r"cycles device: (\S+)", output)
+    if rc != 0 or not os.path.isfile(os.path.join(out, "idle.png")):
+        print(output[-4000:])
+        print(f"render failed (exit {rc}, {elapsed:.1f}s)")
         return 1
-    print(f"rendered with {device[0] if device else '?'} in {out}")
+    print(f"rendered with {device[0] if device else '?'} in {elapsed:.1f}s ({out})")
     info = pack.pack(out, os.path.join(sdir, "graphics"), os.path.join(sdir, "preview"), name=name,
                      footprint=pack.parse_footprint(a.footprint), line_length=a.line_length,
                      shadow_boost=a.shadow_boost)
