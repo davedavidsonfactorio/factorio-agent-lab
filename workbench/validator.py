@@ -584,30 +584,32 @@ def read_info(mod_dir: str) -> dict:
 def _mod_assets(path: str, rel: str, mod_name: str, mod_dir: str, issues: list[Issue]) -> None:
     """Verify statically resolvable `__<mod_name>__/...` asset literals in Lua files exist inside mod_dir.
 
-    Skips dynamic format strings (`%s`) and concatenated path prefixes (`"__mod__/dir/" .. var`)."""
+    Skips dynamic format strings (`%s`) and concatenated path prefixes (`"__mod__/dir/" .. var`,
+    including across newlines)."""
     raw = open(path, encoding="utf-8", errors="replace").read()
     raw_lines = raw.splitlines()
+    cleaned = strip_lua(raw, keep_strings=True)
     # Match complete quoted string literals starting with __<mod_name>__/
     pat = re.compile(rf"""(?P<q>["'])__{re.escape(mod_name)}__/(?P<asset>[^"'\n]+?)(?P=q)(?P<tail>\s*\.\.)?""")
     mod_real = os.path.realpath(mod_dir)
-    for i, line in enumerate(strip_lua(raw, keep_strings=True).splitlines(), 1):
-        raw_line = raw_lines[i - 1] if i <= len(raw_lines) else ""
+    for m in pat.finditer(cleaned):
+        line_no = cleaned.count("\n", 0, m.start()) + 1
+        raw_line = raw_lines[line_no - 1] if line_no <= len(raw_lines) else ""
         if "lab:allow-asset-exists" in raw_line:
             continue
-        for m in pat.finditer(line):
-            asset = m.group("asset")
-            if m.group("tail") or asset.endswith("/") or "%" in asset:
-                continue  # dynamic concatenation or string.format template
-            if ".." in asset.split("/"):
-                issues.append(Issue("ERROR", "asset-exists", rel, i, f"'__{mod_name}__/{asset}' escapes mod directory"))
-                continue
-            on_disk = os.path.join(mod_dir, asset)
-            real = os.path.realpath(on_disk)
-            if not (real == mod_real or real.startswith(mod_real + os.sep)):
-                issues.append(Issue("ERROR", "asset-exists", rel, i, f"'__{mod_name}__/{asset}' escapes mod directory"))
-                continue
-            if not os.path.isfile(on_disk):
-                issues.append(Issue("ERROR", "asset-exists", rel, i, f"'__{mod_name}__/{asset}' does not exist"))
+        asset = m.group("asset")
+        if m.group("tail") or asset.endswith("/") or "%" in asset:
+            continue  # dynamic concatenation or string.format template
+        if ".." in asset.split("/"):
+            issues.append(Issue("ERROR", "asset-exists", rel, line_no, f"'__{mod_name}__/{asset}' escapes mod directory"))
+            continue
+        on_disk = os.path.join(mod_dir, asset)
+        real = os.path.realpath(on_disk)
+        if not (real == mod_real or real.startswith(mod_real + os.sep)):
+            issues.append(Issue("ERROR", "asset-exists", rel, line_no, f"'__{mod_name}__/{asset}' escapes mod directory"))
+            continue
+        if not os.path.isfile(on_disk):
+            issues.append(Issue("ERROR", "asset-exists", rel, line_no, f"'__{mod_name}__/{asset}' does not exist"))
 
 
 # Complete Factorio 2.1 ItemPrototype and EntityPrototype typenames (fallback when doc-html is absent).
@@ -685,7 +687,7 @@ def parse_locale_dir(mod_dir: str, lang: str = "en") -> dict[str, set[str]]:
         if not fn.endswith(".cfg"):
             continue
         section: str | None = None
-        for raw in open(os.path.join(locale_dir, fn), encoding="utf-8", errors="replace"):
+        for raw in open(os.path.join(locale_dir, fn), encoding="utf-8-sig", errors="replace"):
             s = raw.strip()
             if not s or s.startswith(("#", ";")):
                 continue
@@ -705,7 +707,8 @@ def lint_locale_against_dump(
     baseline_dump: dict | None = None,
     lang: str = "en",
 ) -> list[Issue]:
-    """Verify every owned non-hidden prototype in `dump` has a locale key under `locale/<lang>/*.cfg`.
+    """Verify owned non-hidden tiles, fluids, items, recipes, technologies and entities have locale keys
+    under `locale/<lang>/*.cfg`.
 
     Selects prototypes matching `prefix` when given, otherwise those present in `dump` but absent from
     `baseline_dump`."""
@@ -792,7 +795,7 @@ def lint_locale_against_dump(
                         if isinstance(r, dict) and r.get("name") == mp:
                             mp_type = r.get("type")
                             break
-                elif len(results) == 1 and isinstance(results[0], dict):
+                elif mp is None and len(results) == 1 and isinstance(results[0], dict):
                     mp = results[0].get("name")
                     mp_type = results[0].get("type")
                 if isinstance(mp, str) and mp and product_localized(mp, mp_type):

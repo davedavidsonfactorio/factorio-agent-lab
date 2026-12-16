@@ -850,7 +850,8 @@ def _add_mod_parsers(sub) -> None:
     p = msub.add_parser("check", help="static checks, load in headless Factorio, sprite specs vs PNGs, unused data")
     common_args(p)
     p.add_argument("--strict", action="store_true", help="treat warnings as errors")
-    p.add_argument("--locale", action="store_true", help="verify owned prototypes have locale/en/*.cfg entries")
+    p.add_argument("--locale", action="store_true",
+                   help="verify owned tiles, fluids, items, recipes, technologies and entities have locale/en/*.cfg entries")
     p.add_argument("--prefix", help="prototype name prefix for --locale (omit to diff against baseline without your mod)")
     p.set_defaults(fn=cmd_mod_check)
 

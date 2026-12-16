@@ -358,6 +358,7 @@ def test_mod_assets_checks_and_suppression(tmp_path):
         'local dyn1 = "__demo-mod__/graphics/v1.0/" .. name',
         'local dyn2 = string.format("__demo-mod__/graphics/%s.png", name)',
         'local dyn3 = "__demo-mod__/graphics/icon-" .. tier .. ".png"',
+        'local dyn4 = "__demo-mod__/graphics/multi-"\n  .. tier .. ".png"',
         '-- "__demo-mod__/graphics/in-comment.png"',
     ]) + "\n")
     asset_errs = [i for i in validator.lint_mod(str(mod)) if i.rule == "asset-exists"]
@@ -373,13 +374,14 @@ def test_lint_locale_against_dump_prefix_and_baseline(tmp_path, monkeypatch):
     mod = tmp_path / "demo-mod"
     (mod / "locale" / "en").mkdir(parents=True)
     (mod / "locale" / "en" / "locale.cfg").write_text(
-        "[tile-name]\n"
+        "\ufeff[tile-name]\n"
         "dm-paving=Demo paving\n"
         "[entity-name]\n"
         "dm-assembler=Demo assembler\n"
         "dm-shared-name=Shared entity\n"
         "[item-name]\n"
-        "dm-widget=Demo widget\n"
+        "dm-widget=Demo widget\n",
+        encoding="utf-8",
     )
     dump = {
         "tile": {"dm-paving": {}, "dm-missing-tile": {}, "water": {}},
@@ -398,6 +400,7 @@ def test_lint_locale_against_dump_prefix_and_baseline(tmp_path, monkeypatch):
         "recipe": {
             "dm-widget-recipe": {"results": [{"name": "dm-widget", "amount": 1}]},
             "dm-smelt-vanilla": {"results": [{"name": "iron-plate", "amount": 2}]},
+            "dm-empty-main": {"main_product": "", "results": [{"name": "iron-plate", "amount": 1}]},
             "dm-craft-assembler": {"results": [{"name": "dm-assembler", "amount": 1}]},
             "dm-craft-custom": {"results": [{"name": "dm-custom-loc", "amount": 1}]},
             "dm-multi-out": {"results": [{"name": "dm-a"}, {"name": "dm-b"}]},
@@ -410,6 +413,7 @@ def test_lint_locale_against_dump_prefix_and_baseline(tmp_path, monkeypatch):
     assert any("dm-buggy" in m for m in msgs), msgs
     assert any("dm-pack" in m for m in msgs), msgs
     assert any("dm-multi-out" in m for m in msgs), msgs
+    assert any("dm-empty-main" in m for m in msgs), msgs
     assert any("dm-shared-name" in m for m in msgs), msgs
     # Inherited / external / hidden / explicit localised_name cases pass:
     assert not any("'dm-assembler'" in m for m in msgs), msgs
