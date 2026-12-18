@@ -1,10 +1,15 @@
-"""Heuristic static and prototype checks for standalone Factorio mods."""
+"""Static, prototype, and engine-diagnostic audit checks for standalone Factorio mods."""
+import json
 import os
 import re
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import common
 import own_mod
+import test_runner
 import validator
 
 _STRAY_NAMES = {".DS_Store", "Thumbs.db", "__pycache__"}
@@ -1761,17 +1766,340 @@ def audit_prototypes(
     # When ownership is inferred without a confirming --prefix (companion --with mods can conditionally add
     # prototypes), qualify inferred findings as INFO so they are visible without causing false target-mod failures.
     if effective_ownership.mode == "inferred":
-        qualified: list[Finding] = []
-        for f in findings:
-            if f.severity in ("ERROR", "WARN"):
-                hint = f"{f.hint}; pass --prefix P or re-run without --with to confirm target ownership" if f.hint else (
-                    "inferred ownership with --with mod(s); pass --prefix P or re-run without --with to confirm"
-                )
-                qualified.append(
-                    Finding("INFO", f.rule, f.subject, f"[inferred {f.severity}] {f.message}", hint)
-                )
-            else:
-                qualified.append(f)
-        return qualified
+        return _qualify_inferred_findings(findings)
 
     return findings
+
+
+def _qualify_inferred_findings(findings: list[Finding]) -> list[Finding]:
+    qualified: list[Finding] = []
+    for f in findings:
+        if f.severity in ("ERROR", "WARN"):
+            hint = f"{f.hint}; pass --prefix P or re-run without --with to confirm target ownership" if f.hint else (
+                "inferred ownership with --with mod(s); pass --prefix P or re-run without --with to confirm"
+            )
+            qualified.append(
+                Finding("INFO", f.rule, f.subject, f"[inferred {f.severity}] {f.message}", hint)
+            )
+        else:
+            qualified.append(f)
+    return qualified
+
+
+def _apply_settings_mods(mods: dict[str, str], overrides: dict | None, work_dir: str,
+                         ignore_unknown: bool = False) -> dict[str, str]:
+    if not overrides:
+        return dict(mods)
+    smod = own_mod.make_settings_mod(overrides, work_dir, list(mods), ignore_unknown=ignore_unknown)
+    return {**mods, common.SETTINGS_MOD_NAME: smod}
+
+
+def load_audit_dumps(
+    mods: dict[str, str],
+    main_name: str,
+    *,
+    overrides: dict | None = None,
+    factorio: str | None = None,
+    disabled: list[str] | None = None,
+    need_baseline: bool = True,
+) -> tuple[test_runner.Result, dict | None, str]:
+    """Dump target data.raw and (optionally) a matching baseline dump without `main_name`."""
+    work = tempfile.mkdtemp(prefix="lab-audit-")
+    try:
+        load_mods = _apply_settings_mods(mods, overrides, work)
+        load = test_runner.load_data_stage(load_mods, factorio, disabled=disabled, check_unused=False)
+        if not load.ok or not need_baseline:
+            return load, None, ""
+        base_mods = {k: v for k, v in mods.items() if k != main_name}
+        base_work = os.path.join(work, "base")
+        os.makedirs(base_work, exist_ok=True)
+        base_load_mods = _apply_settings_mods(base_mods, overrides, base_work, ignore_unknown=True) if overrides else base_mods
+        base_load = test_runner.load_data_stage(base_load_mods, factorio, disabled=disabled, check_unused=False)
+        if base_load.ok:
+            return load, base_load.dump, ""
+        return load, None, f"could not build baseline dump without '{main_name}' ({base_load.reason})"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _hidden_names_by_locale_cat(dump: dict | None) -> dict[str, set[str]]:
+    if not isinstance(dump, dict):
+        return {}
+    item_types, entity_types = validator.derive_proto_categories()
+    hidden: dict[str, set[str]] = {}
+    for cat in ("recipe", "fluid", "tile", "technology"):
+        bucket = dump.get(cat) or {}
+        if isinstance(bucket, dict):
+            hidden[cat] = {k for k, v in bucket.items() if isinstance(v, dict) and v.get("hidden")}
+    hidden["item"] = {
+        k for it in item_types
+        for k, v in (dump.get(it) or {}).items()
+        if isinstance(v, dict) and v.get("hidden")
+    }
+    hidden["entity"] = {
+        k for et in entity_types
+        for k, v in (dump.get(et) or {}).items()
+        if isinstance(v, dict) and v.get("hidden")
+    }
+    return hidden
+
+
+# ---------------------------------------------------------------------------
+# 3. Engine-Native Factorio 2.1 Diagnostics
+# ---------------------------------------------------------------------------
+
+def parse_engine_diagnostics(
+    log_text: str,
+    locale_dir: str | Path,
+    *,
+    prefix: str | None = None,
+    mod_name: str = "",
+    ownership: PrototypeOwnership | None = None,
+    all_mods: bool = False,
+    prefix_only_unused: bool = False,
+    hidden_by_cat: dict[str, set[str]] | None = None,
+) -> list[Finding]:
+    """Parse Factorio 2.1 --check-unused-prototype-data, --log-shared-tile-layers,
+    --report-autogenerated-icon-mipmaps, and --dump-prototype-locale outputs."""
+    findings: list[Finding] = []
+    if prefix is not None and not prefix:
+        raise ValueError("prefix must be a non-empty string")
+
+    item_types, entity_types = validator.derive_proto_categories()
+
+    owned_by_cat: dict[str, set[str]] = {}
+    if ownership is not None and ownership.mode != "uncertain":
+        for cat in ("recipe", "fluid", "tile", "technology"):
+            owned_by_cat[cat] = set(ownership.added.get(cat, ()))
+        owned_by_cat["item"] = set().union(*(ownership.added.get(it, set()) for it in item_types))
+        owned_by_cat["entity"] = set().union(*(ownership.added.get(et, set()) for et in entity_types))
+
+    can_scope = all_mods or (prefix is not None) or (ownership is not None and ownership.mode != "uncertain")
+
+    def matches_proto(cat: str, name: str) -> bool:
+        if all_mods:
+            return True
+        if prefix is not None:
+            return name.startswith(prefix)
+        if ownership is not None and ownership.mode != "uncertain":
+            return name in owned_by_cat.get(cat, ())
+        return False
+
+    log_only = test_runner._logfile_part(log_text)
+    lines = log_only.splitlines()
+
+    # 1. Unused prototype data warnings ("Value ROOT.<cat>.<name>.<prop> was not used.")
+    seen_unused: set[str] = set()
+    for line in lines:
+        um = re.search(r"Value\s+(ROOT\.[^\s]+)\s+was not used\.", line)
+        if not um:
+            continue
+        proto_path = um.group(1)
+        if proto_path in seen_unused:
+            continue
+        include = (not prefix_only_unused) or all_mods
+        if not include:
+            if prefix is not None and prefix in proto_path:
+                include = True
+            elif mod_name and mod_name in line:
+                include = True
+            elif ownership is not None and ownership.mode != "uncertain":
+                parts = proto_path.split(".")
+                if len(parts) >= 3 and ownership.owns(parts[1], parts[2]):
+                    include = True
+        if include:
+            seen_unused.add(proto_path)
+            findings.append(
+                Finding("ERROR", "unused-prototype-data", proto_path, "unused prototype property (typo or stale key)")
+            )
+
+    # 2. Shared tile layers
+    i = 0
+    while i < len(lines):
+        m = re.search(r"Tile rendering order #(\d+) is shared by:", lines[i])
+        if m and i + 1 < len(lines):
+            order_num = m.group(1)
+            nxt = lines[i + 1].strip()
+            if nxt and not nxt.startswith("Tile rendering order"):
+                tiles = [t.strip() for t in nxt.split(",") if t.strip()]
+                matched_tiles = [t for t in tiles if matches_proto("tile", t)]
+                if all_mods or matched_tiles:
+                    findings.append(
+                        Finding(
+                            "WARN",
+                            "shared-tile-layer",
+                            ",".join(matched_tiles or tiles[:3]),
+                            f"tile rendering order #{order_num} shared by: {', '.join(tiles)}",
+                            "give each custom tile a distinct 'layer' so borders render deterministically",
+                        )
+                    )
+            i += 2
+            continue
+        i += 1
+
+    # 3. Autogenerated icon mipmaps
+    for line in lines:
+        low = line.lower()
+        if "mipmap" in low and ("autogenerated" in low or "generated" in low):
+            if all_mods or (mod_name and f"__{mod_name}__/" in line) or (prefix is not None and prefix in line):
+                findings.append(
+                    Finding(
+                        "WARN",
+                        "autogenerated-mipmap",
+                        mod_name or "icons",
+                        line.strip(),
+                        "pre-bake 4-level icon mipmaps (64/32/16/8 px) for crisp GUI scaling",
+                    )
+                )
+
+    # 4. Resolved prototype locale JSONs
+    if can_scope:
+        desc_check_cats = ("item", "entity", "fluid", "technology")
+        locale_path = Path(locale_dir)
+        for cat in ("item", "entity", "recipe", "fluid", "tile", "technology"):
+            fp = locale_path / f"{cat}-locale.json"
+            if not fp.is_file():
+                continue
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            names = data.get("names") or {}
+            descs = data.get("descriptions") or {}
+            hidden_set = (hidden_by_cat or {}).get(cat, set())
+            # Factorio 2.1 omits prototypes whose localised_name fails to resolve from `names`.
+            # When resolved ownership is available, flag any non-hidden owned prototype absent from `names`.
+            if ownership is not None and ownership.mode != "uncertain" and not all_mods:
+                for proto_name in sorted(owned_by_cat.get(cat, ())):
+                    if proto_name in hidden_set or not matches_proto(cat, proto_name):
+                        continue
+                    if proto_name not in names:
+                        findings.append(
+                            Finding(
+                                "ERROR",
+                                "locale-unresolved",
+                                f"{cat}/{proto_name}",
+                                "unresolved name (missing from Factorio resolved prototype locale)",
+                            )
+                        )
+            for proto_name, resolved in sorted(names.items()):
+                if not matches_proto(cat, proto_name) or proto_name in hidden_set:
+                    continue
+                if not resolved or "Unknown key:" in resolved:
+                    findings.append(
+                        Finding("ERROR", "locale-unresolved", f"{cat}/{proto_name}", f"unresolved name: {resolved!r}")
+                    )
+                desc = descs.get(proto_name)
+                if desc and "Unknown key:" in desc:
+                    findings.append(
+                        Finding("ERROR", "locale-unresolved", f"{cat}/{proto_name}", f"unresolved description: {desc!r}")
+                    )
+                elif cat in desc_check_cats and not desc:
+                    findings.append(
+                        Finding("WARN", "locale-no-description", f"{cat}/{proto_name}", "missing resolved tooltip description")
+                    )
+
+    return findings
+
+
+def audit_engine(
+    mod_dir: str | Path,
+    *,
+    prefix: str | None = None,
+    with_mods: dict[str, str] | None = None,
+    overrides: dict | None = None,
+    factorio: str | None = None,
+    disabled: list[str] | None = None,
+    all_mods: bool = False,
+    prefix_only_unused: bool = False,
+    timeout: int = 120,
+    ownership: PrototypeOwnership | None = None,
+    dump: dict | None = None,
+) -> list[Finding]:
+    """Run Factorio 2.1's native prototype & locale diagnostic flags in a throwaway instance."""
+    if prefix is not None and not prefix:
+        raise ValueError("prefix must be a non-empty string")
+    try:
+        info = validator.read_info(str(mod_dir))
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        return [Finding("ERROR", "info-json", str(mod_dir), str(exc))]
+    mod_name = info["name"]
+    mods: dict[str, str] = {mod_name: str(mod_dir), **(with_mods or {})}
+
+    preamble: list[Finding] = []
+    if not all_mods and (ownership is None or dump is None):
+        need_baseline = (ownership is None) and (prefix is None)
+        load, baseline_dump, baseline_error = load_audit_dumps(
+            mods,
+            mod_name,
+            overrides=overrides,
+            factorio=factorio,
+            disabled=disabled,
+            need_baseline=need_baseline,
+        )
+        if not load.ok:
+            return [Finding("ERROR", "engine-load", mod_name, f"data stage failed: {load.reason}\n{load.tail(25)}")]
+        dump = load.dump
+        if ownership is None:
+            ownership = resolve_prototype_ownership(
+                load.dump,
+                baseline_dump=baseline_dump,
+                prefix=prefix,
+                has_with_mods=bool(with_mods),
+                baseline_error=baseline_error,
+            )
+            if ownership.mode == "uncertain":
+                preamble.append(
+                    Finding(
+                        "WARN",
+                        "ownership-uncertain",
+                        mod_name,
+                        ownership.reason,
+                        "pass --prefix P to scope tile and locale diagnostics without a baseline dump",
+                    )
+                )
+            elif ownership.mode == "inferred":
+                preamble.append(
+                    Finding(
+                        "INFO",
+                        "ownership-inferred",
+                        mod_name,
+                        f"inferred ownership with companion mod(s): {ownership.added_count} target-dependent addition(s), "
+                        f"{ownership.modified_count} modified pre-existing prototype(s) ({ownership.reason})",
+                    )
+                )
+
+    work = tempfile.mkdtemp(prefix="lab-audit-eng-")
+    try:
+        run_mods = _apply_settings_mods(mods, overrides, work)
+        with test_runner.Instance(run_mods, factorio=factorio, disabled=disabled) as inst:
+            rc, log = inst.run(
+                [
+                    "--check-unused-prototype-data",
+                    "--log-shared-tile-layers",
+                    "--report-autogenerated-icon-mipmaps",
+                    "--dump-prototype-locale",
+                ],
+                timeout=timeout,
+            )
+            if rc == -1 and "TIMEOUT after" in log:
+                tail = "\n".join(log.splitlines()[-20:])
+                return [Finding("ERROR", "engine-timeout", mod_name, f"Factorio diagnostic run timed out after {timeout}s\n{tail}")]
+            if rc != 0:
+                tail = "\n".join(log.splitlines()[-25:])
+                return [Finding("ERROR", "engine-load", mod_name, f"Factorio exited {rc}:\n{tail}")]
+            diag = parse_engine_diagnostics(
+                log,
+                os.path.join(inst.data, "script-output"),
+                prefix=prefix,
+                mod_name=mod_name,
+                ownership=ownership,
+                all_mods=all_mods,
+                prefix_only_unused=prefix_only_unused,
+                hidden_by_cat=_hidden_names_by_locale_cat(dump),
+            )
+            if ownership is not None and ownership.mode == "inferred" and prefix is None and not all_mods:
+                diag = _qualify_inferred_findings(diag)
+            return preamble + diag
+    finally:
+        shutil.rmtree(work, ignore_errors=True)

@@ -473,37 +473,14 @@ def _issue_dict(i) -> dict:
     return {"severity": i.severity, "rule": i.rule, "path": i.path, "line": i.line, "message": i.message}
 
 
-def _load_audit_dumps(mods: dict[str, str], main_name: str, overrides: dict, factorio: str | None,
-                      disabled: list[str], need_baseline: bool):
-    """Dump target data.raw and (optionally) a matching baseline dump without `main_name`."""
-    import test_runner
-
-    work = tempfile.mkdtemp(prefix="lab-audit-")
-    try:
-        load_mods = _apply_settings(mods, overrides, work)
-        load = test_runner.load_data_stage(load_mods, factorio, disabled=disabled, check_unused=False)
-        if not load.ok:
-            return load, None, ""
-        if not need_baseline:
-            return load, None, ""
-        base_mods = {k: v for k, v in mods.items() if k != main_name}
-        base_work = os.path.join(work, "base")
-        os.makedirs(base_work, exist_ok=True)
-        base_load_mods = _apply_settings(base_mods, overrides, base_work, ignore_unknown=True) if overrides else base_mods
-        base_load = test_runner.load_data_stage(base_load_mods, factorio, disabled=disabled, check_unused=False)
-        if base_load.ok:
-            return load, base_load.dump, ""
-        return load, None, f"could not build baseline dump without '{main_name}' ({base_load.reason})"
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-
-
 def cmd_mod_audit(a) -> int:
     from dataclasses import asdict
     import audit
 
     prefix = getattr(a, "prefix", None)
     verify_prefix = getattr(a, "verify_prefix", False)
+    all_mods = getattr(a, "all_mods", False)
+    prefix_only = getattr(a, "prefix_only", False)
     json_out = getattr(a, "json_out", False)
     if a.mode == "static":
         disallowed = []
@@ -511,6 +488,10 @@ def cmd_mod_audit(a) -> int:
             disallowed.append("--prefix")
         if verify_prefix:
             disallowed.append("--verify-prefix")
+        if all_mods:
+            disallowed.append("--all-mods")
+        if prefix_only:
+            disallowed.append("--prefix-only")
         if getattr(a, "with_mods", None):
             disallowed.append("--with")
         if getattr(a, "space_age", False):
@@ -521,6 +502,18 @@ def cmd_mod_audit(a) -> int:
             disallowed.append("--setting")
         if disallowed:
             return _cli_err(f"mod audit static: unsupported option(s) for static mode: {', '.join(disallowed)}", json_out)
+    elif a.mode == "proto":
+        disallowed = []
+        if all_mods:
+            disallowed.append("--all-mods")
+        if prefix_only:
+            disallowed.append("--prefix-only")
+        if disallowed:
+            return _cli_err(f"mod audit proto: unsupported option(s) for proto mode: {', '.join(disallowed)}", json_out)
+    elif a.mode == "engine":
+        if verify_prefix:
+            return _cli_err("mod audit engine: --verify-prefix is only supported for proto mode", json_out)
+
     if prefix is not None and not prefix:
         return _cli_err("mod audit: --prefix must not be empty", json_out)
     if verify_prefix and prefix is None:
@@ -533,7 +526,8 @@ def cmd_mod_audit(a) -> int:
     if overrides is None:
         return 2
     main_name = next(iter(mods))
-    extra_dirs = [d for k, d in mods.items() if k != main_name]
+    with_mods_map = {k: v for k, v in mods.items() if k != main_name}
+    extra_dirs = list(with_mods_map.values())
 
     findings: list[audit.Finding] = []
     if a.mode == "static":
@@ -543,8 +537,13 @@ def cmd_mod_audit(a) -> int:
             return _cli_err(f"mod audit: {exc}", json_out)
     elif a.mode == "proto":
         need_baseline = (prefix is None) or verify_prefix
-        load, baseline_dump, baseline_error = _load_audit_dumps(
-            mods, main_name, overrides, a.factorio, _disabled(a), need_baseline=need_baseline,
+        load, baseline_dump, baseline_error = audit.load_audit_dumps(
+            mods,
+            main_name,
+            overrides=overrides,
+            factorio=a.factorio,
+            disabled=_disabled(a),
+            need_baseline=need_baseline,
         )
         if not load.ok:
             if json_out:
@@ -560,6 +559,17 @@ def cmd_mod_audit(a) -> int:
             has_with_mods=bool(extra_dirs),
             baseline_error=baseline_error,
             extra_mod_dirs=extra_dirs,
+        )
+    elif a.mode == "engine":
+        findings = audit.audit_engine(
+            mods[main_name],
+            prefix=prefix,
+            with_mods=with_mods_map,
+            overrides=overrides,
+            factorio=a.factorio,
+            disabled=_disabled(a),
+            all_mods=all_mods,
+            prefix_only_unused=prefix_only,
         )
 
     errors = sum(f.severity == "ERROR" for f in findings)
@@ -1256,12 +1266,16 @@ def _add_mod_parsers(sub) -> None:
     p = msub.add_parser("agents", help="print the AGENTS.md block that tells your agent how to use the engine")
     p.set_defaults(fn=cmd_mod_agents)
 
-    p = msub.add_parser("audit", help="audit runtime Lua, changelogs, and resolved prototypes")
+    p = msub.add_parser("audit", help="audit runtime Lua, changelogs, resolved prototypes, and engine diagnostics")
     common_args(p)
-    p.add_argument("mode", choices=["static", "proto"])
+    p.add_argument("mode", choices=["static", "proto", "engine"])
     p.add_argument("--prefix", help="prototype name prefix to audit (fast 1-dump path; omit for baseline-diff ownership)")
     p.add_argument("--verify-prefix", action="store_true",
-                   help="with --prefix, also diff against baseline to flag unprefixed additions")
+                   help="with --prefix in proto mode, also diff against baseline to flag unprefixed additions")
+    p.add_argument("--all-mods", action="store_true",
+                   help="engine mode: include vanilla/dependency tile, mipmap, and locale warnings")
+    p.add_argument("--prefix-only", action="store_true",
+                   help="engine mode: only report unused prototype properties matching --prefix / owned prototypes")
     p.add_argument("--strict", action="store_true", help="treat warnings as errors")
     p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_mod_audit)
