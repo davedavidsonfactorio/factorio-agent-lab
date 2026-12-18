@@ -11,7 +11,7 @@ permissions:
 
 env:
   # Pinned so upstream patch days never break unrelated PRs. Bump in one place.
-  FACTORIO_VERSION: "2.1.25"
+  FACTORIO_VERSION: "2.1.28"
 
 jobs:
   lint:
@@ -80,10 +80,23 @@ jobs:
         with:
           mod-path: examples/hello-mod
           factorio-version: ${{ env.FACTORIO_VERSION }}
+          check-strict: "true"
+          check-locale: "true"
+          # NOTE: audit-strict awaits decoupling tests/test_audit.py::test_engine_audit_all_default_mode_hello_mod
+          # from examples/hello-mod's missing-config-changed warning (strict mode is exercised below on proto).
+          audit: "all"
           added-later: "true"
           budget-ms: "1.0"
-      - name: Full mod audit on examples/hello-mod
-        run: python3 workbench/lab.py mod audit examples/hello-mod all
+      - name: Strict audit input smoke check (examples/hello-mod via composite action)
+        uses: ./
+        with:
+          mod-path: examples/hello-mod
+          factorio-version: ${{ env.FACTORIO_VERSION }}
+          check: "false"
+          test: "false"
+          audit: "proto"
+          audit-strict: "true"
+          summary: "false"
       - name: Previews in the run summary
         if: always()
         env:

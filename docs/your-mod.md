@@ -72,8 +72,8 @@ for s in ~/factorio-agent-lab/skills/*/; do ln -s "$s" ~/.claude/skills/; done
 5. Art, optional: `lab mod render my-mod art/thing.py --footprint 2x2 --quick --emit-lua`, look at
    `my-mod/lab-preview/contact.png`, paste the printed Lua. See `skills/blender-sprites`.
 
-When you zip the mod for the portal, leave out `lab-tests/`, `lab-preview/` and `art/`: Factorio ignores them,
-but they make the download bigger.
+When you zip the mod for the portal, run `lab mod audit my-mod package` to validate release metadata and
+build a clean `<name>_<version>.zip` automatically without `lab-tests/`, `lab-preview/`, `art/`, or dotfiles.
 
 ## Options you will want
 
@@ -81,7 +81,7 @@ but they make the download bigger.
   prototype (`lab mod inspect my-mod container/my-chest`) to dump its resolved `data.raw` fields after
   `data-final-fixes`, or `--diff wooden-chest` / `--diff vanilla` for a field-level diff (`--filter PAT`,
   `--json`).
-- **Mod settings (`--settings FILE`, `--setting KEY=VALUE`)**: works on `check`, `inspect`, `test`, and `bench`.
+- **Mod settings (`--settings FILE`, `--setting KEY=VALUE`)**: works on `check`, `audit` (`proto`/`engine`/`live`/`all`), `inspect`, `test`, and `bench`.
   Overrides setting defaults via a throwaway `agent-lab-settings` mod (`settings-final-fixes.lua`), so startup,
   runtime-global and runtime-per-user settings are all tested with Factorio's own validation on fresh maps and
   `--added-later` runs. On an existing `--save`, `startup` overrides apply as usual; Factorio only allows the
@@ -108,7 +108,7 @@ but they make the download bigger.
 - **Mapgen previews (`lab mod preview my-mod`)**: renders a headless PNG via `--generate-map-preview` (`--out`,
   `--size`, `--offset X,Y`, `--planet`, `--seed`, `--map-gen-settings`) and parses `--quantities PROTO,...`
   resource/entity counts and richness.
-- **Machine-readable output (`--json`)**: supported on `lab doctor`, `lab mod check`, `lab mod inspect`,
+- **Machine-readable output (`--json`)**: supported on `lab doctor`, `lab mod check`, `lab mod audit`, `lab mod inspect`,
   `lab mod test`, `lab mod bench`, and `lab mod preview` for automated agent loops and workflows.
 - `--with ../other-mod`: enable another mod alongside (a dependency, or a companion test mod); repeatable.
 - `--space-age`: load the DLC mods too. Local only: the free headless server CI uses is base game only.
@@ -131,7 +131,7 @@ Large mods with Python-level assertions can import `workbench.test_runner` and `
 
 ## In CI (GitHub Actions)
 
-Use the composite action at the root of this repo (caches the free Linux headless server, base game only):
+Use the composite action at the root of this repo (caches the free Linux headless server, base game only; default Factorio `2.1.28`):
 
 ```yaml
 jobs:
@@ -142,13 +142,24 @@ jobs:
       - uses: davedavidsonfactorio/factorio-agent-lab@main
         with:
           mod-path: .
+          check-strict: "true"
+          check-locale: "true"
+          audit: "all"
+          audit-strict: "true"
           added-later: "true"
           budget-ms: "1.0"
 ```
 
-Pin to a commit SHA or release tag when you want reproducible CI. Inputs: `mod-path`, `with-mods`,
-`factorio-version`, `check`, `test`, `added-later`, `bench`, `ticks`, `only`, `settings`, `budget-ms`,
-`bench-ticks`, `bench-runs`, `summary`.
+Pin to a commit SHA or release tag when you want reproducible CI. When `summary: "true"` (the default), the action
+appends markdown tables for `lab mod audit` (mode, error/warning/info counts, and findings), `lab mod test`, and
+`lab mod bench` to `$GITHUB_STEP_SUMMARY`.
+
+Action inputs:
+
+- Core: `mod-path` (default `.`), `with-mods`, `factorio-version` (default `2.1.28`), `settings`, `summary` (default `true`).
+- Check: `check` (default `true`), `check-strict` (`--strict`), `check-locale` (`--locale`), `check-prefix` (`--prefix`, requires `check-locale: "true"`).
+- Audit: `audit` (default `""`; `"false"` skips, `"true"` runs `"all"`, or one of `all|static|proto|engine|live|package`), `audit-strict` (`--strict`), `audit-prefix` (`--prefix`), `audit-verify-prefix` (`--verify-prefix`, requires `audit-prefix` in `proto`/`all` mode), `audit-ticks` (`--ticks` for `live`/`all` mode).
+- Test & bench: `test` (default `true`), `added-later`, `ticks`, `only`, `bench` (auto-enabled when `budget-ms` is set), `budget-ms`, `bench-ticks` (default `600`), `bench-runs` (default `3`).
 
 ## What it does not do yet
 

@@ -7,7 +7,7 @@ showcase and proving ground. Humans and agents both read this file. Keep it shor
 Three kinds of work happen here; pick the one you are doing:
 
 - **Building someone's own mod with the engine**: that mod's repo is the place, not this one. Follow
-  [docs/your-mod.md](docs/your-mod.md): `lab mod check|test|bench <dir>`.
+  [docs/your-mod.md](docs/your-mod.md): `lab mod check|audit|inspect|test|bench|preview <dir>`.
 - **Adding a sandbox scenario**: the loop below.
 - **Changing the engine**: read [ARCHITECTURE.md](ARCHITECTURE.md); run `python3 -m pytest -q` and
   `lab test --all`; keep `examples/hello-mod` passing.
@@ -57,7 +57,7 @@ python3 workbench/lab.py api search finish_test
 ```
 
 Skills: `skills/factorio-2-1-api` (API traps), `skills/headless-testing` (writing tests, reading failures),
-`skills/blender-sprites` (camera, lighting, packing).
+`skills/mod-audit` (best-practices audit and Mod Portal packaging), `skills/blender-sprites` (camera, lighting, packing).
 
 ## Done means
 
@@ -68,7 +68,7 @@ be green before a maintainer reviews it.
 
 ## Repo map
 
-- `workbench/`: the engine. `lab.py` CLI, `test_runner.py`, `validator.py`, `own_mod.py`, `api.py`, `art/`,
+- `workbench/`: the engine. `lab.py` CLI, `test_runner.py`, `validator.py`, `audit.py`, `own_mod.py`, `api.py`, `art/`,
   `harness/` (the in-game test kit, its own mod). Details in ARCHITECTURE.md.
 - `bin/lab`: runs `workbench/lab.py` from anywhere.
 - `examples/hello-mod/`: the smallest mod built on the engine.
