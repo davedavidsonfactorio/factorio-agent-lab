@@ -1229,18 +1229,29 @@ def test_parse_live_log_unit():
     import test_runner
 
     body = (
-        '   1.100 Script @__agent-lab-audit-probe__/control.lua:80: LAB-AUDIT SUMMARY gui_roots=top.my-hud gui_nodes=3 translations=2/2 missing=1 tick=140\n'
+        '   1.050 Script @__other-mod__/control.lua:12: LAB-AUDIT MISSING-LOCALE {"item-name.spoofed"}\n'
+        '   1.051 Script @__other-mod__/control.lua:13: LAB-AUDIT FAIL spoofed_fail\n'
+        '   1.100 Script @__agent-lab-audit-probe__/control.lua:80: LAB-AUDIT SUMMARY gui_before=top.my-hud(2) gui_after=top.my-hud-v2(3) translations=2/2 missing=1 tick=140\n'
         '   1.101 Script @__agent-lab-audit-probe__/control.lua:84: LAB-AUDIT MISSING-LOCALE {"item-name.demo-missing"}\n'
         '   1.102 Test failed at tick 140\n'
     )
     log_text = body + test_runner.STDOUT_MARK + body
     findings = audit.parse_live_probe_log(1, log_text, "demo")
+    # Spoofed lines from other mods are ignored
     untrans = [f for f in findings if f.rule == "live-untranslated"]
     assert len(untrans) == 1 and "demo-missing" in untrans[0].message
     summaries = [f for f in findings if f.rule == "live-player-gui" and f.severity == "INFO"]
-    assert len(summaries) == 1 and "gui_nodes=3" in summaries[0].message
-    # Do not add spurious generic crash error when summary + missing-locale explain the non-zero exit
+    # Failed run reports neutral snapshot, not PASS
+    assert len(summaries) == 1 and "snapshot" in summaries[0].message and "PASS" not in summaries[0].message
     assert not any(f.rule == "live-player-gui" and f.severity == "ERROR" for f in findings)
+
+    # Spoofed summary from another mod cannot satisfy summary requirement
+    spoof_only = (
+        '   1.000 Script @__other-mod__/control.lua:5: LAB-AUDIT SUMMARY gui_before=(0) gui_after=(0) translations=0/0 missing=0 tick=10\n'
+        '   1.001 Test passed at tick 10\n'
+    )
+    spoof_findings = audit.parse_live_probe_log(0, spoof_only, "demo")
+    assert any(f.rule == "live-player-gui" and f.severity == "ERROR" for f in spoof_findings)
 
     # Non-zero exit without summary reports live-player-gui ERROR
     crash = audit.parse_live_probe_log(1, "Error while running event on_tick: boom", "demo")
@@ -1267,7 +1278,7 @@ def test_cli_live_flag_validation(tmp_path, capsys):
 
 @pytest.mark.engine
 def test_engine_live_audit_hello_mod_and_gui_fixture(tmp_path, capsys):
-    """Real Factorio 2.1 live audit: Freeplay create, --benchmark-consistency, GUI walk, and live translation probe."""
+    """Real Factorio 2.1 live audit: Freeplay create, --benchmark-consistency, 6-root GUI walk, config_changed, and translations."""
     import common
 
     # 1. examples/hello-mod passes live audit cleanly
@@ -1279,7 +1290,8 @@ def test_engine_live_audit_hello_mod_and_gui_fixture(tmp_path, capsys):
     assert "live-benchmark" in rules_hello
     assert "live-player-gui" in rules_hello
 
-    # 2. Synthetic mod with a real player GUI + one untranslated item
+    # 2. Synthetic mod: records on_configuration_changed in storage -> exposes under p.gui.goal,
+    # creates top.alf-hud on player join, swaps to top.alf-hud-v2 on tick refresh, + one untranslated item
     mod_dir = _mk_mod(tmp_path / "live_mod", {
         "info.json": json.dumps({
             "name": "audit-live-fixture",
@@ -1297,21 +1309,30 @@ bad_item.name = "alf-missing-loc"
 data:extend({ok_item, bad_item})
 """,
         "control.lua": """
-local function ensure_gui(p)
+script.on_init(function()
+  storage.saw_cfg = false
+end)
+script.on_configuration_changed(function()
+  storage.saw_cfg = true
+end)
+script.on_event(defines.events.on_player_created, function(ev)
+  local p = game.get_player(ev.player_index)
+  if not p then return end
   if not p.gui.top["alf-hud"] then
     local frame = p.gui.top.add{type = "frame", name = "alf-hud", caption = "HUD"}
     frame.add{type = "label", name = "alf-lbl", caption = "OK"}
   end
-end
-script.on_init(function()
-  for _, p in pairs(game.players) do ensure_gui(p) end
+  if storage.saw_cfg and not p.gui.goal["alf-cfg-seen"] then
+    p.gui.goal.add{type = "label", name = "alf-cfg-seen", caption = "CFG"}
+  end
 end)
-script.on_configuration_changed(function()
-  for _, p in pairs(game.players) do ensure_gui(p) end
-end)
-script.on_event(defines.events.on_player_created, function(ev)
-  local p = game.get_player(ev.player_index)
-  if p then ensure_gui(p) end
+script.on_nth_tick(10, function()
+  for _, p in pairs(game.players) do
+    if p.gui.top["alf-hud"] and p.gui.top["alf-hud"].valid then
+      p.gui.top["alf-hud"].destroy()
+      p.gui.top.add{type = "frame", name = "alf-hud-v2", caption = "HUD v2"}
+    end
+  end
 end)
 """,
         "locale/en/locale.cfg": "[item-name]\nalf-good=ALF Good\n",
@@ -1323,7 +1344,12 @@ end)
     untrans = [f for f in out["findings"] if f["rule"] == "live-untranslated"]
     assert len(untrans) == 1 and "alf-missing-loc" in untrans[0]["message"]
     gui_info = [f for f in out["findings"] if f["rule"] == "live-player-gui" and f["severity"] == "INFO"]
-    assert gui_info and "top.alf-hud" in gui_info[0]["message"] and "translations=2/2" in gui_info[0]["message"]
+    assert gui_info
+    msg = gui_info[0]["message"]
+    assert "snapshot" in msg and "PASS" not in msg
+    assert "top.alf-hud" in msg and "top.alf-hud-v2" in msg
+    assert "goal.alf-cfg-seen" in msg
+    assert "translations=2/2" in msg
 
     # Add the missing locale key and re-run without --prefix (baseline-diff ownership) -> passes cleanly!
     (mod_dir / "locale" / "en" / "locale.cfg").write_text(
@@ -1335,4 +1361,5 @@ end)
     assert rc_ok == 0, out_ok
     assert out_ok["errors"] == 0
     gui_ok = [f for f in out_ok["findings"] if f["rule"] == "live-player-gui" and f["severity"] == "INFO"]
-    assert gui_ok and "translations=2/2" in gui_ok[0]["message"] and "missing=0" in gui_ok[0]["message"]
+    assert gui_ok and "PASS" in gui_ok[0]["message"] and "goal.alf-cfg-seen" in gui_ok[0]["message"]
+    assert "translations=2/2" in gui_ok[0]["message"] and "missing=0" in gui_ok[0]["message"]

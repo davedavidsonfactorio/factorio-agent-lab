@@ -2185,22 +2185,44 @@ def audit_engine(
 # ---------------------------------------------------------------------------
 
 _PROBE_CONTROL_LUA_BODY = r"""
+local GUI_ROOTS = {"top", "left", "center", "goal", "screen", "relative"}
 local pending_translations = {}
 local missing_translations = {}
 local total_requested = 0
 local received = 0
 local started = false
 local start_tick = 0
-local gui_nodes = 0
-local gui_roots = {}
+local init_roots = {}
+local init_nodes = 0
 
 local function walk_gui(el)
-  if not el or not el.valid then return false end
-  gui_nodes = gui_nodes + 1
+  if not el or not el.valid then return false, 0 end
+  local count = 1
   for _, ch in ipairs(el.children) do
-    if not walk_gui(ch) then return false end
+    local ok, sub = walk_gui(ch)
+    if not ok then return false, 0 end
+    count = count + sub
   end
-  return true
+  return true, count
+end
+
+local function scan_gui(p)
+  local roots = {}
+  local nodes = 0
+  for _, root_name in ipairs(GUI_ROOTS) do
+    local root = p.gui[root_name]
+    if root and root.valid then
+      for _, ch in ipairs(root.children) do
+        roots[#roots + 1] = root_name .. "." .. (ch.name ~= "" and ch.name or ch.type)
+        local ok, sub = walk_gui(ch)
+        if not ok then
+          return false, root_name, roots, nodes
+        end
+        nodes = nodes + sub
+      end
+    end
+  end
+  return true, nil, roots, nodes
 end
 
 local function owns_proto(cat, name)
@@ -2236,17 +2258,14 @@ script.on_event(defines.events.on_tick, function()
     end
     started = true
     start_tick = game.tick
-    for _, root_name in ipairs({"left", "top", "center", "screen", "relative"}) do
-      local root = p.gui[root_name]
-      for _, ch in ipairs(root.children) do
-        gui_roots[#gui_roots + 1] = root_name .. "." .. (ch.name ~= "" and ch.name or ch.type)
-        if not walk_gui(ch) then
-          log("LAB-AUDIT FAIL invalid_gui_element " .. root_name)
-          script.finish_test(false)
-          return
-        end
-      end
+    local ok, bad_root, roots, nodes = scan_gui(p)
+    if not ok then
+      log("LAB-AUDIT FAIL invalid_gui_element " .. tostring(bad_root))
+      script.finish_test(false)
+      return
     end
+    init_roots = roots
+    init_nodes = nodes
     local reqs = {}
     for _, cat in ipairs({"item", "fluid", "entity", "recipe", "technology", "tile"}) do
       for name, proto in pairs(prototypes[cat]) do
@@ -2267,20 +2286,18 @@ script.on_event(defines.events.on_tick, function()
 
   local elapsed = game.tick - start_tick
   if elapsed >= TICKS_TARGET and (received >= total_requested or elapsed >= TICKS_TARGET + 60) then
-    gui_nodes = 0
-    for _, root_name in ipairs({"left", "top", "center", "screen", "relative"}) do
-      for _, ch in ipairs(p.gui[root_name].children) do
-        if not walk_gui(ch) then
-          log("LAB-AUDIT FAIL invalid_gui_after_ticks " .. root_name)
-          script.finish_test(false)
-          return
-        end
-      end
+    local ok, bad_root, final_roots, final_nodes = scan_gui(p)
+    if not ok then
+      log("LAB-AUDIT FAIL invalid_gui_after_ticks " .. tostring(bad_root))
+      script.finish_test(false)
+      return
     end
     game.check_consistency()
     log(string.format(
-      "LAB-AUDIT SUMMARY gui_roots=%s gui_nodes=%d translations=%d/%d missing=%d tick=%d",
-      table.concat(gui_roots, ","), gui_nodes, received, total_requested, #missing_translations, game.tick
+      "LAB-AUDIT SUMMARY gui_before=%s(%d) gui_after=%s(%d) translations=%d/%d missing=%d tick=%d",
+      table.concat(init_roots, ","), init_nodes,
+      table.concat(final_roots, ","), final_nodes,
+      received, total_requested, #missing_translations, game.tick
     ))
     if received < total_requested then
       log(string.format("LAB-AUDIT FAIL incomplete_translations %d/%d", received, total_requested))
@@ -2292,6 +2309,13 @@ script.on_event(defines.events.on_tick, function()
   end
 end)
 """
+
+
+_PROBE_LOG_RE = re.compile(
+    r"^\s*\d+\.\d+\s+Script @__"
+    + re.escape(common.AUDIT_PROBE_MOD_NAME)
+    + r"__/control\.lua:\d+:\s+LAB-AUDIT\s+(SUMMARY|FAIL|MISSING-LOCALE)\s+(.*)$"
+)
 
 
 def _owned_sets_for_probe(ownership: PrototypeOwnership | None) -> dict[str, dict[str, bool]] | None:
@@ -2313,30 +2337,36 @@ def _owned_sets_for_probe(ownership: PrototypeOwnership | None) -> dict[str, dic
 
 
 def parse_live_probe_log(rc: int, log_text: str, mod_name: str) -> list[Finding]:
-    """Parse log output from the ephemeral `agent-lab-audit-probe` `--test-save` run."""
+    """Parse log output emitted by the ephemeral `agent-lab-audit-probe` `--test-save` run."""
     findings: list[Finding] = []
     if rc == -1 and "TIMEOUT after" in log_text:
         tail = "\n".join(log_text.splitlines()[-20:])
         return [Finding("ERROR", "live-timeout", mod_name, f"Factorio live probe timed out:\n{tail}")]
 
     log_only = test_runner._logfile_part(log_text)
-    saw_summary = False
+    summary_text: str | None = None
     has_reported_error = False
     for line in log_only.splitlines():
-        if "LAB-AUDIT MISSING-LOCALE " in line:
-            key = line.split("LAB-AUDIT MISSING-LOCALE ", 1)[1].strip()
-            findings.append(Finding("ERROR", "live-untranslated", mod_name, f"runtime translation missing for {key}"))
+        m = _PROBE_LOG_RE.match(line)
+        if not m:
+            continue
+        kind, payload = m.group(1), m.group(2).strip()
+        if kind == "MISSING-LOCALE":
+            findings.append(Finding("ERROR", "live-untranslated", mod_name, f"runtime translation missing for {payload}"))
             has_reported_error = True
-        elif "LAB-AUDIT FAIL " in line:
-            reason = line.split("LAB-AUDIT FAIL ", 1)[1].strip()
-            findings.append(Finding("ERROR", "live-player-gui", mod_name, reason))
+        elif kind == "FAIL":
+            findings.append(Finding("ERROR", "live-player-gui", mod_name, payload))
             has_reported_error = True
-        elif "LAB-AUDIT SUMMARY " in line:
-            saw_summary = True
-            summary = line.split("LAB-AUDIT SUMMARY ", 1)[1].strip()
-            findings.append(Finding("INFO", "live-player-gui", mod_name, f"player+GUI+config_changed PASS ({summary})"))
+        elif kind == "SUMMARY":
+            summary_text = payload
 
+    saw_summary = summary_text is not None
     passed_line = test_runner._PASSED.search(log_only) is not None
+    run_passed = rc == 0 and passed_line and saw_summary and not has_reported_error
+    if saw_summary:
+        label = "player+GUI+config_changed PASS" if run_passed else "player+GUI+config_changed snapshot"
+        findings.insert(0, Finding("INFO", "live-player-gui", mod_name, f"{label} ({summary_text})"))
+
     if not saw_summary or (rc == 0 and not passed_line) or (rc != 0 and not has_reported_error):
         err_lines = [ln for ln in log_only.splitlines() if "Error" in ln or "LAB-AUDIT" in ln][-15:]
         detail = "\n".join(err_lines) if err_lines else log_only[-1200:]
