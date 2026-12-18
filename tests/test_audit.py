@@ -1763,19 +1763,28 @@ def test_package_mod_invalid_info_and_cli_flag_guards(tmp_path, capsys):
 
 
 @pytest.mark.engine
-def test_engine_audit_all_default_mode_hello_mod(capsys):
-    """Real Factorio 2.1: `lab mod audit examples/hello-mod` defaults to `all` and passes all 4 passes."""
+def test_engine_audit_all_default_mode_hello_mod(capsys, monkeypatch):
+    """Real Factorio 2.1: `lab mod audit examples/hello-mod` defaults to `all` and passes all 4 passes strictly."""
     import common
 
+    static_calls = []
+    orig_static = audit.audit_static
+
+    def _track_static(*args, **kwargs):
+        static_calls.append(args)
+        return orig_static(*args, **kwargs)
+
+    monkeypatch.setattr(audit, "audit_static", _track_static)
     hello_dir = os.path.join(common.ROOT, "examples", "hello-mod")
-    rc = lab.main(["mod", "audit", hello_dir, "--ticks", "20", "--json"])
+    rc = lab.main(["mod", "audit", hello_dir, "--strict", "--ticks", "20", "--json"])
     out = json.loads(capsys.readouterr().out)
     assert rc == 0, out
     assert out["mode"] == "all"
     assert out["errors"] == 0
+    assert out["warnings"] == 0
+    assert len(static_calls) == 1
     rules = {f["rule"] for f in out["findings"]}
-    # Static ran (missing-config-changed on hello-mod) + live ran (live-benchmark, live-player-gui)
-    assert "missing-config-changed" in rules
+    # Static ran (tracked above) + live ran (live-benchmark, live-player-gui)
     assert "live-benchmark" in rules
     assert "live-player-gui" in rules
 

@@ -42,7 +42,9 @@ Prototype locale goes in `locale/<lang>/prototypes.cfg`; scenario strings in any
 
 Start with [ARCHITECTURE.md](ARCHITECTURE.md). Engine PRs are separate from scenario PRs. Run
 `python3 -m pytest -q` (engine tests need Factorio) and `lua5.2 tests/lua/test_guard.lua`. Changes to
-`workbench/`, `sandbox/mod/`, `examples/` or `bin/` re-test every scenario and the example mod in CI.
+`workbench/`, `sandbox/mod/`, `examples/`, `bin/`, `.github/workflows/`, `tests/`, or `action.yml` re-test
+every scenario and run the composite action (check, audit, test, migration smoke check, UPS budget) on
+`examples/hello-mod` in CI.
 
 Rules of thumb:
 
@@ -54,11 +56,11 @@ Rules of thumb:
 
 Good first changes (comment on or open an issue before you start, so two people do not build the same one):
 
-- `lab mod preview <dir>`: wrap `--generate-map-preview` and `--report-quantities` so mapgen/planet mods can inspect generated maps headlessly.
-- `lab mod check --locale`: use `--dump-prototype-locale` to warn when a mod's entities, items or recipes have missing locale strings.
-- `lab mod bench --verbose`: parse `--benchmark-verbose` timings (scriptUpdate vs entityUpdate) so agents see where UPS went when a budget fails.
-- `pyproject.toml` / `pipx install` packaging while keeping `skills/` discoverable for agents.
+- `pyproject.toml` / `pipx install` packaging while keeping `skills/` and `workbench/harness/` discoverable for agents and preserving `bin/lab` checkouts.
+- Modularize `workbench/audit.py` into a subpackage (`static`, `proto`, `engine`, `live`, `package`) while keeping the `ENGINE_API_VERSION = 3` public surface intact.
+- Expand `lab mod audit` edge-case coverage from real-world Factorio 2.1 mods (generic synthetic tests for every new rule or false-positive fix).
 - Windows: run the test suite there and fix what breaks (symlinks fall back to copies; paths untested).
+- Art pipeline validation: headless sprite/icon hygiene checks and multi-layer packing helpers in `workbench/art/`.
 
 ### The sandbox host mod
 
