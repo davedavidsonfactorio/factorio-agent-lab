@@ -837,6 +837,22 @@ class PrototypeOwnership:
         return sum(len(v) for v in self.modified.values())
 
 
+_IDENTIFIER_PROTO_TYPES = frozenset({
+    "collision-layer",
+    "noise-expression",
+    "noise-function",
+})
+
+
+def _matches_prefix(ptype: str, name: str, prefix: str) -> bool:
+    """Return True if `name` matches `prefix`, accepting underscore form for identifier-style prototype types."""
+    if name.startswith(prefix):
+        return True
+    if ptype in _IDENTIFIER_PROTO_TYPES and "-" in prefix:
+        return name.startswith(prefix.replace("-", "_"))
+    return False
+
+
 def resolve_prototype_ownership(
     dump: dict,
     *,
@@ -885,7 +901,7 @@ def resolve_prototype_ownership(
         for ptype, bucket in dump.items():
             if not isinstance(bucket, dict):
                 continue
-            matched = {name for name in bucket if isinstance(name, str) and name.startswith(prefix)}
+            matched = {name for name in bucket if isinstance(name, str) and _matches_prefix(ptype, name, prefix)}
             if matched:
                 added[ptype] = matched
         return PrototypeOwnership(mode="prefix", added=added, prefix=prefix)
@@ -1062,12 +1078,16 @@ def _machine_fluid_boxes_match(
     return True
 
 
-def _tech_reachability(all_techs: dict[str, dict]) -> tuple[set[str], dict[str, str]]:
+def _tech_reachability(
+    all_techs: dict[str, dict],
+    *,
+    allow_script_disabled: bool = False,
+) -> tuple[set[str], dict[str, str]]:
     """Return (reachable_techs, blocked_reasons) across all technologies using iterative post-order DFS.
 
     `blocked_reasons` maps unreachable tech names to the blocking cause when blocked by
-    `enabled = false` or a hidden/disabled prerequisite (dangling/cyclic prereqs are reported
-    separately as ERRORs).
+    a hidden prerequisite or (when `allow_script_disabled` is False) `enabled = false`
+    (dangling/cyclic prereqs are reported separately as ERRORs).
     """
     state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
     reachable: dict[str, bool] = {}
@@ -1087,7 +1107,7 @@ def _tech_reachability(all_techs: dict[str, dict]) -> tuple[set[str], dict[str, 
                     state[tname] = 2
                     reachable[tname] = False
                     continue
-                if tp.get("enabled") is False:
+                if tp.get("enabled") is False and not allow_script_disabled:
                     blocked[tname] = "technology has enabled=false"
                     state[tname] = 2
                     reachable[tname] = False
@@ -1111,7 +1131,7 @@ def _tech_reachability(all_techs: dict[str, dict]) -> tuple[set[str], dict[str, 
                     if pre_proto.get("hidden"):
                         blocked.setdefault(tname, f"depends on hidden technology '{pre}'")
                         ok = False
-                    elif pre_proto.get("enabled") is False:
+                    elif pre_proto.get("enabled") is False and not allow_script_disabled:
                         blocked.setdefault(tname, f"depends on disabled technology '{pre}'")
                         ok = False
                     elif not reachable.get(pre, False):
@@ -1201,7 +1221,7 @@ def audit_prototypes(
         inferred = ownership.mode == "inferred"
         for ptype in sorted(ownership.added):
             for name in sorted(ownership.added[ptype]):
-                if not name.startswith(prefix):
+                if not _matches_prefix(ptype, name, prefix):
                     findings.append(
                         Finding(
                             "INFO" if inferred else "WARN",
@@ -1228,9 +1248,9 @@ def audit_prototypes(
         effective_ownership = PrototypeOwnership(
             mode="prefix",
             added={
-                ptype: {n for n in names if n.startswith(prefix)}
+                ptype: {n for n in names if _matches_prefix(ptype, n, prefix)}
                 for ptype, names in ownership.added.items()
-                if any(n.startswith(prefix) for n in names)
+                if any(_matches_prefix(ptype, n, prefix) for n in names)
             },
             modified=ownership.modified,
             removed=ownership.removed,
@@ -1322,14 +1342,18 @@ def audit_prototypes(
                 crafters_by_cat.setdefault(cat, []).append((ename, eproto))
 
     all_recipe_unlockers: dict[str, list[str]] = {}
+    visible_recipe_unlockers: dict[str, list[str]] = {}
     for tname, tp in sorted(all_techs.items()):
         for eff in tp.get("effects") or []:
             if isinstance(eff, dict) and eff.get("type") == "unlock-recipe":
                 r = eff.get("recipe")
                 if isinstance(r, str):
                     all_recipe_unlockers.setdefault(r, []).append(tname)
+                    if not tp.get("hidden"):
+                        visible_recipe_unlockers.setdefault(r, []).append(tname)
 
-    reachable_techs, blocked_techs = _tech_reachability(all_techs)
+    has_control = bool(mod_dir and os.path.isfile(os.path.join(str(mod_dir), "control.lua")))
+    reachable_techs, blocked_techs = _tech_reachability(all_techs, allow_script_disabled=has_control)
 
     # 3. Recipes: crafters, fluid-box capacity, icons, reachability, spoilage, subgroups & UI order
     order_map: dict[tuple[str, str, str], list[str]] = {}
@@ -1689,7 +1713,7 @@ def audit_prototypes(
                 r = eff.get("recipe")
                 if r not in all_recipes:
                     findings.append(Finding("ERROR", "tech-dangling-unlock", f"tech/{tname}", f"unlocks missing recipe {r!r}"))
-                else:
+                elif not tp.get("hidden"):
                     owned_tech_unlockers.setdefault(r, []).append(tname)
 
         trig = tp.get("research_trigger")
@@ -1745,14 +1769,29 @@ def audit_prototypes(
                 color[cur_t] = 2
                 dfs_stack.pop()
 
-    # Duplicate recipe unlocks involving owned recipes or owned technologies
-    checked_unlock_recipes = set(owned_tech_unlockers) | {r for r in all_recipe_unlockers if effective_ownership.owns("recipe", r)}
+    # Duplicate recipe unlocks among non-hidden technologies (hidden vanilla techs disabled by total conversions are ignored)
+    checked_unlock_recipes = set(owned_tech_unlockers) | {r for r in visible_recipe_unlockers if effective_ownership.owns("recipe", r)}
     for rname in sorted(checked_unlock_recipes):
-        tlist = all_recipe_unlockers.get(rname, [])
+        tlist = visible_recipe_unlockers.get(rname, [])
         if len(tlist) > 1:
             findings.append(
                 Finding("WARN", "tech-duplicate-unlock", f"recipe/{rname}", f"unlocked by multiple technologies: {', '.join(tlist)}")
             )
+
+    script_gated_techs = [
+        t for t in owned_techs
+        if not all_techs[t].get("hidden") and all_techs[t].get("enabled") is False
+    ]
+    if has_control and script_gated_techs:
+        findings.append(
+            Finding(
+                "INFO",
+                "tech-script-gated",
+                mod_label,
+                f"{len(script_gated_techs)} owned technology/technologies start with enabled=false "
+                "(assumed enabled at runtime by control.lua)",
+            )
+        )
 
     if mod_name and (total_owned_entities or total_owned_items):
         findings.append(
@@ -1946,7 +1985,7 @@ def parse_engine_diagnostics(
             if len(parts) >= 3:
                 cat, name = parts[1], parts[2]
                 if prefix is not None:
-                    include = name.startswith(prefix)
+                    include = _matches_prefix(cat, name, prefix)
                 elif ownership is not None and ownership.mode != "uncertain":
                     include = ownership.owns(cat, name)
         if include:

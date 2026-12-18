@@ -611,6 +611,159 @@ def test_proto_audit_unprefixed_and_uncertain(tmp_path):
     assert "ownership-uncertain" in _rules(vp_fail, "WARN")
 
 
+def test_proto_audit_overhaul_hidden_unlockers_script_gated_techs_and_identifier_prefixes(tmp_path):
+    base = _base_dump()
+    base["technology"]["vanilla-tech"] = {
+        "name": "vanilla-tech",
+        "icon": "__base__/t.png",
+        "effects": [{"type": "unlock-recipe", "recipe": "vanilla-recipe"}],
+    }
+    base["recipe"]["vanilla-recipe"] = {
+        "name": "vanilla-recipe",
+        "category": "crafting",
+        "enabled": False,
+        "icon": "__base__/r.png",
+        "ingredients": [{"type": "item", "name": "iron-plate", "amount": 1}],
+        "results": [{"type": "item", "name": "iron-plate", "amount": 1}],
+    }
+
+    mod = json.loads(json.dumps(base))
+    # Total conversion hides vanilla tech and re-assigns vanilla recipe to an owned tech
+    mod["technology"]["vanilla-tech"]["hidden"] = True
+    mod["technology"]["vanilla-tech"]["enabled"] = False
+    mod["technology"]["demo-stage-1"] = {
+        "name": "demo-stage-1",
+        "icon": "__demo__/t1.png",
+        "enabled": True,
+        "effects": [{"type": "unlock-recipe", "recipe": "vanilla-recipe"}],
+    }
+    # Progressive script-gated tech (enabled=false, not hidden) unlocking an owned recipe
+    mod["technology"]["demo-stage-2"] = {
+        "name": "demo-stage-2",
+        "icon": "__demo__/t2.png",
+        "enabled": False,
+        "visible_when_disabled": False,
+        "prerequisites": ["demo-stage-1"],
+        "effects": [{"type": "unlock-recipe", "recipe": "demo-stage-2-recipe"}],
+    }
+    # Enabled tech depending on a disabled (script-gated) prerequisite
+    mod["technology"]["demo-stage-3"] = {
+        "name": "demo-stage-3",
+        "icon": "__demo__/t3.png",
+        "enabled": True,
+        "prerequisites": ["demo-stage-2"],
+    }
+    mod["recipe"]["demo-stage-2-recipe"] = {
+        "name": "demo-stage-2-recipe",
+        "category": "crafting",
+        "enabled": False,
+        "icon": "__demo__/r2.png",
+        "ingredients": [{"type": "item", "name": "iron-plate", "amount": 1}],
+        "results": [{"type": "item", "name": "iron-plate", "amount": 1}],
+    }
+    # Identifier-style prototypes using underscore variant of hyphenated prefix + one genuinely unprefixed layer
+    mod["collision-layer"] = {"demo_layer": {"name": "demo_layer"}, "bare_layer": {"name": "bare_layer"}}
+    mod["noise-expression"] = {"demo_noise": {"name": "demo_noise"}}
+    mod["noise-function"] = {"demo_fn": {"name": "demo_fn"}}
+    # Non-identifier prototype using underscore form must still be flagged as unprefixed
+    mod["item"]["demo_underscore_item"] = {"name": "demo_underscore_item", "icon": "__demo__/i.png"}
+
+    # 1. With control.lua: script-gated tech & hidden vanilla unlocker produce no false WARNs; identifier prefixes accepted
+    mod_scripted = _mk_mod(tmp_path / "scripted", {
+        "info.json": '{"name":"demo","version":"0.1.0","title":"Demo","author":"test","factorio_version":"2.1"}',
+        "control.lua": "-- runtime enables progressive techs\n",
+        "locale/en/locale.cfg": (
+            "[technology-name]\ndemo-stage-1=Stage 1\ndemo-stage-2=Stage 2\ndemo-stage-3=Stage 3\n"
+            "[recipe-name]\ndemo-stage-2-recipe=Stage 2 Recipe\n"
+            "[item-name]\ndemo_underscore_item=Underscore Item\n"
+        ),
+    })
+    findings = audit.audit_prototypes(mod, mod_scripted, prefix="demo-", baseline_dump=base)
+    assert "tech-duplicate-unlock" not in _rules(findings, "WARN")
+    assert "tech-unreachable" not in _rules(findings, "WARN")
+    assert "recipe-unreachable" not in _rules(findings, "WARN")
+    assert "tech-script-gated" in _rules(findings, "INFO")
+    unpref = sorted(f.subject for f in findings if f.rule == "unprefixed-prototype")
+    assert unpref == ["collision-layer/bare_layer", "item/demo_underscore_item"]
+
+    # 2. Even with control.lua, a script-gated tech depending on a hidden tech is still flagged unreachable
+    mod_bad_prereq = json.loads(json.dumps(mod))
+    mod_bad_prereq["technology"]["demo-stage-2"]["prerequisites"] = ["hidden-base-tech"]
+    bad_findings = audit.audit_prototypes(mod_bad_prereq, mod_scripted, prefix="demo-", baseline_dump=base)
+    assert "tech-unreachable" in _rules(bad_findings, "WARN")
+    assert "recipe-unreachable" in _rules(bad_findings, "WARN")
+
+    # 3. Without control.lua (data-only mod): enabled=false tech & its recipe ARE flagged unreachable
+    mod_data_only = _mk_mod(tmp_path / "data-only", {
+        "info.json": '{"name":"demo","version":"0.1.0","title":"Demo","author":"test","factorio_version":"2.1"}',
+        "locale/en/locale.cfg": (
+            "[technology-name]\ndemo-stage-1=Stage 1\ndemo-stage-2=Stage 2\ndemo-stage-3=Stage 3\n"
+            "[recipe-name]\ndemo-stage-2-recipe=Stage 2 Recipe\n"
+            "[item-name]\ndemo_underscore_item=Underscore Item\n"
+        ),
+    })
+    data_only_findings = audit.audit_prototypes(mod, mod_data_only, prefix="demo-", baseline_dump=base)
+    unreach_subjects = {f.subject for f in data_only_findings if f.rule == "tech-unreachable"}
+    assert {"tech/demo-stage-2", "tech/demo-stage-3"} <= unreach_subjects, unreach_subjects
+    assert "recipe-unreachable" in _rules(data_only_findings, "WARN")
+    assert "tech-script-gated" not in _rules(data_only_findings, "INFO")
+
+    # 4. Duplicate-unlock distinguishes `hidden` from `enabled`: a hidden+enabled tech is ignored,
+    # while a visible+disabled tech alongside a visible+enabled tech IS reported as a duplicate unlock.
+    mod_dup = json.loads(json.dumps(mod))
+    mod_dup["technology"]["hidden-enabled-tech"] = {
+        "name": "hidden-enabled-tech",
+        "icon": "__base__/t.png",
+        "hidden": True,
+        "enabled": True,
+        "effects": [{"type": "unlock-recipe", "recipe": "vanilla-recipe"}],
+    }
+    mod_dup["technology"]["demo-visible-disabled"] = {
+        "name": "demo-visible-disabled",
+        "icon": "__demo__/t3.png",
+        "hidden": False,
+        "enabled": False,
+        "effects": [{"type": "unlock-recipe", "recipe": "vanilla-recipe"}],
+    }
+    dup_findings = audit.audit_prototypes(mod_dup, mod_scripted, prefix="demo-", baseline_dump=base)
+    dup_warns = [f for f in dup_findings if f.rule == "tech-duplicate-unlock"]
+    assert len(dup_warns) == 1
+    assert dup_warns[0].subject == "recipe/vanilla-recipe"
+    assert "demo-stage-1" in dup_warns[0].message
+    assert "demo-visible-disabled" in dup_warns[0].message
+    assert "hidden-enabled-tech" not in dup_warns[0].message
+    assert "vanilla-tech" not in dup_warns[0].message
+
+    # 5. Prefix-only ownership resolution (no baseline) and parse_engine_diagnostics --prefix-only filtering
+    own_prefix = audit.resolve_prototype_ownership(mod, prefix="demo-")
+    assert own_prefix.owns("collision-layer", "demo_layer")
+    assert own_prefix.owns("noise-expression", "demo_noise")
+    assert own_prefix.owns("noise-function", "demo_fn")
+    assert not own_prefix.owns("collision-layer", "bare_layer")
+    assert not own_prefix.owns("item", "demo_underscore_item")
+
+    loc_dir = tmp_path / "empty-loc"
+    loc_dir.mkdir()
+    diag_log = "\n".join([
+        "   0.500 Warning PrototypeLoader.cpp:123: Value ROOT.collision-layer.demo_layer.extra was not used.",
+        "   0.501 Warning PrototypeLoader.cpp:123: Value ROOT.collision-layer.bare_layer.extra was not used.",
+        "   0.502 Warning PrototypeLoader.cpp:123: Value ROOT.noise-expression.demo_noise.extra was not used.",
+        "   0.503 Warning PrototypeLoader.cpp:123: Value ROOT.noise-function.demo_fn.extra was not used.",
+        "   0.504 Warning PrototypeLoader.cpp:123: Value ROOT.item.demo_underscore_item.extra was not used.",
+        "   0.505 Warning PrototypeLoader.cpp:123: Value ROOT.item.demo-ok.extra was not used.",
+    ])
+    diag_findings = audit.parse_engine_diagnostics(
+        diag_log, loc_dir, prefix="demo-", prefix_only_unused=True
+    )
+    unused_subjects = sorted(f.subject for f in diag_findings if f.rule == "unused-prototype-data")
+    assert unused_subjects == [
+        "ROOT.collision-layer.demo_layer.extra",
+        "ROOT.item.demo-ok.extra",
+        "ROOT.noise-expression.demo_noise.extra",
+        "ROOT.noise-function.demo_fn.extra",
+    ]
+
+
 def test_cli_proto_validation(tmp_path, capsys):
     mod = _mk_mod(tmp_path, {
         "info.json": '{"name":"sample","version":"0.1.0","title":"Sample","author":"test","factorio_version":"2.1"}',
