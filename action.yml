@@ -290,12 +290,12 @@ runs:
             if raw.strip():
                 print(raw.rstrip())
 
-        if isinstance(data, dict) and isinstance(data.get("findings"), list):
+        if isinstance(data, dict) and isinstance(data.get("ok"), bool) and isinstance(data.get("findings"), list):
             findings = data["findings"]
             errors = int(data.get("errors", 0))
             warnings = int(data.get("warnings", 0))
             infos = int(data.get("infos", 0))
-            ok = bool(data.get("ok")) and rc == 0
+            ok = (data["ok"] is True) and rc == 0
             for f in findings:
                 sev = f.get("severity", "")
                 rule = f.get("rule", "")
