@@ -33,6 +33,7 @@ lab mod preview my-mod --quantities iron-ore,copper-ore  # headless mapgen PNG +
   tests need with `remote.add_interface("<mod>", {...})` and read it with `remote.call`. `lab mod new` shows it.
 - `--with DIR` enables another mod alongside (a dependency, or a companion mod). `--space-age` loads the DLC
   mods; the free headless server in CI is base game only.
+- `lab mod preview` uses Factorio's `--generate-map-preview`, which evaluates data-stage `autoplace` only: `control.lua` `on_init` terrain/map edits are not executed (important for skyblock or scenario mods that stamp starting zones at runtime).
 - Each test runs for at most `--ticks` (default: `test.json` ticks or 3600) and stops at `t.done()`.
 
 ## Sandbox scenario (this repo's showcase)
@@ -85,7 +86,9 @@ end)
 
 - Deltas are relative to a run without your code on the same machine, alternating rounds, so machine noise
   mostly cancels; expect a few hundredths to tenths of a ms/tick of jitter (a negative delta just means
-  "free"). Each benchmark discards one warm-up run and takes the median.
+  "free"). Each benchmark discards one warm-up run and takes the median. `lab mod bench` displays `IQR`
+  alongside `delta` and warns when dispersion is high (> 50% of a positive `--budget-ms`, or > 0.10 ms otherwise)
+  so you can re-run on an idle machine.
 - `lab mod bench` creates the same fixed-seed fresh map with and without your mod (and without `--with`
   mods, so their cost counts in the delta). A mod that changes map
   generation is measured against the vanilla world. Nothing is built on it: if your cost only shows with a

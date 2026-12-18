@@ -1107,6 +1107,47 @@ def cmd_mod_test(a) -> int:
     return 1 if failed else 0
 
 
+BENCH_NOISY_IQR_DEFAULT_MS = 0.10
+BENCH_NOISY_IQR_BUDGET_RATIO = 0.5
+
+
+def _fmt_ms_pair(value: float, threshold: float) -> tuple[str, str]:
+    """Format two ms values at 3 decimals, widening precision if rounding makes them look equal."""
+    for places in (3, 4, 6):
+        vs, ts = f"{value:.{places}f}", f"{threshold:.{places}f}"
+        if vs != ts:
+            return vs, ts
+    return repr(value), repr(threshold)
+
+
+def _bench_noise_warning(iqr_ms: float | None, budget_ms: float | None) -> str | None:
+    """Return a noisy-host warning message when paired benchmark IQR is high relative to signal, else None.
+
+    Uses 50% of `budget_ms` when a positive budget is supplied, or `BENCH_NOISY_IQR_DEFAULT_MS` (0.10 ms) otherwise.
+    """
+    if iqr_ms is None:
+        return None
+    if budget_ms is not None and budget_ms > 0:
+        threshold = BENCH_NOISY_IQR_BUDGET_RATIO * budget_ms
+        if iqr_ms > threshold:
+            iqr_s, thr_s = _fmt_ms_pair(iqr_ms, threshold)
+            return (
+                f"high benchmark dispersion (IQR {iqr_s} ms > {thr_s} ms, "
+                f"50% of {budget_ms:g} ms budget): host CPU load or hybrid P-core/E-core scheduling "
+                f"may skew paired timings; consider re-running on an idle machine"
+            )
+        return None
+    threshold = BENCH_NOISY_IQR_DEFAULT_MS
+    if iqr_ms > threshold:
+        iqr_s, thr_s = _fmt_ms_pair(iqr_ms, threshold)
+        return (
+            f"high benchmark dispersion (IQR {iqr_s} ms > {thr_s} ms): "
+            f"host CPU load or hybrid P-core/E-core scheduling may skew paired timings; "
+            f"consider re-running on an idle machine"
+        )
+    return None
+
+
 def cmd_mod_bench(a) -> int:
     import test_runner
 
@@ -1170,6 +1211,7 @@ def cmd_mod_bench(a) -> int:
         test_runner.top_subsystem_deltas(diag_subsystems, limit=8, positive_only=over and not verbose)
         if diag_subsystems else []
     )
+    noise_warning = _bench_noise_warning(r.iqr_ms, a.budget_ms) if baseline else None
     if json_out:
         payload: dict = {
             "ok": not over,
@@ -1187,7 +1229,10 @@ def cmd_mod_bench(a) -> int:
             "runs": a.runs,
             "seed": None if a.save else a.seed,
             "save": os.path.abspath(a.save) if a.save else None,
+            "noisy_host": bool(noise_warning),
         }
+        if noise_warning:
+            payload["warning"] = noise_warning
         if r.subsystems_ms is not None:
             payload["subsystems_ms"] = r.subsystems_ms
         if r.baseline_subsystems_ms is not None:
@@ -1203,11 +1248,14 @@ def cmd_mod_bench(a) -> int:
     verdict = "" if a.budget_ms is None else (f"; OVER budget {a.budget_ms}" if over else f"; within budget {a.budget_ms}")
     where = f"save {os.path.basename(a.save)}" if a.save else f"seed {a.seed}"
     if baseline:
-        print(f"{', '.join(mods)}: {r.ms_per_tick:.3f} ms/tick, vanilla {r.baseline_ms:.3f}, delta {r.delta_ms:+.3f} "
+        iqr_s = f", IQR {r.iqr_ms:.3f}" if r.iqr_ms is not None else ""
+        print(f"{', '.join(mods)}: {r.ms_per_tick:.3f} ms/tick, vanilla {r.baseline_ms:.3f}, delta {r.delta_ms:+.3f}{iqr_s} "
               f"(median of {a.runs} alternating rounds, {a.ticks} ticks, {where}){verdict}")
     else:
         print(f"{', '.join(mods)}: {r.ms_per_tick:.3f} ms/tick (no baseline; median of {a.runs} run(s), "
               f"{a.ticks} ticks, {where}){verdict}")
+    if noise_warning:
+        print(f"  WARNING: {noise_warning}")
     if top_subs:
         heading = "subsystem deltas (mod - vanilla):" if baseline else "top subsystems (ms/tick):"
         print(f"  {heading}")
@@ -1421,7 +1469,16 @@ def _add_mod_parsers(sub) -> None:
     p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_mod_bench)
 
-    p = msub.add_parser("preview", help="render a headless mapgen PNG preview and optional entity/resource quantities")
+    p = msub.add_parser(
+        "preview",
+        help="render a headless mapgen PNG preview and optional entity/resource quantities",
+        description=(
+            "Render a headless mapgen PNG preview and optional entity/resource quantities via Factorio's "
+            "--generate-map-preview. Note: --generate-map-preview evaluates data-stage autoplace only; "
+            "control.lua on_init terrain/map edits are not executed (important for skyblock or scenario "
+            "mods that stamp starting zones at runtime)."
+        ),
+    )
     common_args(p)
     p.add_argument("--out", metavar="PATH", help="output PNG path (default: <dir>/lab-preview/map-preview.png)")
     p.add_argument("--size", type=int, default=512, help="preview width/height in pixels (default: 512)")

@@ -1054,7 +1054,11 @@ def generate_map_preview(mod_dirs: dict[str, str], out_path: str, size: int = 51
                          map_gen_settings: dict | None = None,
                          factorio: str | None = None, disabled: list[str] | None = None,
                          timeout: int = 300) -> PreviewResult:
-    """Render a headless Factorio map preview PNG and optionally report entity/resource quantities."""
+    """Render a headless Factorio map preview PNG and optionally report entity/resource quantities.
+
+    Note: Factorio's `--generate-map-preview` evaluates data-stage `autoplace` only; `control.lua`
+    `on_init` terrain/map edits are not executed.
+    """
     if size < 1 or isinstance(size, bool):
         raise ValueError("generate_map_preview: size must be a positive integer")
     abs_out = os.path.abspath(out_path)

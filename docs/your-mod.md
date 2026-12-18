@@ -102,12 +102,16 @@ build a clean `<name>_<version>.zip` automatically without `lab-tests/`, `lab-pr
     the save depends on your mod's entities). In tests loaded against an existing save, use `t.after(1, fn)`
     rather than `t.at(1, fn)` so steps schedule relative to the save's current tick.
 - **UPS profiling (`lab mod bench --verbose`)**: passes `--benchmark-verbose all` and reports per-subsystem
-  ms/tick deltas (`scriptUpdate`, `entityUpdate`, `transportLinesUpdate`, `mapGenerator`, etc.). When
-  `--budget-ms` is exceeded, `lab mod bench` automatically runs a diagnostic verbose round and prints the top
-  subsystem culprits.
+  ms/tick deltas (`scriptUpdate`, `entityUpdate`, `transportLinesUpdate`, `mapGenerator`, etc.). Paired runs
+  also display dispersion (`IQR`) alongside `delta` and emit a warning when dispersion is high (above 50% of
+  a positive `--budget-ms`, or above `0.10 ms` otherwise), since host CPU load or hybrid P-core/E-core scheduling
+  can skew timings. When `--budget-ms` is exceeded, `lab mod bench` automatically runs a diagnostic verbose
+  round and prints the top subsystem culprits.
 - **Mapgen previews (`lab mod preview my-mod`)**: renders a headless PNG via `--generate-map-preview` (`--out`,
   `--size`, `--offset X,Y`, `--planet`, `--seed`, `--map-gen-settings`) and parses `--quantities PROTO,...`
-  resource/entity counts and richness.
+  resource/entity counts and richness. Note: `--generate-map-preview` evaluates data-stage `autoplace` only;
+  `control.lua` `on_init` terrain/map edits are not executed (important for skyblock or scenario mods that
+  stamp starting zones at runtime).
 - **Machine-readable output (`--json`)**: supported on `lab doctor`, `lab mod check`, `lab mod audit`, `lab mod inspect`,
   `lab mod test`, `lab mod bench`, and `lab mod preview` for automated agent loops and workflows.
 - `--with ../other-mod`: enable another mod alongside (a dependency, or a companion test mod); repeatable.

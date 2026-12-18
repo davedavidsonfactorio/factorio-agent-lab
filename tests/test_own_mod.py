@@ -1034,3 +1034,108 @@ def test_first_error_bridges_blank_line_in_non_recoverable_traceback():
     assert "Failed to load mods" in err2
     assert "unrelated summary footer" not in err2
 
+
+def test_mod_preview_help_notes_autoplace_only(capsys):
+    with pytest.raises(SystemExit) as exc:
+        lab.main(["mod", "preview", "--help"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    assert "--generate-map-preview" in out
+    assert "autoplace" in out
+    assert "control.lua" in out and "on_init" in out
+
+
+def test_mod_bench_displays_iqr_and_noisy_host_warnings(tmp_path, monkeypatch, capsys):
+    d = _mod(tmp_path)
+
+    def _run_bench(iqr_ms, delta_ms=0.05, extra_args=()):
+        def fake_bench(mods, ticks, runs, factorio=None, **kw):
+            baseline = kw.get("baseline", True)
+            return test_runner.PairedResult(
+                ok=True,
+                ms_per_tick=0.25,
+                baseline_ms=0.20 if baseline else None,
+                delta_ms=delta_ms if baseline else None,
+                deltas=[delta_ms] if baseline else [],
+                iqr_ms=iqr_ms if baseline else None,
+                min_delta_ms=delta_ms if baseline else None,
+                max_delta_ms=delta_ms if baseline else None,
+            )
+
+        monkeypatch.setattr(test_runner, "benchmark_mod", fake_bench)
+        rc = lab.main(["mod", "bench", str(d), *extra_args])
+        return rc, capsys.readouterr().out
+
+    # 1. No budget, low IQR (0.04 <= 0.10): shows IQR alongside delta, no warning.
+    rc, out = _run_bench(0.04)
+    assert rc == 0
+    assert "delta +0.050, IQR 0.040" in out
+    assert "WARNING:" not in out
+
+    # JSON preserves existing keys, reports noisy_host=False and omits warning.
+    rc, out = _run_bench(0.04, extra_args=("--json",))
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["ok"] is True and payload["iqr_ms"] == 0.04
+    assert payload["noisy_host"] is False and "warning" not in payload
+
+    # 2. No budget, exact threshold boundary (0.10): no warning.
+    rc, out = _run_bench(0.10)
+    assert rc == 0 and "IQR 0.100" in out and "WARNING:" not in out
+
+    # 3. No budget, high IQR (0.15 > 0.10): emits noisy-host warning, exit stays 0.
+    rc, out = _run_bench(0.15)
+    assert rc == 0
+    assert "delta +0.050, IQR 0.150" in out
+    assert "WARNING:" in out and "0.150" in out and "0.100" in out
+    assert "P-core/E-core" in out and "idle machine" in out
+
+    rc, out = _run_bench(0.15, extra_args=("--json",))
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["ok"] is True and payload["noisy_host"] is True
+    assert "0.150" in payload["warning"] and "idle machine" in payload["warning"]
+
+    # 4. With --budget-ms 0.5 (threshold 0.25): 0.20 is quiet, 0.25 boundary is quiet, 0.30 warns.
+    rc, out = _run_bench(0.20, extra_args=("--budget-ms", "0.5"))
+    assert rc == 0 and "IQR 0.200" in out and "WARNING:" not in out
+
+    rc, out = _run_bench(0.25, extra_args=("--budget-ms", "0.5"))
+    assert rc == 0 and "IQR 0.250" in out and "WARNING:" not in out
+
+    rc, out = _run_bench(0.30, extra_args=("--budget-ms", "0.5"))
+    assert rc == 0 and "IQR 0.300" in out and "WARNING:" in out
+    assert "0.250" in out and "50%" in out
+
+    # 5. Tight --budget-ms 0.1 (threshold 0.05): 0.07 < 0.10 still warns because it exceeds 50% of budget.
+    rc, out = _run_bench(0.07, extra_args=("--budget-ms", "0.1"))
+    assert rc == 0 and "IQR 0.070" in out and "WARNING:" in out and "0.050" in out
+
+    # 6. --no-baseline: no IQR printed, no noisy-host warning.
+    save = tmp_path / "factory.zip"
+    save.write_bytes(b"zip")
+    rc, out = _run_bench(0.50, extra_args=("--save", str(save), "--no-baseline"))
+    assert rc == 0 and "IQR" not in out and "WARNING:" not in out
+
+    rc, out = _run_bench(0.50, extra_args=("--save", str(save), "--no-baseline", "--json"))
+    assert rc == 0
+    payload = json.loads(out)
+    assert payload["noisy_host"] is False and "warning" not in payload
+
+    # 7. Non-positive --budget-ms falls back to default 0.10 threshold (avoids warning on tiny IQR).
+    rc, out = _run_bench(0.01, delta_ms=0.0, extra_args=("--budget-ms", "0.0"))
+    assert rc == 0 and "WARNING:" not in out
+    rc, out = _run_bench(0.15, delta_ms=0.0, extra_args=("--budget-ms", "0.0"))
+    assert rc == 0 and "WARNING:" in out
+
+    # 8. IQR just above threshold widens precision instead of printing misleading equal bounds.
+    rc, out = _run_bench(0.1004)
+    assert rc == 0 and "WARNING:" in out
+    assert "IQR 0.1004 ms > 0.1000 ms" in out
+    assert "0.100 ms > 0.100 ms" not in out
+
+    rc, out = _run_bench(0.1000001)
+    assert rc == 0 and "WARNING:" in out
+    assert "IQR 0.1000001 ms > 0.1 ms" in out
+
+
