@@ -454,3 +454,105 @@ def test_lint_locale_against_dump_prefix_and_baseline(tmp_path, monkeypatch):
     monkeypatch.setattr(api_mod, "load_api", missing_docs)
     fb_items, fb_entities = validator.derive_proto_categories()
     assert "tool" in fb_items and "car" in fb_entities and "roboport" in fb_entities and "logistic-container" in fb_entities
+
+
+def test_sprite_specs_rotated_sprite_and_variation_sheets(tmp_path):
+    mod = tmp_path / "demo-mod"
+    g = mod / "graphics"
+    g.mkdir(parents=True)
+    Image.new("RGBA", (256, 64)).save(g / "rot4x1.png")
+    Image.new("RGBA", (64, 256)).save(g / "rot1x4.png")
+    Image.new("RGBA", (128, 128)).save(g / "rot2x2.png")
+    Image.new("RGBA", (96, 64)).save(g / "var3x2.png")
+    Image.new("RGBA", (64, 128)).save(g / "anim2x4.png")
+    p = "__demo-mod__/graphics/"
+
+    good = {
+        "a": {"filename": p + "rot4x1.png", "width": 64, "height": 64, "direction_count": 4, "line_length": 4},
+        "b": {"filename": p + "rot4x1.png", "width": 64, "height": 64, "direction_count": 4},
+        "c": {"filename": p + "rot1x4.png", "width": 64, "height": 64, "frame_count": 1, "direction_count": 4},
+        "d": {"filename": p + "rot2x2.png", "width": 64, "height": 64, "frame_count": 1, "direction_count": 4, "line_length": 2},
+        "e": {"filename": p + "var3x2.png", "width": 32, "height": 32, "variation_count": 6, "line_length": 3},
+        "f": {"filename": p + "anim2x4.png", "width": 32, "height": 32, "frame_count": 4, "direction_count": 2, "line_length": 2},
+    }
+    assert validator.check_sprite_specs({"x": {"demo-good": good}}, str(mod), "demo-mod") == []
+
+    bad = {
+        "a": {"filename": p + "rot1x4.png", "width": 64, "height": 64, "direction_count": 4, "line_length": 4},
+        "b": {"filename": p + "rot2x2.png", "width": 64, "height": 64, "variation_count": 6, "line_length": 3},
+    }
+    issues = validator.check_sprite_specs({"x": {"demo-bad": bad}}, str(mod), "demo-mod")
+    assert [i.rule for i in issues] == ["sprite-spec", "sprite-spec"]
+    assert "4 directions" in issues[0].message
+    assert "6 variations" in issues[1].message
+
+
+def test_mod_assets_require_lua_resolution_and_bom(tmp_path):
+    outside = tmp_path / "secret.lua"
+    outside.write_text("return {}\n", encoding="utf-8")
+    mod = tmp_path / "demo-mod"
+    (mod / "lib" / "nested").mkdir(parents=True)
+    (mod / "locale" / "en").mkdir(parents=True)
+    (mod / "lib" / "helper.lua").write_text("return {}\n", encoding="utf-8")
+    (mod / "lib" / "nested" / "mod.lua").write_text("return {}\n", encoding="utf-8")
+    os.symlink(str(outside), str(mod / "lib" / "escape.lua"))
+    (mod / "info.json").write_text(
+        "\ufeff" + json.dumps({"name": "demo-mod", "version": "0.1.0", "factorio_version": "2.1"}),
+        encoding="utf-8",
+    )
+    (mod / "locale" / "en" / "locale.cfg").write_text("\ufeff[item-name]\ndm-a=Demo A\n", encoding="utf-8")
+    (mod / "control.lua").write_text("\n".join([
+        'local h = require("__demo-mod__/lib/helper")',
+        'local n = require "__demo-mod__/lib/nested.mod"',
+        'local m = require("__demo-mod__/lib/missing")',
+        'local e = require("__demo-mod__/lib/escape")',
+        'local s = "__demo-mod__/lib/helper"',
+    ]) + "\n", encoding="utf-8")
+    issues = validator.lint_mod(str(mod))
+    assert not any(i.rule in ("info-json", "locale-syntax") for i in issues), issues
+    asset_errs = [i for i in issues if i.rule == "asset-exists"]
+    assert len(asset_errs) == 3, [i.format() for i in asset_errs]
+    assert any("lib/missing" in i.message for i in asset_errs)
+    assert any("escapes mod directory" in i.message for i in asset_errs)
+    assert any("lib/helper'" in i.message and "does not exist" in i.message for i in asset_errs)
+
+
+def test_lint_locale_leveled_technology_fallback(tmp_path):
+    mod = tmp_path / "demo-mod"
+    (mod / "locale" / "en").mkdir(parents=True)
+    (mod / "locale" / "en" / "locale.cfg").write_text(
+        "[technology-name]\n"
+        "dm-capacity=Demo Capacity\n",
+        encoding="utf-8",
+    )
+    dep = tmp_path / "dep-mod"
+    (dep / "locale" / "en").mkdir(parents=True)
+    (dep / "locale" / "en" / "dep.cfg").write_text(
+        "[technology-name]\n"
+        "dep-prod=Dep Productivity\n",
+        encoding="utf-8",
+    )
+    baseline = {
+        "technology": {
+            "dep-prod-1": {"name": "dep-prod-1"},
+            "untranslated-base-1": {"name": "untranslated-base-1"},
+        }
+    }
+    dump = {
+        "technology": {
+            "dep-prod-1": {"name": "dep-prod-1"},
+            "dep-prod-2": {"name": "dep-prod-2"},
+            "untranslated-base-1": {"name": "untranslated-base-1"},
+            "untranslated-base-2": {"name": "untranslated-base-2"},
+            "dm-capacity-1": {"name": "dm-capacity-1"},
+            "dm-capacity-2": {"name": "dm-capacity-2"},
+            "dm-missing-1": {"name": "dm-missing-1"},
+        }
+    }
+    issues = validator.lint_locale_against_dump(
+        dump, str(mod), baseline_dump=baseline, extra_mod_dirs=[str(dep)],
+    )
+    msgs = [i.format() for i in issues]
+    assert len(issues) == 2, msgs
+    assert any("dm-missing-1" in m for m in msgs), msgs
+    assert any("untranslated-base-2" in m for m in msgs), msgs

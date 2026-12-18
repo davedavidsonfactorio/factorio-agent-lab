@@ -1778,3 +1778,246 @@ def test_engine_audit_all_default_mode_hello_mod(capsys):
     assert "missing-config-changed" in rules
     assert "live-benchmark" in rules
     assert "live-player-gui" in rules
+
+
+def test_changelog_and_package_strip_utf8_bom(tmp_path):
+    cl = (
+        "\ufeff"
+        + "-" * 99 + "\n"
+        + "Version: 1.0.0\n"
+        + "Date: 2026-12-18\n"
+        + "  Features:\n"
+        + "    - Initial release.\n"
+    )
+    assert audit.audit_changelog_text(cl) == []
+
+    mod_dir = _mk_mod(tmp_path / "bom-mod", {
+        "info.json": "\ufeff" + json.dumps({
+            "name": "bom-mod",
+            "version": "1.0.0",
+            "title": "BOM Mod",
+            "author": "test",
+            "factorio_version": "2.1",
+        }),
+        "changelog.txt": cl,
+        "control.lua": "\ufeffscript.on_init(function() end)\nscript.on_configuration_changed(function() end)\n",
+    })
+    _write_png(mod_dir / "thumbnail.png", 144, 144)
+    assert audit.audit_static(mod_dir) == []
+    findings, zip_path = audit.package_mod(mod_dir, out_dir=tmp_path / "dist", strict=True)
+    assert zip_path is not None and not any(f.severity in ("ERROR", "WARN") for f in findings), findings
+
+
+def test_scan_event_registrations_local_tables_and_for_loops(tmp_path):
+    # 1. Incomplete loop fixture MUST trigger incomplete-build-events (proves scanner actually saw the loop events)
+    mod_inc = _mk_mod(tmp_path / "loop-inc", {
+        "control.lua": """
+local built_events = {}
+table.insert(built_events, defines.events.on_built_entity)
+built_events[#built_events + 1] = defines.events.on_robot_built_entity
+for _, ev in pairs(built_events) do
+    script.on_event(ev, function(e) end)
+end
+""",
+    })
+    assert "incomplete-build-events" in _rules(audit.audit_static(mod_inc))
+
+    # 2. Completing the empty-initialized table (via both table.insert and index append) clears incomplete-build-events
+    mod_loop = _mk_mod(tmp_path / "loop-mod", {
+        "control.lua": """
+local built_events = {}
+table.insert(built_events, defines.events.on_built_entity)
+table.insert(built_events, defines.events.on_robot_built_entity)
+built_events[#built_events + 1] = defines.events.script_raised_built
+built_events[#built_events + 1] = defines.events.script_raised_revive
+for _, ev in pairs(built_events) do
+    script.on_event(ev, function(e) end)
+end
+script.on_event(defines.events.on_entity_cloned, function(e) end)
+""",
+    })
+    assert "incomplete-build-events" not in _rules(audit.audit_static(mod_loop))
+
+    # 3. Inline ipairs({...}) loop: incomplete triggers warning, complete clears it
+    mod_inline_inc = _mk_mod(tmp_path / "inline-inc", {
+        "control.lua": """
+for _, ev in ipairs({ defines.events.on_built_entity }) do
+    script.on_event(ev, function(e) end)
+end
+""",
+    })
+    assert "incomplete-build-events" in _rules(audit.audit_static(mod_inline_inc))
+
+    mod_inline = _mk_mod(tmp_path / "inline-loop", {
+        "control.lua": """
+for _, ev in ipairs({
+    defines.events.on_built_entity,
+    defines.events.on_robot_built_entity,
+    defines.events.script_raised_built,
+    defines.events.script_raised_revive,
+    defines.events.on_entity_cloned,
+}) do
+    script.on_event(ev, function(e) end)
+end
+""",
+    })
+    assert "incomplete-build-events" not in _rules(audit.audit_static(mod_inline))
+
+    # 4. Top-level unconditional loop + direct registration of the same event catches duplicate-on-event
+    mod_dup_loop = _mk_mod(tmp_path / "dup-loop", {
+        "control.lua": """
+local tick_evs = { defines.events.on_tick }
+for _, ev in ipairs(tick_evs) do
+    script.on_event(ev, function() end)
+end
+script.on_event(defines.events.on_tick, function() end)
+""",
+    })
+    assert "duplicate-on-event" in _rules(audit.audit_static(mod_dup_loop))
+
+    # 5. Direct table pass duplicate detection
+    mod_dup_tbl = _mk_mod(tmp_path / "dup-tbl", {
+        "control.lua": """
+local tick_evs = { defines.events.on_tick }
+script.on_event(tick_evs, function() end)
+script.on_event(tick_evs, function() end)
+""",
+    })
+    assert "duplicate-on-event" in _rules(audit.audit_static(mod_dup_tbl))
+
+    # 6. Lexical scoping: inner helper's local `events`, function params, and shadowed loop vars do NOT leak
+    mod_scope = _mk_mod(tmp_path / "scope-tbl", {
+        "control.lua": """
+local events = { defines.events.on_player_created }
+local function helper()
+    local events = { defines.events.on_tick }
+    return events
+end
+local function shadow_param(events)
+    script.on_event(events, function() end)
+end
+local function unused_mutator()
+    table.insert(events, defines.events.on_built_entity)
+end
+for _, ev in ipairs({ defines.events.on_built_entity }) do
+    local ev = { defines.events.on_tick }
+    script.on_event(ev, function() end)
+end
+for idx in ipairs({ defines.events.on_built_entity }) do
+    script.on_event(idx, function() end)
+end
+script.on_event(defines.events.on_tick, function() end)
+script.on_event(events, function() end)
+""",
+    })
+    scope_rules = _rules(audit.audit_static(mod_scope))
+    assert "duplicate-on-event" not in scope_rules
+    assert "incomplete-build-events" not in scope_rules
+
+    # 7. Arbitrary indexed overwrite / nil invalidates static table tracking instead of appending
+    mod_inv = _mk_mod(tmp_path / "inv-tbl", {
+        "control.lua": """
+local evs = { defines.events.on_built_entity }
+evs[1] = nil
+script.on_event(evs, function() end)
+""",
+    })
+    assert "incomplete-build-events" not in _rules(audit.audit_static(mod_inv))
+
+
+def test_mutable_module_local_multi_assignment_and_per_name_rhs(tmp_path):
+    mod_dir = _mk_mod(tmp_path / "multi-mut", {
+        "control.lua": """
+local first_var, second_var
+local alias_a, alias_b
+local mixed_c, mixed_d
+local callback, cache = function() return 1 end, {}
+local function update()
+    local prev_x, prev_y
+    first_var, second_var = 1, 2
+    alias_a, alias_b = storage.a, storage.b
+    mixed_c, mixed_d = 1, storage.d
+    cache["k"] = 1
+end
+""",
+    })
+    mut = [f for f in audit.audit_static(mod_dir) if f.rule == "mutable-module-local"]
+    flagged = {f.message.split("'")[1] for f in mut}
+    assert flagged == {"first_var", "second_var", "mixed_c", "cache"}, [f.format() for f in mut]
+
+
+def test_entity_graphics_recognises_factorio_21_picture_sets(tmp_path):
+    mod_dir = _mk_mod(tmp_path / "gfx-21", {
+        "locale/en/locale.cfg": "[entity-name]\ng21-sig=Signal\ng21-lamp=Lamp\n",
+    })
+    dump = {
+        "rail-signal": {
+            "g21-sig": {
+                "name": "g21-sig",
+                "ground_picture_set": {"structure": {"filename": "__gfx-21__/sig.png"}},
+            }
+        },
+        "lamp": {
+            "g21-lamp": {
+                "name": "g21-lamp",
+                "picture_off": {"filename": "__gfx-21__/lamp.png"},
+            }
+        },
+    }
+    findings = audit.audit_prototypes(dump, mod_dir, prefix="g21-")
+    assert not any(f.rule == "missing-entity-graphics" for f in findings), findings
+
+
+def test_live_failure_preserves_stdout_non_recoverable_traceback(tmp_path, monkeypatch):
+    import test_runner
+
+    crash_log = (
+        "   0.877 Script @__crash-mod__/control.lua:1: initialized\n"
+        "   0.911 Goodbye\n"
+        + test_runner.STDOUT_MARK
+        + "Error: The mod Crash Mod (1.0.0) caused a non-recoverable error.\n"
+        + "Please report this error to the mod author.\n\n"
+        + "Error while running event crash-mod::on_init()\n"
+        + "attempt to index nil value\n"
+        + "stack traceback:\n"
+        + "\t__crash-mod__/control.lua:12: in function 'boom'\n"
+        + "   0.911 Goodbye\n"
+    )
+    # 1. parse_live_probe_log surfaces stdout crash traceback
+    probe_findings = audit.parse_live_probe_log(1, crash_log, "crash-mod")
+    err_msgs = [f.message for f in probe_findings if f.rule == "live-player-gui" and f.severity == "ERROR"]
+    assert err_msgs and "Error while running event crash-mod::on_init()" in err_msgs[0], probe_findings
+    assert "__crash-mod__/control.lua:12" in err_msgs[0]
+
+    # 2. audit_live --create failure surfaces stdout crash traceback
+    mod_dir = _mk_mod(tmp_path / "crash-mod", {
+        "info.json": json.dumps({
+            "name": "crash-mod",
+            "version": "1.0.0",
+            "title": "Crash Mod",
+            "author": "test",
+            "factorio_version": "2.1",
+        }),
+    })
+
+    class FakeCrashInst:
+        def __init__(self, mods, factorio=None, disabled=None):
+            self.work = str(tmp_path / "live-work")
+            os.makedirs(self.work, exist_ok=True)
+
+        def run(self, args, timeout=120):
+            return 1, crash_log
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(test_runner, "Instance", FakeCrashInst)
+    live_findings = audit.audit_live(mod_dir, prefix="cm-")
+    create_errs = [f for f in live_findings if f.rule == "live-create"]
+    assert len(create_errs) == 1
+    assert "Error while running event crash-mod::on_init()" in create_errs[0].message
+    assert "__crash-mod__/control.lua:12" in create_errs[0].message
+

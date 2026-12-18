@@ -930,3 +930,107 @@ def test_upgrade_direction_and_json_validation_errors_and_bench_summary_and_stal
     # 7. run_mod(require_finish=True) requires player=True.
     with pytest.raises(ValueError, match="require_finish"):
         test_runner.run_mod({"upg": str(v1)}, ticks=10, player=False, require_finish=True)
+
+
+def test_lint_mod_active_write_warn_and_with_dep_not_linted(tmp_path, monkeypatch, capsys):
+    from PIL import Image
+
+    target = _mod(tmp_path / "t", name="target-mod")
+    (target / "control.lua").write_text("local row = {}\nrow.active = true\n", encoding="utf-8")
+    issues = validator.lint_mod(str(target))
+    assert _rules(issues, "WARN") == ["no-active-write"]
+    assert _rules(issues, "ERROR") == []
+
+    # Clean target without active write for strict --with isolation test
+    (target / "control.lua").write_text("local x = 1\n", encoding="utf-8")
+    dep = _mod(tmp_path / "d", name="dep-mod")
+    (dep / "tests").mkdir()
+    (dep / "tests" / "runner.lua").write_text("os.execute('echo hi')\n", encoding="utf-8")
+    (dep / "graphics").mkdir()
+    Image.new("RGBA", (32, 32)).save(dep / "graphics" / "too-small.png")
+    (dep / "locale" / "en").mkdir(parents=True)
+    (dep / "locale" / "en" / "dep.cfg").write_text("[item-name]\ntm-shared=Shared From Dep\n", encoding="utf-8")
+
+    # Dep's Lua errors, undersized sprite, and unused-prototype warning must fail checking dep directly
+    # but NOT fail `lab mod check target --with dep --locale --strict`.
+    dep_unused = "   0.500 Warning PrototypeLoader.cpp:10: Value ROOT.item.dep-item.stale_field was not used.\n"
+    base_dump = {
+        "item": {"dep-item": {"name": "dep-item", "icon": "__dep-mod__/graphics/too-small.png", "icon_size": 64}},
+    }
+    mod_dump = {
+        "item": {
+            "dep-item": {"name": "dep-item", "icon": "__dep-mod__/graphics/too-small.png", "icon_size": 64},
+            "tm-shared": {"name": "tm-shared"},
+        },
+    }
+
+    def fake_load(mods, factorio=None, disabled=None, check_unused=True):
+        is_target = "target-mod" in mods
+        log = dep_unused if check_unused else ""
+        return test_runner.Result(ok=True, dump=mod_dump if is_target else base_dump, log=log)
+
+    monkeypatch.setattr(test_runner, "load_data_stage", fake_load)
+
+    # Checking dep directly fails on its Lua error + undersized sprite + unused field
+    rc_dep = lab.main(["mod", "check", str(dep), "--strict", "--json"])
+    dep_payload = json.loads(capsys.readouterr().out)
+    assert rc_dep == 1
+    dep_rules = {i["rule"] for i in dep_payload["issues"]}
+    assert {"no-os-io", "sprite-spec", "unused-prototype-data"} <= dep_rules
+
+    # Checking target --with dep --locale --strict succeeds with 0 errors and 0 warnings
+    rc = lab.main(["mod", "check", str(target), "--with", str(dep), "--locale", "--strict", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0, payload
+    assert payload["errors"] == 0 and payload["warnings"] == 0
+    assert not any("dep-mod" in i["path"] or i["rule"] in ("no-os-io", "sprite-spec", "unused-prototype-data") for i in payload["issues"])
+
+    # A target-added unused-prototype warning is still reported even when dep warnings are filtered out
+    target_unused = "   0.501 Warning PrototypeLoader.cpp:10: Value ROOT.item.tm-shared.bad_key was not used.\n"
+
+    def fake_load_target_warn(mods, factorio=None, disabled=None, check_unused=True):
+        is_target = "target-mod" in mods
+        log = (dep_unused + target_unused) if (is_target and check_unused) else (dep_unused if check_unused else "")
+        return test_runner.Result(ok=True, dump=mod_dump if is_target else base_dump, log=log)
+
+    monkeypatch.setattr(test_runner, "load_data_stage", fake_load_target_warn)
+    rc_warn = lab.main(["mod", "check", str(target), "--with", str(dep), "--strict", "--json"])
+    warn_payload = json.loads(capsys.readouterr().out)
+    assert rc_warn == 1
+    unused_msgs = [i["message"] for i in warn_payload["issues"] if i["rule"] == "unused-prototype-data"]
+    assert len(unused_msgs) == 1 and "bad_key" in unused_msgs[0], unused_msgs
+
+
+def test_first_error_bridges_blank_line_in_non_recoverable_traceback():
+    log = (
+        "   0.877 Script @__demo__/control.lua:1: ok\n"
+        "   0.911 Goodbye\n"
+        + test_runner.STDOUT_MARK
+        + "   0.877 Checksum for script __demo__/control.lua: 123\n"
+        + "Error: The mod Demo (1.0.0) caused a non-recoverable error.\n"
+        + "Please report this error to the mod author.\n"
+        + "\n"
+        + "Error while running event demo::on_init()\n"
+        + "LuaItemPrototype doesn't contain key fuel_category.\n"
+        + "stack traceback:\n"
+        + "\t[C]: in function '__index'\n"
+        + "\t__demo__/scripts/init.lua:42: in function 'setup'\n"
+        + "   0.911 Goodbye\n"
+    )
+    err = test_runner._first_error(log)
+    assert "non-recoverable error" in err
+    assert "Error while running event demo::on_init()" in err
+    assert "LuaItemPrototype doesn't contain key fuel_category." in err
+    assert "__demo__/scripts/init.lua:42" in err
+    assert "Goodbye" not in err
+
+    # Unrelated non-traceback text after a blank line must NOT be attached
+    unrelated = (
+        "Error: Failed to load mods: missing dependency.\n"
+        "\n"
+        "unrelated summary footer\n"
+    )
+    err2 = test_runner._first_error(unrelated)
+    assert "Failed to load mods" in err2
+    assert "unrelated summary footer" not in err2
+
