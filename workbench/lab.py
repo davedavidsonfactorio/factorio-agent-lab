@@ -513,6 +513,8 @@ def cmd_mod_audit(a) -> int:
     elif a.mode == "engine":
         if verify_prefix:
             return _cli_err("mod audit engine: --verify-prefix is only supported for proto mode", json_out)
+        if all_mods and prefix_only:
+            return _cli_err("mod audit engine: --all-mods cannot be combined with --prefix-only", json_out)
 
     if prefix is not None and not prefix:
         return _cli_err("mod audit: --prefix must not be empty", json_out)
