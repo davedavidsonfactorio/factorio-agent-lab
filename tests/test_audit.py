@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 import audit
 import lab
 
@@ -313,3 +315,465 @@ script.on_event(defines.events.on_built_entity, build) -- lab:allow-incomplete-b
 script.on_event(defines.events.on_robot_built_entity, build)
 """})
     assert _rules(audit.audit_static(mod)) == {"mutable-module-local"}
+
+
+# ---------------------------------------------------------------------------
+# 3. Prototype ownership & best-practices checks
+# ---------------------------------------------------------------------------
+
+def _base_dump():
+    return {
+        "character": {"character": {"name": "character", "crafting_categories": ["crafting"]}},
+        "assembling-machine": {
+            "assembling-machine-1": {
+                "name": "assembling-machine-1",
+                "crafting_categories": ["crafting", "basic-crafting"],
+                "fluid_boxes": [],
+            },
+            "chemical-plant": {
+                "name": "chemical-plant",
+                "crafting_categories": ["chemistry"],
+                "fluid_boxes": [
+                    {"production_type": "input"},
+                    {"production_type": "output"},
+                ],
+            },
+        },
+        "item-subgroup": {
+            "intermediate-product": {"name": "intermediate-product"},
+            "raw-material": {"name": "raw-material"},
+        },
+        "item": {
+            "iron-plate": {"name": "iron-plate", "icon": "__base__/graphics/icons/iron-plate.png"},
+            "coal": {"name": "coal", "icon": "__base__/graphics/icons/coal.png", "fuel_category": "chemical", "fuel_value": "4MJ"},
+        },
+        "fluid": {
+            "water": {"name": "water", "icon": "__base__/graphics/icons/fluid/water.png"},
+        },
+        "tile": {
+            "grass-1": {"name": "grass-1", "layer": 26},
+            "refined-concrete": {"name": "refined-concrete", "layer": 26, "layer_group": "ground-artificial"},
+        },
+        "recipe": {
+            "iron-gear-wheel": {
+                "name": "iron-gear-wheel",
+                "category": "crafting",
+                "ingredients": [{"type": "item", "name": "iron-plate", "amount": 2}],
+                "results": [{"type": "item", "name": "iron-plate", "amount": 1}],
+            }
+        },
+        "technology": {
+            "automation": {"name": "automation", "icon": "__base__/graphics/technology/automation-1.png"},
+            "hidden-base-tech": {"name": "hidden-base-tech", "hidden": True, "icon": "__base__/graphics/technology/automation-1.png"},
+        },
+    }
+
+
+def test_ownership_resolution_modes():
+    base = _base_dump()
+    mod = json.loads(json.dumps(base))
+    mod["item"]["demo-widget"] = {"name": "demo-widget", "icon": "__demo__/icon.png"}
+    mod["item"]["bare-widget"] = {"name": "bare-widget", "icon": "__demo__/icon.png"}
+    mod["item"]["iron-plate"]["stack_size"] = 200  # modified pre-existing prototype
+
+    # 1. Prefix mode (fast path, no baseline)
+    own_prefix = audit.resolve_prototype_ownership(mod, prefix="demo-")
+    assert own_prefix.mode == "prefix"
+    assert own_prefix.added == {"item": {"demo-widget"}}
+    assert own_prefix.modified == {}
+
+    # 2. Exact baseline diff (separates additions from modifications)
+    own_exact = audit.resolve_prototype_ownership(mod, baseline_dump=base)
+    assert own_exact.mode == "exact"
+    assert own_exact.added == {"item": {"demo-widget", "bare-widget"}}
+    assert own_exact.modified == {"item": {"iron-plate"}}
+
+    # 3. Inferred ownership when --with companion mods are present
+    own_inf = audit.resolve_prototype_ownership(mod, baseline_dump=base, has_with_mods=True)
+    assert own_inf.mode == "inferred"
+    assert own_inf.added == {"item": {"demo-widget", "bare-widget"}}
+    assert own_inf.modified == {"item": {"iron-plate"}}
+
+    # 4. Uncertain when neither prefix nor baseline is available
+    own_unc = audit.resolve_prototype_ownership(mod, baseline_error="circular dependency")
+    assert own_unc.mode == "uncertain"
+    assert "circular dependency" in own_unc.reason
+
+
+def test_proto_audit_icons_recipes_tech_entities_spoilage_and_tiles(tmp_path):
+    base = _base_dump()
+    mod = json.loads(json.dumps(base))
+    # Modify a vanilla prototype to verify it is NOT audited as an owned addition
+    mod["item"]["iron-plate"]["stack_size"] = 500
+    mod["tile"]["grass-1"]["tint"] = [1, 1, 1]
+
+    # Owned items: missing icon, bad subgroup, duplicate order, dangling place_result, minable mismatch, spoilage issues
+    mod["item"]["spoil-a"] = {
+        "name": "spoil-a",
+        "icon": "__demo__/graphics/a.png",
+        "subgroup": "intermediate-product",
+        "order": "a[dup]",
+        "spoil_ticks": 600,
+        "spoil_result": "spoil-b",
+    }
+    mod["item"]["spoil-b"] = {
+        "name": "spoil-b",
+        "icon": "__demo__/graphics/b.png",
+        "subgroup": "intermediate-product",
+        "order": "a[dup]",
+        "spoil_ticks": 600,
+        "spoil_result": "spoil-a",  # cycle!
+    }
+    mod["item"]["no-icon-item"] = {
+        "name": "no-icon-item",
+        "subgroup": "no-such-subgroup",
+        "place_result": "missing-entity",
+        "place_as_tile": {"result": "missing-tile"},
+        "spoil_ticks": 300,  # vanishes silently
+    }
+    mod["item"]["machine-item"] = {
+        "name": "machine-item",
+        "icon": "__demo__/graphics/m.png",
+        "place_result": "bad-machine",
+    }
+
+    # Owned fluid without icon
+    mod["fluid"]["bad-fluid"] = {"name": "bad-fluid"}
+
+    # Owned tiles: one collides with grass-1 (ground-natural, layer 26), one is in ground-artificial layer 99 (ok)
+    mod["tile"]["colliding-tile"] = {"name": "colliding-tile", "layer": 26}
+    mod["tile"]["unique-tile"] = {"name": "unique-tile", "layer": 99, "layer_group": "ground-artificial"}
+
+    # Owned entity: inverted box, bad pipe connections, missing graphics, uncovered fuel, minable roundtrip mismatch
+    mod["assembling-machine"]["bad-machine"] = {
+        "name": "bad-machine",
+        "collision_box": [[1, 1], [-1, -1]],
+        "selection_box": [[-1, -1], [1, 1]],
+        "minable": {"result": "iron-plate"},
+        "energy_source": {"type": "burner", "fuel_categories": ["exotic-fuel"]},
+        "fluid_boxes": [
+            {
+                "production_type": "input",
+                "pipe_connections": [
+                    {"position": [0, 1], "direction": 0},
+                    {"position": [0, 1], "direction": 0},
+                    {"position": [5, 5], "direction": 0},
+                ],
+            }
+        ],
+    }
+
+    # Owned recipes: no crafter, fluidbox shortfall, spoilage decay loop, multi-output missing icon & order, unreachable
+    mod["recipe"]["no-crafter-recipe"] = {
+        "name": "no-crafter-recipe",
+        "category": "nonexistent-cat",
+        "icon": "__demo__/graphics/r.png",
+        "ingredients": [{"type": "item", "name": "iron-plate", "amount": 1}],
+        "results": [{"type": "item", "name": "iron-plate", "amount": 1}],
+    }
+    mod["recipe"]["too-many-fluids"] = {
+        "name": "too-many-fluids",
+        "category": "chemistry",
+        "icon": "__demo__/graphics/r.png",
+        "ingredients": [
+            {"type": "fluid", "name": "water", "amount": 10},
+            {"type": "fluid", "name": "bad-fluid", "amount": 10},
+        ],
+        "results": [{"type": "item", "name": "iron-plate", "amount": 1}],
+    }
+    mod["recipe"]["spoil-loop"] = {
+        "name": "spoil-loop",
+        "category": "crafting",
+        "ingredients": [{"type": "item", "name": "spoil-a", "amount": 1}],
+        "results": [{"type": "item", "name": "spoil-a", "amount": 1}],
+    }
+    mod["recipe"]["multi-out-no-icon"] = {
+        "name": "multi-out-no-icon",
+        "category": "crafting",
+        "enabled": False,
+        "ingredients": [{"type": "item", "name": "iron-plate", "amount": 1}],
+        "results": [
+            {"type": "item", "name": "iron-plate", "amount": 1},
+            {"type": "item", "name": "coal", "amount": 1},
+        ],
+    }
+
+    # Owned technologies: missing icon, dangling prereq, cycle, dangling unlock, dangling trigger,
+    # dangling ingredient, unreachable via hidden prereq, duplicate unlock
+    mod["technology"]["tech-a"] = {
+        "name": "tech-a",
+        "prerequisites": ["tech-b", "missing-tech"],
+        "effects": [
+            {"type": "unlock-recipe", "recipe": "missing-recipe"},
+            {"type": "unlock-recipe", "recipe": "spoil-loop"},
+        ],
+        "research_trigger": {"type": "craft-item", "item": "missing-trigger-item"},
+        "unit": {"count": 10, "time": 10, "ingredients": [["missing-pack", 1]]},
+    }
+    mod["technology"]["tech-b"] = {
+        "name": "tech-b",
+        "icon": "__demo__/graphics/t.png",
+        "prerequisites": ["tech-a"],
+        "effects": [{"type": "unlock-recipe", "recipe": "spoil-loop"}],
+    }
+    mod["technology"]["tech-blocked"] = {
+        "name": "tech-blocked",
+        "icon": "__demo__/graphics/t.png",
+        "prerequisites": ["hidden-base-tech"],
+        "effects": [{"type": "unlock-recipe", "recipe": "blocked-recipe"}],
+    }
+    mod["recipe"]["blocked-recipe"] = {
+        "name": "blocked-recipe",
+        "category": "crafting",
+        "enabled": False,
+        "icon": "__demo__/graphics/r.png",
+        "ingredients": [{"type": "item", "name": "iron-plate", "amount": 1}],
+        "results": [{"type": "item", "name": "iron-plate", "amount": 1}],
+    }
+
+    mod_dir = _mk_mod(tmp_path, {
+        "info.json": '{"name":"demo","version":"0.1.0","title":"Demo","author":"test","factorio_version":"2.1"}',
+        "locale/en/locale.cfg": "[item-name]\nspoil-a=Spoil A\n",
+    })
+
+    findings = audit.audit_prototypes(mod, mod_dir, baseline_dump=base)
+    rules_err = _rules(findings, "ERROR")
+    rules_warn = _rules(findings, "WARN")
+
+    assert {
+        "missing-icon",
+        "dangling-subgroup",
+        "dangling-place-result",
+        "dangling-place-tile",
+        "spoilage-cycle",
+        "invalid-box",
+        "duplicate-pipe-connection",
+        "pipe-connection-oob",
+        "fuel-uncovered",
+        "recipe-no-crafter",
+        "recipe-fluidbox-shortfall",
+        "spoilage-decay-loop",
+        "tech-dangling-prereq",
+        "tech-cycle",
+        "tech-dangling-unlock",
+        "tech-dangling-trigger",
+        "tech-dangling-ingredient",
+        "locale-complete",
+    } <= rules_err
+
+    assert {
+        "shared-tile-layer",
+        "duplicate-order",
+        "spoilage-vanish",
+        "minable-roundtrip",
+        "missing-pipe-covers",
+        "missing-entity-graphics",
+        "recipe-ui-order",
+        "recipe-unreachable",
+        "tech-duplicate-unlock",
+        "tech-unreachable",
+    } <= rules_warn
+
+    # Ensure modified vanilla prototypes were not flagged as owned
+    subjects = {f.subject for f in findings}
+    assert "item/iron-plate" not in subjects
+    assert "grass-1" not in subjects
+    # Ensure unique-tile in different layer_group did not collide
+    tile_msgs = [f.subject for f in findings if f.rule == "shared-tile-layer"]
+    assert tile_msgs == ["colliding-tile"]
+
+
+def test_proto_audit_unprefixed_and_uncertain(tmp_path):
+    base = _base_dump()
+    mod = json.loads(json.dumps(base))
+    mod["item"]["demo-ok"] = {"name": "demo-ok", "icon": "__demo__/ok.png"}
+    mod["item"]["unprefixed-oops"] = {"name": "unprefixed-oops", "icon": "__demo__/oops.png"}
+    mod_dir = _mk_mod(tmp_path, {
+        "info.json": '{"name":"demo","version":"0.1.0","title":"Demo","author":"test","factorio_version":"2.1"}',
+        "locale/en/locale.cfg": "[item-name]\ndemo-ok=Demo OK\nunprefixed-oops=Oops\n",
+    })
+
+    # Both prefix and baseline_dump: flags unprefixed additions explicitly
+    findings = audit.audit_prototypes(mod, mod_dir, prefix="demo-", baseline_dump=base)
+    unpref = [f for f in findings if f.rule == "unprefixed-prototype"]
+    assert len(unpref) == 1 and unpref[0].subject == "item/unprefixed-oops"
+
+    # Neither prefix nor baseline_dump: reports uncertain ownership instead of guessing
+    uncertain = audit.audit_prototypes(mod, mod_dir, baseline_error="hard dependency failed")
+    assert len(uncertain) == 1
+    assert uncertain[0].rule == "ownership-uncertain"
+    assert uncertain[0].severity == "WARN"
+    assert "hard dependency failed" in uncertain[0].message
+
+    # Prefix with failed baseline (--verify-prefix failure): reports uncertainty instead of silently skipping
+    vp_fail = audit.audit_prototypes(mod, mod_dir, prefix="demo-", baseline_error="baseline failed")
+    assert "ownership-uncertain" in _rules(vp_fail, "WARN")
+
+
+def test_cli_proto_validation(tmp_path, capsys):
+    mod = _mk_mod(tmp_path, {
+        "info.json": '{"name":"sample","version":"0.1.0","title":"Sample","author":"test","factorio_version":"2.1"}',
+    })
+    assert lab.main(["mod", "audit", str(mod), "proto", "--prefix", "", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert lab.main(["mod", "audit", str(mod), "proto", "--verify-prefix", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+@pytest.mark.engine
+def test_engine_proto_audit_base_fixtures(tmp_path, capsys):
+    """Real Factorio 2.1 proto audit: shared tile layer, missing locale, unprefixed addition, recipe/tech reachability."""
+    mod_dir = _mk_mod(tmp_path / "target", {
+        "info.json": json.dumps({
+            "name": "audit-proto-fixture",
+            "version": "0.1.0",
+            "title": "Audit Proto Fixture",
+            "author": "test",
+            "factorio_version": "2.1",
+            "dependencies": ["base >= 2.1"],
+        }),
+        "data.lua": """
+local tile = table.deepcopy(data.raw.tile["grass-1"])
+tile.name = "apf-tile"
+tile.layer = 26
+tile.autoplace = nil
+
+local item_prefixed = table.deepcopy(data.raw.item["iron-plate"])
+item_prefixed.name = "apf-widget"
+
+local item_unprefixed = table.deepcopy(data.raw.item["iron-plate"])
+item_unprefixed.name = "bare-widget"
+
+local hidden_tech = table.deepcopy(data.raw.technology["automation"])
+hidden_tech.name = "apf-hidden-prereq"
+hidden_tech.hidden = true
+hidden_tech.effects = {}
+
+local blocked_tech = table.deepcopy(data.raw.technology["automation"])
+blocked_tech.name = "apf-blocked-tech"
+blocked_tech.prerequisites = {"apf-hidden-prereq"}
+blocked_tech.effects = {{type = "unlock-recipe", recipe = "apf-blocked-recipe"}}
+
+local orphan_recipe = {
+  type = "recipe",
+  name = "apf-orphan-recipe",
+  enabled = false,
+  ingredients = {{type = "item", name = "iron-plate", amount = 1}},
+  results = {{type = "item", name = "apf-widget", amount = 1}},
+}
+local blocked_recipe = {
+  type = "recipe",
+  name = "apf-blocked-recipe",
+  enabled = false,
+  ingredients = {{type = "item", name = "iron-plate", amount = 1}},
+  results = {{type = "item", name = "apf-widget", amount = 1}},
+}
+
+-- Also modify a vanilla prototype: should be tracked as modified, not an owned addition
+data.raw.item["iron-plate"].stack_size = 200
+
+data:extend({tile, item_prefixed, item_unprefixed, hidden_tech, blocked_tech, orphan_recipe, blocked_recipe})
+""",
+        "locale/en/locale.cfg": (
+            "[tile-name]\napf-tile=APF Tile\n"
+            "[item-name]\napf-widget=APF Widget\n"
+            "[technology-name]\napf-blocked-tech=Blocked Tech\n"
+        ),
+    })
+
+    # Baseline-diff mode (no --prefix): catches missing locale on bare-widget, shared tile layer, unreachable recipe & tech
+    rc = lab.main(["mod", "audit", str(mod_dir), "proto", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 1  # missing locale for bare-widget is ERROR
+    by_rule = {f["rule"] for f in out["findings"]}
+    assert "locale-complete" in by_rule
+    assert "shared-tile-layer" in by_rule
+    assert "recipe-unreachable" in by_rule
+    assert "tech-unreachable" in by_rule
+    assert any("bare-widget" in f["message"] for f in out["findings"] if f["rule"] == "locale-complete")
+    # Vanilla modification was separated from additions
+    summary = [f for f in out["findings"] if f["rule"] == "ownership-summary"]
+    assert summary and "modified" in summary[0]["message"]
+    assert not any("iron-plate" in f["message"] for f in out["findings"] if f["rule"] == "locale-complete")
+
+    # --prefix fast path (1 dump): ignores bare-widget, still catches apf-tile shared layer and apf-* reachability
+    rc_fast = lab.main(["mod", "audit", str(mod_dir), "proto", "--prefix", "apf-", "--json"])
+    out_fast = json.loads(capsys.readouterr().out)
+    assert rc_fast == 0  # all apf-* have locale; remaining findings are WARNs
+    assert "shared-tile-layer" in {f["rule"] for f in out_fast["findings"]}
+    assert "locale-complete" not in {f["rule"] for f in out_fast["findings"]}
+
+    # --prefix with --verify-prefix: flags bare-widget as unprefixed-prototype
+    rc_vp = lab.main(["mod", "audit", str(mod_dir), "proto", "--prefix", "apf-", "--verify-prefix", "--json"])
+    out_vp = json.loads(capsys.readouterr().out)
+    assert rc_vp == 1
+    unpref = [f for f in out_vp["findings"] if f["rule"] == "unprefixed-prototype"]
+    assert [f["subject"] for f in unpref] == ["item/bare-widget"]
+
+
+@pytest.mark.engine
+def test_engine_proto_audit_conditional_dep_and_baseline_failure(tmp_path, capsys):
+    """Real Factorio 2.1: conditional --with addition -> inferred ownership; hard reverse dep -> uncertain ownership."""
+    target = _mk_mod(tmp_path / "t", {
+        "info.json": json.dumps({
+            "name": "audit-target",
+            "version": "0.1.0",
+            "title": "Audit Target",
+            "author": "test",
+            "factorio_version": "2.1",
+            "dependencies": ["base >= 2.1"],
+        }),
+        "data.lua": """
+local item = table.deepcopy(data.raw.item["iron-plate"])
+item.name = "at-item"
+data:extend({item})
+""",
+        "locale/en/locale.cfg": "[item-name]\nat-item=Target Item\n",
+    })
+    companion = _mk_mod(tmp_path / "c", {
+        "info.json": json.dumps({
+            "name": "audit-companion",
+            "version": "0.1.0",
+            "title": "Audit Companion",
+            "author": "test",
+            "factorio_version": "2.1",
+            "dependencies": ["base >= 2.1", "? audit-target"],
+        }),
+        "data.lua": """
+if mods["audit-target"] then
+  local bonus = table.deepcopy(data.raw.item["iron-plate"])
+  bonus.name = "ac-cond-item"
+  data:extend({bonus})
+end
+""",
+        "locale/en/locale.cfg": "[item-name]\nac-cond-item=Conditional Item\n",
+    })
+
+    # Companion conditionally adds ac-cond-item when audit-target is present -> inferred ownership
+    rc = lab.main(["mod", "audit", str(target), "proto", "--with", str(companion), "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0  # companion provides locale for ac-cond-item, so no false-positive locale-complete error
+    assert "ownership-inferred" in {f["rule"] for f in out["findings"]}
+    assert "locale-complete" not in {f["rule"] for f in out["findings"]}
+    inf = [f for f in out["findings"] if f["rule"] == "ownership-inferred"][0]
+    assert "2 target-dependent addition(s)" in inf["message"]
+
+    # Hard reverse dependency: --with mod requires audit-target so baseline without audit-target fails -> uncertain
+    hard_dep = _mk_mod(tmp_path / "h", {
+        "info.json": json.dumps({
+            "name": "audit-hard-dep",
+            "version": "0.1.0",
+            "title": "Audit Hard Dep",
+            "author": "test",
+            "factorio_version": "2.1",
+            "dependencies": ["base >= 2.1", "audit-target >= 0.1.0"],
+        }),
+        "data.lua": "",
+    })
+    rc_unc = lab.main(["mod", "audit", str(target), "proto", "--with", str(hard_dep), "--json"])
+    out_unc = json.loads(capsys.readouterr().out)
+    assert rc_unc == 0  # WARN only (unless --strict)
+    assert [f["rule"] for f in out_unc["findings"]] == ["ownership-uncertain"]
+    rc_strict = lab.main(["mod", "audit", str(target), "proto", "--with", str(hard_dep), "--strict", "--json"])
+    assert rc_strict == 1
+    capsys.readouterr()

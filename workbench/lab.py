@@ -472,26 +472,91 @@ def _issue_dict(i) -> dict:
     return {"severity": i.severity, "rule": i.rule, "path": i.path, "line": i.line, "message": i.message}
 
 
+def _load_audit_dumps(mods: dict[str, str], main_name: str, overrides: dict, factorio: str | None,
+                      disabled: list[str], need_baseline: bool):
+    """Dump target data.raw and (optionally) a matching baseline dump without `main_name`."""
+    import test_runner
+
+    work = tempfile.mkdtemp(prefix="lab-audit-")
+    try:
+        load_mods = _apply_settings(mods, overrides, work)
+        load = test_runner.load_data_stage(load_mods, factorio, disabled=disabled, check_unused=False)
+        if not load.ok:
+            return load, None, ""
+        if not need_baseline:
+            return load, None, ""
+        base_mods = {k: v for k, v in mods.items() if k != main_name}
+        base_work = os.path.join(work, "base")
+        os.makedirs(base_work, exist_ok=True)
+        base_load_mods = _apply_settings(base_mods, overrides, base_work) if (base_mods and overrides) else base_mods
+        base_load = test_runner.load_data_stage(base_load_mods, factorio, disabled=disabled, check_unused=False)
+        if base_load.ok:
+            return load, base_load.dump, ""
+        return load, None, f"could not build baseline dump without '{main_name}' ({base_load.reason})"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def cmd_mod_audit(a) -> int:
     from dataclasses import asdict
     import audit
 
-    if _mods_from(a, a.json_out) is None:
+    prefix = getattr(a, "prefix", None)
+    verify_prefix = getattr(a, "verify_prefix", False)
+    json_out = getattr(a, "json_out", False)
+    if prefix is not None and not prefix:
+        return _cli_err("mod audit: --prefix must not be empty", json_out)
+    if verify_prefix and prefix is None:
+        return _cli_err("mod audit: --verify-prefix requires --prefix", json_out)
+
+    mods = _mods_from(a, json_out)
+    if mods is None:
         return 2
-    try:
-        findings = audit.audit_static(a.dir)
-    except OSError as exc:
-        return _cli_err(f"mod audit: {exc}", a.json_out)
+    overrides = _settings_from(a, json_out)
+    if overrides is None:
+        return 2
+    main_name = next(iter(mods))
+    extra_dirs = [d for k, d in mods.items() if k != main_name]
+
+    findings: list[audit.Finding] = []
+    if a.mode == "static":
+        try:
+            findings = audit.audit_static(a.dir)
+        except OSError as exc:
+            return _cli_err(f"mod audit: {exc}", json_out)
+    elif a.mode == "proto":
+        need_baseline = (prefix is None) or verify_prefix
+        load, baseline_dump, baseline_error = _load_audit_dumps(
+            mods, main_name, overrides, a.factorio, _disabled(a), need_baseline=need_baseline,
+        )
+        if not load.ok:
+            if json_out:
+                return _cli_err(f"data stage failed: {load.reason}", json_out, code=1)
+            print(f"FAIL data stage: {', '.join(mods)} did not load: {load.reason}\n{load.tail(30)}")
+            return 1
+        findings = audit.audit_prototypes(
+            load.dump,
+            mods[main_name],
+            prefix=prefix,
+            baseline_dump=baseline_dump,
+            mod_name=main_name,
+            has_with_mods=bool(extra_dirs),
+            baseline_error=baseline_error,
+            extra_mod_dirs=extra_dirs,
+        )
+
     errors = sum(f.severity == "ERROR" for f in findings)
     warnings = sum(f.severity == "WARN" for f in findings)
+    infos = sum(f.severity == "INFO" for f in findings)
     ok = not errors and not (a.strict and warnings)
-    if a.json_out:
-        print(json.dumps(dict(ok=ok, errors=errors, warnings=warnings,
+    if json_out:
+        print(json.dumps(dict(ok=ok, mode=a.mode, errors=errors, warnings=warnings, infos=infos,
                               findings=[asdict(f) for f in findings])))
     else:
         for finding in findings:
             print(finding.format())
-        print(f"static audit: {errors} errors, {warnings} warnings")
+        suffix = f", {infos} info" if infos else ""
+        print(f"{a.mode} audit: {errors} errors, {warnings} warnings{suffix}")
     return int(not ok)
 
 
@@ -1174,12 +1239,15 @@ def _add_mod_parsers(sub) -> None:
     p = msub.add_parser("agents", help="print the AGENTS.md block that tells your agent how to use the engine")
     p.set_defaults(fn=cmd_mod_agents)
 
-    p = msub.add_parser("audit", help="audit runtime Lua and changelog format without launching Factorio")
-    p.add_argument("dir")
-    p.add_argument("mode", choices=["static"])
+    p = msub.add_parser("audit", help="audit runtime Lua, changelogs, and resolved prototypes")
+    common_args(p)
+    p.add_argument("mode", choices=["static", "proto"])
+    p.add_argument("--prefix", help="prototype name prefix to audit (fast 1-dump path; omit for baseline-diff ownership)")
+    p.add_argument("--verify-prefix", action="store_true",
+                   help="with --prefix, also diff against baseline to flag unprefixed additions")
     p.add_argument("--strict", action="store_true", help="treat warnings as errors")
     p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
-    p.set_defaults(fn=cmd_mod_audit, with_mods=[])
+    p.set_defaults(fn=cmd_mod_audit)
 
     p = msub.add_parser("check", help="static checks, load in headless Factorio, sprite specs vs PNGs, unused data")
     common_args(p)

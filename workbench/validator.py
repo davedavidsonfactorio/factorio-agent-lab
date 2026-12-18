@@ -707,6 +707,7 @@ def lint_locale_against_dump(
     prefix: str | None = None,
     baseline_dump: dict | None = None,
     lang: str = "en",
+    extra_mod_dirs: list[str] | None = None,
 ) -> list[Issue]:
     """Verify owned non-hidden tiles, fluids, items, recipes, technologies and entities have locale keys
     under `locale/<lang>/*.cfg`.
@@ -718,6 +719,9 @@ def lint_locale_against_dump(
     if prefix is None and baseline_dump is None:
         raise ValueError("lint_locale_against_dump requires either prefix or baseline_dump")
     sections = parse_locale_dir(mod_dir, lang=lang)
+    for extra in extra_mod_dirs or ():
+        for sec, keys in parse_locale_dir(extra, lang=lang).items():
+            sections.setdefault(sec, set()).update(keys)
     item_types, entity_types = derive_proto_categories()
     issues: list[Issue] = []
     loc_label = f"locale/{lang}/*.cfg"

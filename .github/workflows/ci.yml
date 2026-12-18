@@ -67,8 +67,8 @@ jobs:
         run: |
           echo "FACTORIO_BIN=$HOME/factorio-${FACTORIO_VERSION}/bin/x64/factorio" >> "$GITHUB_ENV"
           "$HOME/factorio-${FACTORIO_VERSION}/bin/x64/factorio" --version | head -1
-      - name: Engine tests (harness + isolation guard)
-        run: python3 -m pytest -q tests/test_engine.py
+      - name: Engine tests (harness, isolation guard, audit)
+        run: python3 -m pytest -q -m engine
       - name: Scenario tests + UPS (all)
         if: github.event_name != 'pull_request'
         run: python3 workbench/lab.py test --all --summary "$GITHUB_STEP_SUMMARY"

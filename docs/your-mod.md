@@ -156,12 +156,21 @@ Pin to a commit SHA or release tag when you want reproducible CI. Inputs: `mod-p
 
 Ideas and friction reports are welcome: open an issue with the "Tried it on my mod" template.
 
-## Static audit
+## Mod audit (`static` and `proto`)
 
-Run `lab mod audit path/to/mod static` without a Factorio install. It checks
-`changelog.txt` when present and scans `control.lua` and `scripts/**/*.lua` for
-unsafe load handlers, duplicate event registrations and mutable state outside
-storage. It also warns about missing migration and build event handlers.
+- `lab mod audit path/to/mod static` runs without a Factorio install. It checks
+  `changelog.txt` when present and scans `control.lua` and `scripts/**/*.lua` for
+  unsafe load handlers, duplicate event registrations and mutable state outside
+  storage. It also warns about missing migration and build event handlers.
+- `lab mod audit path/to/mod proto` loads the data stage in headless Factorio and
+  checks owned prototypes for English locale coverage, shared tile layers, missing
+  icons, recipe crafter/fluid-box/spoilage/reachability issues, entity collision
+  and pipe geometry, burner fuel coverage, and technology DAG/reachability rules.
+  Pass `--prefix P` for a single-dump fast path (add `--verify-prefix` to also diff
+  against a baseline and flag unprefixed additions). Omit `--prefix` to diff against
+  a matching baseline without your mod (separating additions from modifications,
+  marking companion `--with` additions as inferred ownership, and reporting
+  uncertainty if the baseline cannot load).
 
 These are heuristics. For example, a mod that needs no migrations can safely
 omit a configuration change handler. Inspect findings before using `--strict`

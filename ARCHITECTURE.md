@@ -24,7 +24,7 @@ arguments, not the other way round.
 | `workbench/lab.py` | the CLI: argument parsing, printing, exit codes. No Factorio logic of its own | both |
 | `workbench/test_runner.py` | throwaway instances (`Instance`), `test_scenario`, `test_save`, `benchmark_mod`, `benchmark_paired`, `benchmark_configs`, `generate_map_preview`, `load_data_stage`, `run_mod`, verbose timing & log parsing | both |
 | `workbench/validator.py` | static checks: `lint_lua`, `lint_mod`, `check_sprite_specs`, `check_unused_prototype_data`; sandbox contract `lint_scenario`, `check_scope` | both / sandbox |
-| `workbench/audit.py` | static runtime Lua and changelog checks for `lab mod audit` | own mod |
+| `workbench/audit.py` | static runtime Lua, changelog, and resolved prototype checks (`audit_static`, `audit_prototypes`) for `lab mod audit` | own mod |
 | `workbench/own_mod.py` | your-mod helpers: test discovery (`test.json`), generated `agent-lab-tests` & `agent-lab-settings` mods, prototype inspection/diffing, `lab mod new` scaffold | own mod |
 | `workbench/harness/` | the in-game test kit, as its own mod `agent-lab-harness`; enabled in every test instance | both |
 | `workbench/api.py` | `lab api`: queries the API reference (`doc-html/`, JSON) and vanilla Lua that ship with the game | both |

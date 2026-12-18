@@ -1,9 +1,10 @@
-"""Heuristic static checks for standalone Factorio mods."""
+"""Heuristic static and prototype checks for standalone Factorio mods."""
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
+import own_mod
 import validator
 
 _STRAY_NAMES = {".DS_Store", "Thumbs.db", "__pycache__"}
@@ -705,6 +706,934 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
                 init_site,
                 "script.on_init() is registered without script.on_configuration_changed()",
                 "existing saves won't migrate storage/tunables across mod updates",
+            )
+        )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# 2. Prototype ownership & best-practices audit (from data-raw-dump.json)
+# ---------------------------------------------------------------------------
+
+_ENTITY_GRAPHICS_KEYS = (
+    "graphics_set",
+    "animation",
+    "animations",
+    "picture",
+    "pictures",
+    "structure",
+    "belt_animation_set",
+    "on_animation",
+    "off_animation",
+    "chargable_graphics",
+    "stages",
+    "base",
+    "base_picture",
+    "picture_on",
+    "picture_safe",
+    "variations",
+    "hand_base_picture",
+    "platform_picture",
+    "horizontal_animation",
+    "vertical_animation",
+    "connection_sprites",
+    "orientations",
+    "run_animation",
+    "folded_animation",
+    "sprite",
+    "sprites",
+)
+
+_NO_GRAPHICS_ENTITY_TYPES = frozenset({
+    "arrow",
+    "artillery-flare",
+    "artillery-projectile",
+    "character-corpse",
+    "corpse",
+    "deconstructible-tile-proxy",
+    "entity-ghost",
+    "explosion",
+    "fire",
+    "flame-thrower-explosion",
+    "highlight-box",
+    "item-entity",
+    "item-request-proxy",
+    "leaf-particle",
+    "particle",
+    "particle-source",
+    "smoke-with-trigger",
+    "speech-bubble",
+    "sticker",
+    "stream",
+    "tile-ghost",
+})
+
+
+@dataclass
+class PrototypeOwnership:
+    """Resolved prototype ownership classification for a target mod.
+
+    - mode == "prefix": fast single-dump selection matching `prefix`.
+    - mode == "exact": baseline-diff with no companion `--with` mods enabled.
+    - mode == "inferred": baseline-diff with companion `--with` mod(s) enabled
+      (additions may include conditional prototypes registered when the target mod is present).
+    - mode == "uncertain": neither `prefix` nor a clean baseline dump was available.
+    """
+    mode: str
+    added: dict[str, set[str]] = field(default_factory=dict)
+    modified: dict[str, set[str]] = field(default_factory=dict)
+    removed: dict[str, set[str]] = field(default_factory=dict)
+    prefix: str | None = None
+    reason: str = ""
+
+    def owns(self, proto_cat: str, name: str) -> bool:
+        return name in self.added.get(proto_cat, ())
+
+    def is_modified(self, proto_cat: str, name: str) -> bool:
+        return name in self.modified.get(proto_cat, ())
+
+    @property
+    def added_count(self) -> int:
+        return sum(len(v) for v in self.added.values())
+
+    @property
+    def modified_count(self) -> int:
+        return sum(len(v) for v in self.modified.values())
+
+
+def resolve_prototype_ownership(
+    dump: dict,
+    *,
+    baseline_dump: dict | None = None,
+    prefix: str | None = None,
+    has_with_mods: bool = False,
+    baseline_error: str = "",
+) -> PrototypeOwnership:
+    """Resolve which prototypes in `dump` belong to the target mod."""
+    if prefix is not None and not prefix:
+        raise ValueError("prefix must be a non-empty string")
+
+    if baseline_dump is not None:
+        diff = own_mod.diff_dumps(baseline_dump, dump)
+        added: dict[str, set[str]] = {}
+        modified: dict[str, set[str]] = {}
+        removed: dict[str, set[str]] = {}
+        for key in diff["added"]:
+            ptype, name = key.split("/", 1)
+            added.setdefault(ptype, set()).add(name)
+        for key in diff["modified"]:
+            ptype, name = key.split("/", 1)
+            modified.setdefault(ptype, set()).add(name)
+        for key in diff["removed"]:
+            ptype, name = key.split("/", 1)
+            removed.setdefault(ptype, set()).add(name)
+        if has_with_mods:
+            return PrototypeOwnership(
+                mode="inferred",
+                added=added,
+                modified=modified,
+                removed=removed,
+                prefix=prefix,
+                reason="companion --with mod(s) are enabled; newly appearing prototypes may include conditional dependency additions",
+            )
+        return PrototypeOwnership(
+            mode="exact",
+            added=added,
+            modified=modified,
+            removed=removed,
+            prefix=prefix,
+        )
+
+    if prefix is not None:
+        added = {}
+        for ptype, bucket in dump.items():
+            if not isinstance(bucket, dict):
+                continue
+            matched = {name for name in bucket if isinstance(name, str) and name.startswith(prefix)}
+            if matched:
+                added[ptype] = matched
+        return PrototypeOwnership(mode="prefix", added=added, prefix=prefix)
+
+    reason = baseline_error or "cannot determine owned prototypes without --prefix or a baseline dump"
+    return PrototypeOwnership(mode="uncertain", reason=reason)
+
+
+def _norm_box(box) -> tuple[float, float, float, float] | None:
+    if isinstance(box, list) and len(box) == 2:
+        p1, p2 = box[0], box[1]
+        if isinstance(p1, list) and isinstance(p2, list) and len(p1) == 2 and len(p2) == 2:
+            return (float(p1[0]), float(p1[1]), float(p2[0]), float(p2[1]))
+        if isinstance(p1, dict) and isinstance(p2, dict) and "x" in p1 and "y" in p1 and "x" in p2 and "y" in p2:
+            return (float(p1["x"]), float(p1["y"]), float(p2["x"]), float(p2["y"]))
+    if isinstance(box, dict) and "left_top" in box and "right_bottom" in box:
+        lt, rb = box["left_top"], box["right_bottom"]
+        if isinstance(lt, list) and isinstance(rb, list) and len(lt) == 2 and len(rb) == 2:
+            return (float(lt[0]), float(lt[1]), float(rb[0]), float(rb[1]))
+        if isinstance(lt, dict) and isinstance(rb, dict) and "x" in lt and "y" in lt and "x" in rb and "y" in rb:
+            return (float(lt["x"]), float(lt["y"]), float(rb["x"]), float(rb["y"]))
+    return None
+
+
+def _recipe_categories(recipe: dict) -> list[str]:
+    cats: list[str] = []
+    if isinstance(recipe.get("categories"), list) and recipe["categories"]:
+        cats.extend(c for c in recipe["categories"] if isinstance(c, str))
+    else:
+        cats.append(recipe.get("category") or "crafting")
+        for ac in recipe.get("additional_categories") or []:
+            if isinstance(ac, str) and ac not in cats:
+                cats.append(ac)
+    return cats
+
+
+def _entity_fluid_boxes(proto: dict) -> list[dict]:
+    boxes: list[dict] = []
+    if isinstance(proto.get("fluid_boxes"), list):
+        boxes.extend(b for b in proto["fluid_boxes"] if isinstance(b, dict))
+    elif isinstance(proto.get("fluid_boxes"), dict):
+        boxes.extend(b for b in proto["fluid_boxes"].values() if isinstance(b, dict))
+    if isinstance(proto.get("fluid_box"), dict):
+        boxes.append(proto["fluid_box"])
+    if isinstance(proto.get("output_fluid_box"), dict):
+        boxes.append(proto["output_fluid_box"])
+    return boxes
+
+
+def _collect_asset_strings(obj, out: list[str]) -> None:
+    if isinstance(obj, str):
+        if obj.startswith("__") and "/" in obj:
+            out.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _collect_asset_strings(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _collect_asset_strings(v, out)
+
+
+def _has_icon(proto: dict) -> bool:
+    icon = proto.get("icon")
+    if isinstance(icon, str) and icon.strip():
+        return True
+    icons = proto.get("icons")
+    if isinstance(icons, list) and any(isinstance(layer, dict) and layer.get("icon") for layer in icons):
+        return True
+    return False
+
+
+def _item_fuel_cats(ip: dict) -> list[str]:
+    cats = list(ip.get("fuel_categories") or [])
+    if not cats and ip.get("fuel_category"):
+        cats = [ip["fuel_category"]]
+    return cats
+
+
+def _recipe_has_icon(recipe: dict, all_items: dict[str, dict], all_fluids: dict[str, dict]) -> bool:
+    if _has_icon(recipe):
+        return True
+    mp = recipe.get("main_product")
+    if mp == "":
+        return False
+    results = recipe.get("results") or []
+    prod_name: str | None = None
+    prod_type: str | None = None
+    if isinstance(mp, str) and mp:
+        prod_name = mp
+        for res in results:
+            if isinstance(res, dict) and res.get("name") == mp:
+                prod_type = res.get("type")
+                break
+    elif len(results) == 1 and isinstance(results[0], dict):
+        prod_name = results[0].get("name")
+        prod_type = results[0].get("type")
+    if not prod_name:
+        return False
+    if prod_type == "fluid":
+        prod = all_fluids.get(prod_name)
+    elif prod_type == "item":
+        prod = all_items.get(prod_name)
+    else:
+        prod = all_items.get(prod_name) or all_fluids.get(prod_name)
+    return isinstance(prod, dict) and _has_icon(prod)
+
+
+def _tech_reachability(all_techs: dict[str, dict]) -> tuple[set[str], dict[str, str]]:
+    """Return (reachable_techs, blocked_reasons) across all technologies.
+
+    `blocked_reasons` maps unreachable tech names to the blocking cause when blocked by
+    `enabled = false` or a hidden/disabled prerequisite (dangling/cyclic prereqs are reported
+    separately as ERRORs).
+    """
+    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
+    reachable: dict[str, bool] = {}
+    blocked: dict[str, str] = {}
+
+    def visit(tname: str) -> bool:
+        st = state.get(tname, 0)
+        if st == 2:
+            return reachable[tname]
+        if st == 1:
+            return False  # cycle
+        state[tname] = 1
+        tp = all_techs.get(tname)
+        if not isinstance(tp, dict):
+            state[tname] = 2
+            reachable[tname] = False
+            return False
+        if tp.get("hidden"):
+            state[tname] = 2
+            reachable[tname] = False
+            return False
+        if tp.get("enabled") is False:
+            blocked[tname] = "technology has enabled=false"
+            state[tname] = 2
+            reachable[tname] = False
+            return False
+
+        ok = True
+        for pre in tp.get("prerequisites") or []:
+            if not isinstance(pre, str) or pre not in all_techs:
+                ok = False
+                continue
+            pre_proto = all_techs[pre]
+            if not isinstance(pre_proto, dict):
+                ok = False
+                continue
+            if pre_proto.get("hidden"):
+                blocked.setdefault(tname, f"depends on hidden technology '{pre}'")
+                ok = False
+            elif pre_proto.get("enabled") is False:
+                blocked.setdefault(tname, f"depends on disabled technology '{pre}'")
+                ok = False
+            elif not visit(pre):
+                if pre in blocked:
+                    blocked.setdefault(tname, f"prerequisite '{pre}' is unreachable ({blocked[pre]})")
+                ok = False
+
+        state[tname] = 2
+        reachable[tname] = ok
+        return ok
+
+    for name in sorted(all_techs):
+        visit(name)
+
+    return {k for k, v in reachable.items() if v}, blocked
+
+
+def audit_prototypes(
+    dump: dict,
+    mod_dir: str | Path | None = None,
+    *,
+    prefix: str | None = None,
+    baseline_dump: dict | None = None,
+    mod_name: str | None = None,
+    has_with_mods: bool = False,
+    baseline_error: str = "",
+    extra_mod_dirs: list[str] | None = None,
+) -> list[Finding]:
+    """Audit resolved Factorio 2.1 prototypes for ownership, locale, tiles, icons, recipes, entities, and tech reachability."""
+    findings: list[Finding] = []
+    if mod_name is None and mod_dir is not None:
+        try:
+            mod_name = validator.read_info(str(mod_dir))["name"]
+        except (FileNotFoundError, ValueError, OSError):
+            mod_name = Path(mod_dir).name
+    mod_label = mod_name or "prototypes"
+
+    ownership = resolve_prototype_ownership(
+        dump,
+        baseline_dump=baseline_dump,
+        prefix=prefix,
+        has_with_mods=has_with_mods,
+        baseline_error=baseline_error,
+    )
+    if ownership.mode == "uncertain":
+        findings.append(
+            Finding(
+                "WARN",
+                "ownership-uncertain",
+                mod_label,
+                ownership.reason,
+                "pass --prefix P to select owned prototypes without a baseline dump",
+            )
+        )
+        return findings
+
+    if ownership.mode == "prefix" and baseline_error:
+        findings.append(
+            Finding(
+                "WARN",
+                "ownership-uncertain",
+                mod_label,
+                baseline_error,
+                "unprefixed prototype check was skipped because the baseline dump failed",
+            )
+        )
+    elif ownership.mode == "inferred":
+        findings.append(
+            Finding(
+                "INFO",
+                "ownership-inferred",
+                mod_label,
+                f"inferred ownership with companion mod(s): {ownership.added_count} target-dependent addition(s), "
+                f"{ownership.modified_count} modified pre-existing prototype(s) ({ownership.reason})",
+            )
+        )
+    elif ownership.mode == "exact" and (ownership.added_count or ownership.modified_count):
+        findings.append(
+            Finding(
+                "INFO",
+                "ownership-summary",
+                mod_label,
+                f"baseline diff: {ownership.added_count} added prototype(s), "
+                f"{ownership.modified_count} modified pre-existing prototype(s)",
+            )
+        )
+
+    # Flag unprefixed additions when both --prefix and a baseline dump are provided
+    if prefix is not None and baseline_dump is not None:
+        for ptype in sorted(ownership.added):
+            for name in sorted(ownership.added[ptype]):
+                if not name.startswith(prefix):
+                    findings.append(
+                        Finding(
+                            "WARN",
+                            "unprefixed-prototype",
+                            f"{ptype}/{name}",
+                            f"added prototype '{name}' does not start with expected prefix {prefix!r}",
+                            "prefix custom prototype names to avoid collisions with other mods",
+                        )
+                    )
+
+    # English locale coverage (reuses validator.lint_locale_against_dump)
+    if mod_dir is not None:
+        locale_issues = validator.lint_locale_against_dump(
+            dump,
+            str(mod_dir),
+            prefix=prefix if baseline_dump is None else None,
+            baseline_dump=baseline_dump,
+            extra_mod_dirs=extra_mod_dirs,
+        )
+        for issue in locale_issues:
+            findings.append(Finding(issue.severity, issue.rule, issue.path, issue.message))
+
+    item_types, entity_types = validator.derive_proto_categories()
+
+    # Global lookup indexes across all loaded prototypes
+    all_items: dict[str, dict] = {}
+    owned_items: dict[str, dict] = {}
+    for it in item_types:
+        for name, proto in (dump.get(it) or {}).items():
+            if not isinstance(proto, dict):
+                continue
+            all_items[name] = proto
+            if ownership.owns(it, name):
+                owned_items[name] = proto
+
+    all_fluids: dict[str, dict] = {
+        name: proto for name, proto in (dump.get("fluid") or {}).items() if isinstance(proto, dict)
+    }
+    all_entities: dict[str, tuple[str, dict]] = {}
+    owned_entities: dict[str, tuple[str, dict]] = {}
+    for et in entity_types:
+        for name, proto in (dump.get(et) or {}).items():
+            if not isinstance(proto, dict):
+                continue
+            all_entities[name] = (et, proto)
+            if ownership.owns(et, name):
+                owned_entities[name] = (et, proto)
+
+    all_tiles: dict[str, dict] = {
+        name: proto for name, proto in (dump.get("tile") or {}).items() if isinstance(proto, dict)
+    }
+    all_recipes: dict[str, dict] = {
+        name: proto for name, proto in (dump.get("recipe") or {}).items() if isinstance(proto, dict)
+    }
+    all_techs: dict[str, dict] = {
+        name: proto for name, proto in (dump.get("technology") or {}).items() if isinstance(proto, dict)
+    }
+    all_subgroups: set[str] = set((dump.get("item-subgroup") or {}).keys())
+
+    # 1. Shared tile layers (Factorio groups tile rendering order by (layer_group or "ground-natural", layer))
+    tiles_by_layer: dict[tuple[str, int], list[str]] = {}
+    for tname, tp in sorted(all_tiles.items()):
+        layer = tp.get("layer")
+        if isinstance(layer, int) and not isinstance(layer, bool):
+            group = tp.get("layer_group") or "ground-natural"
+            tiles_by_layer.setdefault((group, layer), []).append(tname)
+    for (group, layer), names in sorted(tiles_by_layer.items()):
+        if len(names) <= 1:
+            continue
+        owned_in_bucket = [n for n in names if ownership.owns("tile", n) and not all_tiles[n].get("hidden")]
+        if owned_in_bucket:
+            findings.append(
+                Finding(
+                    "WARN",
+                    "shared-tile-layer",
+                    ",".join(owned_in_bucket),
+                    f"tile layer ({group}, {layer}) shared by: {', '.join(names)}",
+                    "give each custom tile a distinct 'layer' so borders render deterministically",
+                )
+            )
+
+    # 2. Collect crafting machines, hand-crafting categories, and global tech reachability / unlocks
+    hand_cats: set[str] = set()
+    for ch in (dump.get("character") or {}).values():
+        if isinstance(ch, dict):
+            hand_cats.update(ch.get("crafting_categories") or [])
+
+    crafters_by_cat: dict[str, list[tuple[str, dict, int, int, int]]] = {}
+    for et in ("assembling-machine", "furnace", "rocket-silo"):
+        for ename, eproto in (dump.get(et) or {}).items():
+            if not isinstance(eproto, dict) or eproto.get("hidden"):
+                continue
+            fbs = _entity_fluid_boxes(eproto)
+            n_in = sum(1 for b in fbs if b.get("production_type") in ("input", "input-output"))
+            n_out = sum(1 for b in fbs if b.get("production_type") in ("output", "input-output"))
+            n_tot = sum(1 for b in fbs if b.get("production_type") in ("input", "output", "input-output"))
+            for cat in eproto.get("crafting_categories") or []:
+                crafters_by_cat.setdefault(cat, []).append((ename, eproto, n_in, n_out, n_tot))
+
+    all_recipe_unlockers: dict[str, list[str]] = {}
+    for tname, tp in sorted(all_techs.items()):
+        for eff in tp.get("effects") or []:
+            if isinstance(eff, dict) and eff.get("type") == "unlock-recipe":
+                r = eff.get("recipe")
+                if isinstance(r, str):
+                    all_recipe_unlockers.setdefault(r, []).append(tname)
+
+    reachable_techs, blocked_techs = _tech_reachability(all_techs)
+
+    # 3. Recipes: crafters, fluid-box capacity, icons, reachability, spoilage, subgroups & UI order
+    order_map: dict[tuple[str, str, str], list[str]] = {}
+    for rname, r in sorted(all_recipes.items()):
+        if not ownership.owns("recipe", rname) or r.get("hidden"):
+            continue
+        ings = r.get("ingredients") or []
+        results = r.get("results") or []
+        n_fi = sum(1 for x in ings if isinstance(x, dict) and x.get("type") == "fluid")
+        n_fo = sum(1 for x in results if isinstance(x, dict) and x.get("type") == "fluid")
+        cats = _recipe_categories(r)
+
+        can_hand = (n_fi == 0 and n_fo == 0) and any(c in hand_cats for c in cats)
+        machines = [m for c in cats for m in crafters_by_cat.get(c, [])]
+        if not can_hand and not machines:
+            findings.append(
+                Finding(
+                    "ERROR",
+                    "recipe-no-crafter",
+                    f"recipe/{rname}",
+                    f"no non-hidden machine handles categories {cats}",
+                )
+            )
+        elif n_fi > 0 or n_fo > 0:
+            capable = [
+                m[0] for m in machines
+                if m[2] >= n_fi and m[3] >= n_fo and m[4] >= (n_fi + n_fo)
+            ]
+            if not capable:
+                findings.append(
+                    Finding(
+                        "ERROR",
+                        "recipe-fluidbox-shortfall",
+                        f"recipe/{rname}",
+                        f"needs {n_fi} fluid input(s) and {n_fo} fluid output(s), but no matching machine in {cats} has enough fluid_boxes",
+                    )
+                )
+
+        if not _recipe_has_icon(r, all_items, all_fluids):
+            findings.append(
+                Finding(
+                    "ERROR",
+                    "missing-icon",
+                    f"recipe/{rname}",
+                    "recipe has neither icon/icons nor a resolvable main/single product icon",
+                )
+            )
+
+        if r.get("enabled", True) is False:
+            unlockers = all_recipe_unlockers.get(rname, [])
+            if not unlockers:
+                findings.append(
+                    Finding(
+                        "WARN",
+                        "recipe-unreachable",
+                        f"recipe/{rname}",
+                        "recipe has enabled=false and is not unlocked by any technology",
+                        "unlock it in a technology effect or set enabled=true / hidden=true",
+                    )
+                )
+            elif not any(t in reachable_techs for t in unlockers):
+                findings.append(
+                    Finding(
+                        "WARN",
+                        "recipe-unreachable",
+                        f"recipe/{rname}",
+                        f"recipe is only unlocked by unreachable technology/technologies: {', '.join(sorted(unlockers))}",
+                    )
+                )
+
+        # Spoilage freshness check for spoilable-in -> spoilable-out recipes
+        spoil_ins = {
+            x["name"] for x in ings
+            if isinstance(x, dict) and x.get("type", "item") == "item"
+            and isinstance(x.get("name"), str)
+            and ((all_items.get(x["name"]) or {}).get("spoil_ticks") or 0) > 0
+        }
+        if spoil_ins and not r.get("result_is_always_fresh"):
+            for res in results:
+                if not isinstance(res, dict) or res.get("type", "item") != "item":
+                    continue
+                res_name = res.get("name", "")
+                if ((all_items.get(res_name) or {}).get("spoil_ticks") or 0) > 0 and not res.get("always_fresh"):
+                    if res_name in spoil_ins:
+                        findings.append(
+                            Finding(
+                                "ERROR",
+                                "spoilage-decay-loop",
+                                f"recipe/{rname}",
+                                f"self-feeding spoilable item '{res_name}' lacks always_fresh / result_is_always_fresh (loop decays to 0% freshness)",
+                            )
+                        )
+                    else:
+                        findings.append(
+                            Finding(
+                                "WARN",
+                                "spoilage-freshness",
+                                f"recipe/{rname}",
+                                f"spoilable output '{res_name}' inherits freshness from {sorted(spoil_ins)} (set always_fresh if unintended)",
+                            )
+                        )
+
+        sg = r.get("subgroup")
+        if sg and sg not in all_subgroups:
+            findings.append(Finding("ERROR", "dangling-subgroup", f"recipe/{rname}", f"subgroup {sg!r} does not exist"))
+        if len(results) > 1 and not r.get("main_product") and not r.get("order"):
+            findings.append(
+                Finding(
+                    "WARN",
+                    "recipe-ui-order",
+                    f"recipe/{rname}",
+                    "multi-output recipe has neither main_product nor order (sorts arbitrarily in crafting/Factoriopedia)",
+                )
+            )
+        if sg and r.get("order"):
+            order_map.setdefault(("recipe", sg, r["order"]), []).append(f"recipe/{rname}")
+
+    # 4. Entities: boxes, pipe connections, minable, graphics, burner fuels
+    placeholder_entities = 0
+    total_owned_entities = 0
+    for ename, (et, ep) in sorted(owned_entities.items()):
+        if ep.get("hidden"):
+            continue
+        total_owned_entities += 1
+
+        cbox = _norm_box(ep.get("collision_box"))
+        sbox = _norm_box(ep.get("selection_box"))
+        if cbox and (cbox[0] >= cbox[2] or cbox[1] >= cbox[3]):
+            findings.append(Finding("ERROR", "invalid-box", f"{et}/{ename}", f"inverted collision_box {cbox}"))
+        if sbox and (sbox[0] >= sbox[2] or sbox[1] >= sbox[3]):
+            findings.append(Finding("ERROR", "invalid-box", f"{et}/{ename}", f"inverted selection_box {sbox}"))
+        if cbox and sbox:
+            eps = 1e-4
+            if sbox[0] > cbox[0] + eps or sbox[1] > cbox[1] + eps or sbox[2] < cbox[2] - eps or sbox[3] < cbox[3] - eps:
+                findings.append(
+                    Finding(
+                        "WARN",
+                        "selection-smaller-than-collision",
+                        f"{et}/{ename}",
+                        f"selection_box {sbox} does not enclose collision_box {cbox}",
+                    )
+                )
+
+        fbs = _entity_fluid_boxes(ep)
+        seen_pcs: set[tuple[float, float, int]] = set()
+        for idx, fb in enumerate(fbs):
+            if et in ("assembling-machine", "furnace", "lab") and not fb.get("pipe_covers"):
+                findings.append(
+                    Finding(
+                        "WARN",
+                        "missing-pipe-covers",
+                        f"{et}/{ename}",
+                        f"fluid_box[{idx}] has no pipe_covers (hurts visual clarity)",
+                    )
+                )
+            for pc in fb.get("pipe_connections") or []:
+                if not isinstance(pc, dict):
+                    continue
+                pos = pc.get("position")
+                direction = pc.get("direction")
+                if isinstance(pos, dict):
+                    pos = [pos.get("x", 0), pos.get("y", 0)]
+                if isinstance(pos, list) and len(pos) == 2 and direction is not None:
+                    px, py = float(pos[0]), float(pos[1])
+                    key = (round(px, 3), round(py, 3), int(direction))
+                    if pc.get("connection_type", "normal") == "normal":
+                        if key in seen_pcs:
+                            findings.append(
+                                Finding(
+                                    "ERROR",
+                                    "duplicate-pipe-connection",
+                                    f"{et}/{ename}",
+                                    f"overlapping pipe_connection at pos=({px}, {py}) dir={direction}",
+                                )
+                            )
+                        seen_pcs.add(key)
+                    if sbox:
+                        margin = 0.51
+                        if px < sbox[0] - margin or px > sbox[2] + margin or py < sbox[1] - margin or py > sbox[3] + margin:
+                            findings.append(
+                                Finding(
+                                    "ERROR",
+                                    "pipe-connection-oob",
+                                    f"{et}/{ename}",
+                                    f"pipe_connection ({px}, {py}) lies outside selection_box {sbox}",
+                                )
+                            )
+
+        minable = ep.get("minable")
+        if isinstance(minable, dict):
+            if minable.get("result") and minable["result"] not in all_items:
+                findings.append(
+                    Finding(
+                        "ERROR",
+                        "dangling-minable",
+                        f"{et}/{ename}",
+                        f"minable.result {minable['result']!r} does not exist",
+                    )
+                )
+            for mr in minable.get("results") or []:
+                if isinstance(mr, dict) and mr.get("type", "item") == "item" and mr.get("name") not in all_items:
+                    findings.append(
+                        Finding(
+                            "ERROR",
+                            "dangling-minable",
+                            f"{et}/{ename}",
+                            f"minable.results item {mr.get('name')!r} does not exist",
+                        )
+                    )
+
+        if et not in _NO_GRAPHICS_ENTITY_TYPES and not any(ep.get(k) for k in _ENTITY_GRAPHICS_KEYS):
+            findings.append(
+                Finding("WARN", "missing-entity-graphics", f"{et}/{ename}", "entity has no recognised graphics property")
+            )
+        if mod_name:
+            assets: list[str] = []
+            for k in _ENTITY_GRAPHICS_KEYS:
+                if ep.get(k):
+                    _collect_asset_strings(ep[k], assets)
+            if assets and not any(a.startswith(f"__{mod_name}__/") for a in assets):
+                placeholder_entities += 1
+
+        burner = ep.get("burner") or (ep.get("energy_source") if (ep.get("energy_source") or {}).get("type") == "burner" else None)
+        if isinstance(burner, dict):
+            fcats = list(burner.get("fuel_categories") or [])
+            if not fcats and burner.get("fuel_category"):
+                fcats = [burner["fuel_category"]]
+            if not fcats:
+                fcats = ["chemical"]
+            has_fuel = any(
+                not ip.get("hidden") and ip.get("fuel_value") and any(fc in fcats for fc in _item_fuel_cats(ip))
+                for ip in all_items.values()
+            )
+            if not has_fuel:
+                findings.append(
+                    Finding(
+                        "ERROR",
+                        "fuel-uncovered",
+                        f"{et}/{ename}",
+                        f"burner accepts fuel_categories={fcats}, but no non-hidden item provides that fuel",
+                    )
+                )
+
+    # 5. Items & Fluids: subgroups, order, icons, place_result roundtrip, place_as_tile, spoilage graph
+    placeholder_items = 0
+    total_owned_items = 0
+    for iname, ip in sorted(owned_items.items()):
+        if ip.get("hidden"):
+            continue
+        total_owned_items += 1
+
+        sg = ip.get("subgroup")
+        if sg and sg not in all_subgroups:
+            findings.append(Finding("ERROR", "dangling-subgroup", f"item/{iname}", f"subgroup {sg!r} does not exist"))
+        if sg and ip.get("order"):
+            order_map.setdefault(("item", sg, ip["order"]), []).append(f"item/{iname}")
+
+        if not _has_icon(ip):
+            findings.append(Finding("ERROR", "missing-icon", f"item/{iname}", "item has neither icon nor icons"))
+        elif mod_name:
+            iassets: list[str] = []
+            _collect_asset_strings(ip.get("icon") or ip.get("icons"), iassets)
+            if iassets and not any(a.startswith(f"__{mod_name}__/") for a in iassets):
+                placeholder_items += 1
+
+        pr = ip.get("place_result")
+        if pr:
+            if pr not in all_entities:
+                findings.append(Finding("ERROR", "dangling-place-result", f"item/{iname}", f"place_result {pr!r} not found"))
+            else:
+                _, ep = all_entities[pr]
+                minable = ep.get("minable") or {}
+                m_res = minable.get("result")
+                m_list = [r.get("name") for r in (minable.get("results") or []) if isinstance(r, dict)]
+                if m_res != iname and iname not in m_list:
+                    findings.append(
+                        Finding(
+                            "WARN",
+                            "minable-roundtrip",
+                            f"item/{iname}",
+                            f"places '{pr}' whose minable returns {m_res or m_list!r} instead of '{iname}'",
+                        )
+                    )
+
+        pat = ip.get("place_as_tile")
+        if isinstance(pat, dict) and pat.get("result") not in all_tiles:
+            findings.append(
+                Finding("ERROR", "dangling-place-tile", f"item/{iname}", f"place_as_tile.result {pat.get('result')!r} not found")
+            )
+
+        spoil_ticks = ip.get("spoil_ticks") or 0
+        spoil_res = ip.get("spoil_result")
+        if spoil_ticks > 0:
+            if not spoil_res and not ip.get("spoil_to_trigger_result"):
+                findings.append(
+                    Finding(
+                        "WARN",
+                        "spoilage-vanish",
+                        f"item/{iname}",
+                        f"spoil_ticks={spoil_ticks} has no spoil_result or spoil_to_trigger_result (item vanishes silently)",
+                    )
+                )
+            elif spoil_res and spoil_res not in all_items:
+                findings.append(
+                    Finding("ERROR", "spoilage-dangling", f"item/{iname}", f"spoil_result {spoil_res!r} does not exist")
+                )
+            elif spoil_res:
+                seen = {iname}
+                cur = spoil_res
+                while cur and cur in all_items:
+                    if cur in seen:
+                        findings.append(
+                            Finding("ERROR", "spoilage-cycle", f"item/{iname}", f"spoilage chain loops back to '{cur}'")
+                        )
+                        break
+                    seen.add(cur)
+                    cur = all_items[cur].get("spoil_result")
+
+    for fname, fp in sorted(all_fluids.items()):
+        if not ownership.owns("fluid", fname) or fp.get("hidden"):
+            continue
+        if not _has_icon(fp):
+            findings.append(Finding("ERROR", "missing-icon", f"fluid/{fname}", "fluid has neither icon nor icons"))
+        sg = fp.get("subgroup")
+        if sg and sg not in all_subgroups:
+            findings.append(Finding("ERROR", "dangling-subgroup", f"fluid/{fname}", f"subgroup {sg!r} does not exist"))
+        if sg and fp.get("order"):
+            order_map.setdefault(("item", sg, fp["order"]), []).append(f"fluid/{fname}")
+
+    for (kind, sg, ord_val), entries in sorted(order_map.items()):
+        if len(entries) > 1:
+            findings.append(
+                Finding(
+                    "WARN",
+                    "duplicate-order",
+                    f"subgroup/{sg}",
+                    f"duplicate {kind} order {ord_val!r} shared by {', '.join(sorted(entries))}",
+                )
+            )
+
+    # 6. Technologies: icons, prerequisites DAG, dangling unlocks/triggers/ingredients, reachability, duplicate unlocks
+    owned_tech_unlockers: dict[str, list[str]] = {}
+    owned_techs = sorted(t for t in all_techs if ownership.owns("technology", t))
+    for tname in owned_techs:
+        tp = all_techs[tname]
+        if not tp.get("hidden") and not _has_icon(tp):
+            findings.append(Finding("ERROR", "missing-icon", f"tech/{tname}", "technology has neither icon nor icons"))
+
+        for pre in tp.get("prerequisites") or []:
+            if pre not in all_techs:
+                findings.append(Finding("ERROR", "tech-dangling-prereq", f"tech/{tname}", f"prerequisite {pre!r} does not exist"))
+
+        for eff in tp.get("effects") or []:
+            if isinstance(eff, dict) and eff.get("type") == "unlock-recipe":
+                r = eff.get("recipe")
+                if r not in all_recipes:
+                    findings.append(Finding("ERROR", "tech-dangling-unlock", f"tech/{tname}", f"unlocks missing recipe {r!r}"))
+                else:
+                    owned_tech_unlockers.setdefault(r, []).append(tname)
+
+        trig = tp.get("research_trigger")
+        if isinstance(trig, dict):
+            tt = trig.get("type")
+            if tt in ("craft-item", "send-item-to-orbit"):
+                it_id = trig.get("item")
+                it_name = it_id.get("name") if isinstance(it_id, dict) else it_id
+                if it_name not in all_items:
+                    findings.append(Finding("ERROR", "tech-dangling-trigger", f"tech/{tname}", f"{tt} trigger {it_name!r} missing"))
+            elif tt == "craft-fluid" and trig.get("fluid") not in all_fluids:
+                findings.append(Finding("ERROR", "tech-dangling-trigger", f"tech/{tname}", f"craft-fluid trigger {trig.get('fluid')!r} missing"))
+            elif tt in ("build-entity", "mine-entity"):
+                en_id = trig.get("entity")
+                en_name = en_id.get("name") if isinstance(en_id, dict) else en_id
+                if en_name not in all_entities:
+                    findings.append(Finding("ERROR", "tech-dangling-trigger", f"tech/{tname}", f"{tt} trigger {en_name!r} missing"))
+
+        unit = tp.get("unit")
+        if isinstance(unit, dict):
+            for ing in unit.get("ingredients") or []:
+                pack_name = None
+                if isinstance(ing, list) and ing and isinstance(ing[0], str):
+                    pack_name = ing[0]
+                elif isinstance(ing, dict) and isinstance(ing.get("name"), str):
+                    pack_name = ing["name"]
+                if pack_name and pack_name not in all_items:
+                    findings.append(
+                        Finding("ERROR", "tech-dangling-ingredient", f"tech/{tname}", f"science pack {pack_name!r} does not exist")
+                    )
+
+        if not tp.get("hidden") and tname in blocked_techs:
+            findings.append(Finding("WARN", "tech-unreachable", f"tech/{tname}", blocked_techs[tname]))
+
+    # Single O(V+E) three-colour DFS (0=unvisited, 1=visiting, 2=done) for tech prerequisite cycles
+    color: dict[str, int] = {}
+    for start_t in owned_techs:
+        if color.get(start_t, 0) != 0:
+            continue
+        color[start_t] = 1
+        dfs_stack = [(start_t, iter(all_techs[start_t].get("prerequisites") or []))]
+        while dfs_stack:
+            cur_t, it_p = dfs_stack[-1]
+            try:
+                nxt_p = next(it_p)
+                st = color.get(nxt_p, 0)
+                if st == 1:
+                    findings.append(Finding("ERROR", "tech-cycle", f"tech/{cur_t}", f"prerequisite cycle through '{nxt_p}'"))
+                elif st == 0 and nxt_p in all_techs:
+                    color[nxt_p] = 1
+                    dfs_stack.append((nxt_p, iter(all_techs[nxt_p].get("prerequisites") or [])))
+            except StopIteration:
+                color[cur_t] = 2
+                dfs_stack.pop()
+
+    # Duplicate recipe unlocks involving owned recipes or owned technologies
+    checked_unlock_recipes = set(owned_tech_unlockers) | {r for r in all_recipe_unlockers if ownership.owns("recipe", r)}
+    for rname in sorted(checked_unlock_recipes):
+        tlist = all_recipe_unlockers.get(rname, [])
+        if len(tlist) > 1:
+            findings.append(
+                Finding("WARN", "tech-duplicate-unlock", f"recipe/{rname}", f"unlocked by multiple technologies: {', '.join(tlist)}")
+            )
+
+    if mod_name and (total_owned_entities or total_owned_items):
+        findings.append(
+            Finding(
+                "INFO",
+                "placeholder-art",
+                mod_name,
+                f"placeholder vanilla art remaining: {placeholder_entities}/{total_owned_entities} entities, "
+                f"{placeholder_items}/{total_owned_items} items",
             )
         )
 

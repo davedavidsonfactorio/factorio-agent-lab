@@ -7,7 +7,7 @@ import mod_builder
 import test_runner
 from conftest import FIXTURES, ROOT, engine
 
-pytestmark = engine
+pytestmark = [pytest.mark.engine, engine]
 
 
 @pytest.fixture(scope="module")
