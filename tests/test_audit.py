@@ -1347,9 +1347,23 @@ end)
     assert gui_info
     msg = gui_info[0]["message"]
     assert "snapshot" in msg and "PASS" not in msg
-    assert "top.alf-hud" in msg and "top.alf-hud-v2" in msg
-    assert "goal.alf-cfg-seen" in msg
+    import re as _re
+    m_snap = _re.search(r"gui_before=([^\s(]*)\(\d+\)\s+gui_after=([^\s(]*)\(\d+\)", msg)
+    assert m_snap, msg
+    before_roots = set(filter(None, m_snap.group(1).split(",")))
+    after_roots = set(filter(None, m_snap.group(2).split(",")))
+    assert "top.alf-hud" in before_roots and "top.alf-hud" not in after_roots
+    assert "top.alf-hud-v2" in after_roots and "top.alf-hud-v2" not in before_roots
+    assert "goal.alf-cfg-seen" in before_roots and "goal.alf-cfg-seen" in after_roots
     assert "translations=2/2" in msg
+
+    # Explicitly supplied uncertain ownership must emit ownership-uncertain WARN (not silently report PASS 0/0)
+    unc_findings = audit.audit_live(
+        mod_dir,
+        ticks=20,
+        ownership=audit.PrototypeOwnership(mode="uncertain", reason="explicit baseline failure"),
+    )
+    assert any(f.rule == "ownership-uncertain" and f.severity == "WARN" for f in unc_findings)
 
     # Add the missing locale key and re-run without --prefix (baseline-diff ownership) -> passes cleanly!
     (mod_dir / "locale" / "en" / "locale.cfg").write_text(

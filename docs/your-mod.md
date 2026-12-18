@@ -181,9 +181,10 @@ Ideas and friction reports are welcome: open an issue with the "Tried it on my m
 - `lab mod audit path/to/mod live` runs a Freeplay `--create` save, a save/load
   `--benchmark-consistency` run (`--ticks N`, default 130), and an ephemeral
   `agent-lab-audit-probe` `--test-save` run that triggers `on_configuration_changed`,
-  walks all player GUI roots before and after tick refreshes, calls
-  `game.check_consistency()`, and verifies runtime `request_translations()` for owned
-  non-hidden prototypes.
+  walks all six player GUI roots (`top`, `left`, `center`, `goal`, `screen`, `relative`)
+  before and after tick refreshes, calls `game.check_consistency()`, and verifies
+  runtime `request_translations()` for owned non-hidden `localised_name` strings
+  across `item`, `fluid`, `entity`, `recipe`, `technology`, and `tile`.
 
 These are heuristics. For example, a mod that needs no migrations can safely
 omit a configuration change handler. Inspect findings before using `--strict`

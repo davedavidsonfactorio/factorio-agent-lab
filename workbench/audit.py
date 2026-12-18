@@ -2122,26 +2122,27 @@ def audit_engine(
                 has_with_mods=bool(with_mods),
                 baseline_error=baseline_error,
             )
-            if ownership.mode == "uncertain":
-                preamble.append(
-                    Finding(
-                        "WARN",
-                        "ownership-uncertain",
-                        mod_name,
-                        ownership.reason,
-                        "pass --prefix P to scope tile and locale diagnostics without a baseline dump",
-                    )
+    if not all_mods and prefix is None and ownership is not None:
+        if ownership.mode == "uncertain":
+            preamble.append(
+                Finding(
+                    "WARN",
+                    "ownership-uncertain",
+                    mod_name,
+                    ownership.reason,
+                    "pass --prefix P to scope tile and locale diagnostics without a baseline dump",
                 )
-            elif ownership.mode == "inferred":
-                preamble.append(
-                    Finding(
-                        "INFO",
-                        "ownership-inferred",
-                        mod_name,
-                        f"inferred ownership with companion mod(s): {ownership.added_count} target-dependent addition(s), "
-                        f"{ownership.modified_count} modified pre-existing prototype(s) ({ownership.reason})",
-                    )
+            )
+        elif ownership.mode == "inferred":
+            preamble.append(
+                Finding(
+                    "INFO",
+                    "ownership-inferred",
+                    mod_name,
+                    f"inferred ownership with companion mod(s): {ownership.added_count} target-dependent addition(s), "
+                    f"{ownership.modified_count} modified pre-existing prototype(s) ({ownership.reason})",
                 )
+            )
 
     work = tempfile.mkdtemp(prefix="lab-audit-eng-")
     try:
@@ -2452,6 +2453,7 @@ def audit_live(
             has_with_mods=bool(with_mods),
             baseline_error=baseline_error,
         )
+    if prefix is None and ownership is not None:
         if ownership.mode == "uncertain":
             findings.append(
                 Finding(
