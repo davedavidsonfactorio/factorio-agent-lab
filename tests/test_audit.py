@@ -289,3 +289,27 @@ local function reset()
 end
 """})
     assert [f.subject for f in audit.audit_static(mod)] == ["control.lua:5"]
+
+
+def test_load_global_access(tmp_path):
+    mod = _mk_mod(tmp_path, {"control.lua": """
+local function factory() return game.tick end
+script.on_load(factory.handler)
+script.on_load(factory())
+script.on_load(function() local t = {storage = 1} end)
+script.on_load(function() storage = storage or {} end)
+script.on_load(function() log("tick=" .. game.tick) end)
+"""})
+    assert [f.subject for f in audit.audit_static(mod)] == ["control.lua:6", "control.lua:7"]
+
+
+def test_multi_assignment_and_group_suppression(tmp_path):
+    mod = _mk_mod(tmp_path, {"control.lua": """
+local count = 0
+local function update()
+  ok, count = pcall(work)
+end
+script.on_event(defines.events.on_built_entity, build) -- lab:allow-incomplete-build-events
+script.on_event(defines.events.on_robot_built_entity, build)
+"""})
+    assert _rules(audit.audit_static(mod)) == {"mutable-module-local"}

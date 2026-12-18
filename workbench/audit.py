@@ -151,6 +151,10 @@ def _lua_token_stream(cleaned: str) -> list[tuple[str, int]]:
                 j += 1
             toks.append((cleaned[i:j], line))
             i = j
+        elif cleaned.startswith("..", i):
+            op = "..." if cleaned.startswith("...", i) else ".."
+            toks.append((op, line))
+            i += len(op)
         elif ch in "(){}[],;=.:+-*/%^":
             if ch == "=" and i + 1 < n and cleaned[i + 1] == "=":
                 toks.append(("==", line))
@@ -234,10 +238,15 @@ def _extract_on_load_bodies(cleaned: str, directive_lines: list[str]) -> list[tu
             call_line = toks[i][1]
             if not _allowed(directive_lines[call_line - 1], "unsafe-on-load"):
                 arg_tok = toks[i + 4][0]
-                span = _extract_block_from_toks(toks, i + 4) if arg_tok == "function" else named_fns.get(arg_tok)
+                span = None
+                if arg_tok == "function":
+                    span = _extract_block_from_toks(toks, i + 4)
+                elif i + 5 < n and toks[i + 5][0] == ")":
+                    span = named_fns.get(arg_tok)
                 if span:
                     start, stop = span
                     body = []
+                    braces = 0
                     while start < stop:
                         token = toks[start][0]
                         if token == "function":
@@ -246,6 +255,13 @@ def _extract_on_load_bodies(cleaned: str, directive_lines: list[str]) -> list[tu
                                 start = nested[1] + 1
                                 continue
                         if token in {"game", "rendering", "storage"} and body and body[-1] in {".", ":"}:
+                            token = "_field"
+                        if token == "{":
+                            braces += 1
+                        elif token == "}":
+                            braces -= 1
+                        if token == "storage" and body and (body[-1] == "local" or
+                                (braces and body[-1] in {"{", ",", ";"} and toks[start + 1][0] == "=")):
                             token = "_field"
                         body.append(token)
                         start += 1
@@ -489,7 +505,7 @@ def _audit_mutable_module_locals(cleaned: str, directive_lines: list[str], rel: 
         if fn_depth > 0:
             prev = toks[i - 1][0] if i > 0 else ""
             is_shadowed = any(tok in s for s in fn_shadowed)
-            if tok in top_locals and not (brace_depth and prev == ";") and nxt == "=" and prev not in (".", ":", "{", ",") and not is_shadowed:
+            if tok in top_locals and not (brace_depth and prev in ("{", ",", ";")) and nxt == "=" and prev not in (".", ":") and not is_shadowed:
                 # Allow canonical storage alias binding (`data = storage.data` in on_init/on_load)
                 if nxt2 != "storage" and not _allowed(directive_lines[ln - 1], "mutable-module-local"):
                     reassigned.setdefault(tok, (top_locals[tok], ln))
@@ -620,7 +636,7 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
                         "script.on_load() references 'rendering' (forbidden during on_load)",
                     )
                 )
-            if re.search(r"\bstorage(?:\s*\.\s*\w+|\s*\[[^\]]*\])+\s*=(?!=)", body):
+            if re.search(r"\bstorage(?:\s*\.\s*\w+|\s*\[[^\]]*\])*\s*=(?!=)", body):
                 findings.append(
                     Finding(
                         "ERROR",
@@ -666,8 +682,8 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
         "defines.events.on_entity_cloned",
     }
     present_built = built_events & set(all_event_regs)
-    sites = sorted({site for ev in present_built for site in all_event_regs[ev]} - suppressed_build_sites)
-    if sites:
+    sites = sorted({site for ev in present_built for site in all_event_regs[ev]})
+    if sites and suppressed_build_sites.isdisjoint(sites):
         missing_built = sorted(e.split(".")[-1] for e in (built_events - present_built))
         if missing_built:
             first_rel, first_ln = sites[0]
