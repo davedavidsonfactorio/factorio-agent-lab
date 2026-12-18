@@ -22,6 +22,8 @@ HARNESS_NAME = "agent-lab-harness"
 TESTS_MOD_NAME = "agent-lab-tests"
 # Generated in test instances to apply --settings / --setting overrides via settings-final-fixes.lua.
 SETTINGS_MOD_NAME = "agent-lab-settings"
+# Generated in live audit instances to walk player GUIs and request runtime translations.
+AUDIT_PROBE_MOD_NAME = "agent-lab-audit-probe"
 
 MOD_NAME = "factorio-agent-lab"
 TEMPLATE = "_template"
@@ -31,7 +33,7 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,31}$")
 # Mods that ship with the game but are not part of the free headless server. Always off in test instances.
 DLC_MODS = ["space-age", "quality", "elevated-rails", "recycler"]
 # Names a mod under test may not use: the runner's own mods, the game's.
-RESERVED_MOD_NAMES = frozenset({HARNESS_NAME, TESTS_MOD_NAME, SETTINGS_MOD_NAME, "base", "core", *DLC_MODS})
+RESERVED_MOD_NAMES = frozenset({HARNESS_NAME, TESTS_MOD_NAME, SETTINGS_MOD_NAME, AUDIT_PROBE_MOD_NAME, "base", "core", *DLC_MODS})
 
 
 def _candidates() -> list[str]:

@@ -481,6 +481,7 @@ def cmd_mod_audit(a) -> int:
     verify_prefix = getattr(a, "verify_prefix", False)
     all_mods = getattr(a, "all_mods", False)
     prefix_only = getattr(a, "prefix_only", False)
+    ticks = getattr(a, "ticks", None)
     json_out = getattr(a, "json_out", False)
     if a.mode == "static":
         disallowed = []
@@ -492,6 +493,8 @@ def cmd_mod_audit(a) -> int:
             disallowed.append("--all-mods")
         if prefix_only:
             disallowed.append("--prefix-only")
+        if ticks is not None:
+            disallowed.append("--ticks")
         if getattr(a, "with_mods", None):
             disallowed.append("--with")
         if getattr(a, "space_age", False):
@@ -508,13 +511,32 @@ def cmd_mod_audit(a) -> int:
             disallowed.append("--all-mods")
         if prefix_only:
             disallowed.append("--prefix-only")
+        if ticks is not None:
+            disallowed.append("--ticks")
         if disallowed:
             return _cli_err(f"mod audit proto: unsupported option(s) for proto mode: {', '.join(disallowed)}", json_out)
     elif a.mode == "engine":
+        disallowed = []
         if verify_prefix:
-            return _cli_err("mod audit engine: --verify-prefix is only supported for proto mode", json_out)
+            disallowed.append("--verify-prefix")
+        if ticks is not None:
+            disallowed.append("--ticks")
+        if disallowed:
+            return _cli_err(f"mod audit engine: unsupported option(s) for engine mode: {', '.join(disallowed)}", json_out)
         if all_mods and prefix_only:
             return _cli_err("mod audit engine: --all-mods cannot be combined with --prefix-only", json_out)
+    elif a.mode == "live":
+        disallowed = []
+        if verify_prefix:
+            disallowed.append("--verify-prefix")
+        if all_mods:
+            disallowed.append("--all-mods")
+        if prefix_only:
+            disallowed.append("--prefix-only")
+        if disallowed:
+            return _cli_err(f"mod audit live: unsupported option(s) for live mode: {', '.join(disallowed)}", json_out)
+        if ticks is not None and ticks < 1:
+            return _cli_err("mod audit live: --ticks must be a positive integer", json_out)
 
     if prefix is not None and not prefix:
         return _cli_err("mod audit: --prefix must not be empty", json_out)
@@ -572,6 +594,16 @@ def cmd_mod_audit(a) -> int:
             disabled=_disabled(a),
             all_mods=all_mods,
             prefix_only_unused=prefix_only,
+        )
+    elif a.mode == "live":
+        findings = audit.audit_live(
+            mods[main_name],
+            prefix=prefix,
+            with_mods=with_mods_map,
+            overrides=overrides,
+            factorio=a.factorio,
+            disabled=_disabled(a),
+            ticks=130 if ticks is None else ticks,
         )
 
     errors = sum(f.severity == "ERROR" for f in findings)
@@ -1268,16 +1300,18 @@ def _add_mod_parsers(sub) -> None:
     p = msub.add_parser("agents", help="print the AGENTS.md block that tells your agent how to use the engine")
     p.set_defaults(fn=cmd_mod_agents)
 
-    p = msub.add_parser("audit", help="audit runtime Lua, changelogs, resolved prototypes, and engine diagnostics")
+    p = msub.add_parser("audit", help="audit runtime Lua, changelogs, prototypes, engine diagnostics, and live GUI")
     common_args(p)
-    p.add_argument("mode", choices=["static", "proto", "engine"])
-    p.add_argument("--prefix", help="prototype name prefix to audit (fast 1-dump path; omit for baseline-diff ownership)")
+    p.add_argument("mode", choices=["static", "proto", "engine", "live"])
+    p.add_argument("--prefix", help="prototype name prefix to audit (fast path; omit for baseline-diff ownership)")
     p.add_argument("--verify-prefix", action="store_true",
                    help="with --prefix in proto mode, also diff against baseline to flag unprefixed additions")
     p.add_argument("--all-mods", action="store_true",
                    help="engine mode: include vanilla/dependency tile, mipmap, and locale warnings")
     p.add_argument("--prefix-only", action="store_true",
                    help="engine mode: only report unused prototype properties matching --prefix / owned prototypes")
+    p.add_argument("--ticks", type=int, default=None,
+                   help="live mode: simulation ticks for consistency benchmark and player GUI probe (default: 130)")
     p.add_argument("--strict", action="store_true", help="treat warnings as errors")
     p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_mod_audit)

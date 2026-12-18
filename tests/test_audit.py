@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 
@@ -1218,3 +1219,120 @@ data:extend({item, tile})
     out_all = json.loads(capsys.readouterr().out)
     assert rc_all == 1
     assert any(f["subject"] == "item/aef-widget" and f["rule"] == "locale-unresolved" for f in out_all["findings"])
+
+
+# ---------------------------------------------------------------------------
+# 5. Live Player-Present GUI, Translation, Consistency & Save/Load Audit
+# ---------------------------------------------------------------------------
+
+def test_parse_live_log_unit():
+    import test_runner
+
+    body = (
+        '   1.100 Script @__agent-lab-audit-probe__/control.lua:80: LAB-AUDIT SUMMARY gui_roots=top.my-hud gui_nodes=3 translations=2/2 missing=1 tick=140\n'
+        '   1.101 Script @__agent-lab-audit-probe__/control.lua:84: LAB-AUDIT MISSING-LOCALE {"item-name.demo-missing"}\n'
+        '   1.102 Test failed at tick 140\n'
+    )
+    log_text = body + test_runner.STDOUT_MARK + body
+    findings = audit.parse_live_probe_log(1, log_text, "demo")
+    untrans = [f for f in findings if f.rule == "live-untranslated"]
+    assert len(untrans) == 1 and "demo-missing" in untrans[0].message
+    summaries = [f for f in findings if f.rule == "live-player-gui" and f.severity == "INFO"]
+    assert len(summaries) == 1 and "gui_nodes=3" in summaries[0].message
+    # Do not add spurious generic crash error when summary + missing-locale explain the non-zero exit
+    assert not any(f.rule == "live-player-gui" and f.severity == "ERROR" for f in findings)
+
+    # Non-zero exit without summary reports live-player-gui ERROR
+    crash = audit.parse_live_probe_log(1, "Error while running event on_tick: boom", "demo")
+    assert any(f.rule == "live-player-gui" and f.severity == "ERROR" for f in crash)
+
+    # Exit 0 without Test passed line (e.g. timed out ticks) reports ERROR
+    not_passed = audit.parse_live_probe_log(0, "Ran 250 ticks without the test finishing", "demo")
+    assert any(f.rule == "live-player-gui" and f.severity == "ERROR" for f in not_passed)
+
+
+def test_cli_live_flag_validation(tmp_path, capsys):
+    mod = _mk_mod(tmp_path, {
+        "info.json": '{"name":"sample","version":"0.1.0","title":"Sample","author":"test","factorio_version":"2.1"}',
+    })
+    assert lab.main(["mod", "audit", str(mod), "live", "--ticks", "0", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert lab.main(["mod", "audit", str(mod), "static", "--ticks", "60", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert lab.main(["mod", "audit", str(mod), "live", "--all-mods", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert lab.main(["mod", "audit", str(mod), "live", "--verify-prefix", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+@pytest.mark.engine
+def test_engine_live_audit_hello_mod_and_gui_fixture(tmp_path, capsys):
+    """Real Factorio 2.1 live audit: Freeplay create, --benchmark-consistency, GUI walk, and live translation probe."""
+    import common
+
+    # 1. examples/hello-mod passes live audit cleanly
+    hello_dir = os.path.join(common.ROOT, "examples", "hello-mod")
+    rc_hello = lab.main(["mod", "audit", hello_dir, "live", "--ticks", "20", "--json"])
+    out_hello = json.loads(capsys.readouterr().out)
+    assert rc_hello == 0, out_hello
+    rules_hello = {f["rule"] for f in out_hello["findings"]}
+    assert "live-benchmark" in rules_hello
+    assert "live-player-gui" in rules_hello
+
+    # 2. Synthetic mod with a real player GUI + one untranslated item
+    mod_dir = _mk_mod(tmp_path / "live_mod", {
+        "info.json": json.dumps({
+            "name": "audit-live-fixture",
+            "version": "0.1.0",
+            "title": "Audit Live Fixture",
+            "author": "test",
+            "factorio_version": "2.1",
+            "dependencies": ["base >= 2.1"],
+        }),
+        "data.lua": """
+local ok_item = table.deepcopy(data.raw.item["iron-plate"])
+ok_item.name = "alf-good"
+local bad_item = table.deepcopy(data.raw.item["iron-plate"])
+bad_item.name = "alf-missing-loc"
+data:extend({ok_item, bad_item})
+""",
+        "control.lua": """
+local function ensure_gui(p)
+  if not p.gui.top["alf-hud"] then
+    local frame = p.gui.top.add{type = "frame", name = "alf-hud", caption = "HUD"}
+    frame.add{type = "label", name = "alf-lbl", caption = "OK"}
+  end
+end
+script.on_init(function()
+  for _, p in pairs(game.players) do ensure_gui(p) end
+end)
+script.on_configuration_changed(function()
+  for _, p in pairs(game.players) do ensure_gui(p) end
+end)
+script.on_event(defines.events.on_player_created, function(ev)
+  local p = game.get_player(ev.player_index)
+  if p then ensure_gui(p) end
+end)
+""",
+        "locale/en/locale.cfg": "[item-name]\nalf-good=ALF Good\n",
+    })
+
+    rc = lab.main(["mod", "audit", str(mod_dir), "live", "--prefix", "alf-", "--ticks", "20", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 1, out
+    untrans = [f for f in out["findings"] if f["rule"] == "live-untranslated"]
+    assert len(untrans) == 1 and "alf-missing-loc" in untrans[0]["message"]
+    gui_info = [f for f in out["findings"] if f["rule"] == "live-player-gui" and f["severity"] == "INFO"]
+    assert gui_info and "top.alf-hud" in gui_info[0]["message"] and "translations=2/2" in gui_info[0]["message"]
+
+    # Add the missing locale key and re-run without --prefix (baseline-diff ownership) -> passes cleanly!
+    (mod_dir / "locale" / "en" / "locale.cfg").write_text(
+        "[item-name]\nalf-good=ALF Good\nalf-missing-loc=ALF Fixed\n",
+        encoding="utf-8",
+    )
+    rc_ok = lab.main(["mod", "audit", str(mod_dir), "live", "--ticks", "20", "--json"])
+    out_ok = json.loads(capsys.readouterr().out)
+    assert rc_ok == 0, out_ok
+    assert out_ok["errors"] == 0
+    gui_ok = [f for f in out_ok["findings"] if f["rule"] == "live-player-gui" and f["severity"] == "INFO"]
+    assert gui_ok and "translations=2/2" in gui_ok[0]["message"] and "missing=0" in gui_ok[0]["message"]
