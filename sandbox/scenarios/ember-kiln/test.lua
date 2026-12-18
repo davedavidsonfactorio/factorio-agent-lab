@@ -147,10 +147,11 @@ t.at(1, function()
         t.check("shore_productivity_created_bonus_plates", plates_out_late > ore_consumed_late,
           string.format("plates=%d ore_consumed=%d", plates_out_late, ore_consumed_late))
 
-        -- Distant tile change must NOT disturb shoreline kiln's cached water count;
+        -- Distant tile change must NOT rescan shoreline kiln (verified with a sentinel);
         -- landfilling its own adjacent water must live-update water_tiles to 0.
+        storage.kilns[shore_id].water_tiles = 99
         set_area_tiles(surface, 36, -4, 36, -4, "dirt-1")
-        t.eq("distant_tile_change_preserves_water", storage.kilns[shore_id].water_tiles, 3)
+        t.eq("distant_tile_change_skips_shore_kiln", storage.kilns[shore_id].water_tiles, 99)
         set_area_tiles(surface, -42, -2, -40, -2, "grass-1")
         t.eq("tile_change_refreshed_water_to_zero", storage.kilns[shore_id].water_tiles, 0)
 
@@ -162,23 +163,28 @@ t.at(1, function()
         t.check("mined_kiln_untracked", storage.kilns[shore_id] == nil)
         t.check("render_bars_destroyed_on_mine", not shore_bar_bg.valid and not shore_bar_fg.valid)
 
-        -- Set banked just 1 short of GOAL so real smelting in dry_kiln must cross the finish line.
-        -- First assert victory does NOT trigger prematurely at GOAL - 1.
-        local target_banked = GOAL - 1 - dry_kiln.products_finished
-        storage.banked = target_banked
-        local dry_before_win = dry_kiln.products_finished
-        t.check("no_premature_victory_below_goal", storage.won_tick == nil)
+        -- Hold total at GOAL - 1 (249) across a full 30-tick update() by clearing dry_kiln's input first,
+        -- then re-feed ore so a real smelt crosses GOAL and triggers victory.
+        dry_kiln.get_inventory(defines.inventory.crafter_input).clear()
+        t.after(95, function()
+          local dry_before_win = dry_kiln.products_finished
+          storage.banked = GOAL - 1 - dry_before_win
+          t.after(35, function()
+            t.check("no_premature_victory_after_update_at_249", storage.won_tick == nil)
+            dry_kiln.insert({ name = "iron-ore", count = 5 })
 
-        -- Stage 6: Real smelting completion in dry_kiln pushes total_smelted >= GOAL and triggers victory.
-        t.wait_until("victory_triggered_by_real_smelt", function()
-          return storage.won_tick ~= nil
-        end, 300, function()
-          t.check("real_smelt_crossed_goal", dry_kiln.products_finished > dry_before_win,
-            string.format("before=%d after=%d", dry_before_win, dry_kiln.products_finished))
-          t.check("won_tick_recorded", storage.won_tick > 0, storage.won_tick)
-          dry_kiln.destroy({ raise_destroy = true })
-          t.check("all_kilns_cleaned", next(storage.kilns) == nil)
-          t.done()
+            -- Stage 6: Real smelting completion in dry_kiln pushes total_smelted >= GOAL and triggers victory.
+            t.wait_until("victory_triggered_by_real_smelt", function()
+              return storage.won_tick ~= nil
+            end, 300, function()
+              t.check("real_smelt_crossed_goal", dry_kiln.products_finished > dry_before_win,
+                string.format("before=%d after=%d", dry_before_win, dry_kiln.products_finished))
+              t.check("won_tick_recorded", storage.won_tick > 0, storage.won_tick)
+              dry_kiln.destroy({ raise_destroy = true })
+              t.check("all_kilns_cleaned", next(storage.kilns) == nil)
+              t.done()
+            end)
+          end)
         end)
       end)
     end)

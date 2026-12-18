@@ -7,7 +7,7 @@
 local KILN = "ember-kiln-hearth"
 local STEP_TICKS = 30         -- 0.5 s per thermal update
 local GOAL = 250
-local CROWD_RADIUS_SQ = 30.25 -- 5.5 tiles center-to-center
+local CROWD_RADIUS = 5.5      -- tiles center-to-center
 local WATER_SEARCH_HALF = 2.5 -- 5x5 tile box centered on the 3x3 kiln (1-tile perimeter ring)
 
 local BASE_HEAT_GAIN = 6.0
@@ -89,11 +89,19 @@ end
 
 local function link_neighbors(id, record)
   record.neighbors = {}
-  for other_id, other in pairs(storage.kilns) do
-    if other_id ~= id and other.surface_index == record.surface_index then
-      local dx = other.x - record.x
-      local dy = other.y - record.y
-      if dx * dx + dy * dy <= CROWD_RADIUS_SQ then
+  local e = record.entity
+  if not (e and e.valid) then return end
+  local nearby = e.surface.find_entities_filtered({
+    name = KILN,
+    position = { record.x, record.y },
+    radius = CROWD_RADIUS,
+  })
+  for i = 1, #nearby do
+    local other_e = nearby[i]
+    local other_id = other_e.unit_number
+    if other_id and other_id ~= id then
+      local other = storage.kilns[other_id]
+      if other then
         record.neighbors[other_id] = true
         other.neighbors = other.neighbors or {}
         other.neighbors[id] = true
