@@ -1,0 +1,219 @@
+import json
+
+import audit
+import lab
+
+
+def _rules(findings, severity=None):
+    return {f.rule for f in findings if severity is None or f.severity == severity}
+
+
+# ---------------------------------------------------------------------------
+# 1. Changelog validation
+# ---------------------------------------------------------------------------
+
+def test_changelog_valid():
+    txt = (
+        "-" * 99 + "\n"
+        "Version: 0.1.0\n"
+        "Date: 2026-12-16\n"
+        "  Features:\n"
+        "    - Added a sorting machine.\n"
+        "      Includes a new recipe.\n"
+        "  Bugfixes:\n"
+        "    - Fixed the machine icon.\n"
+    )
+    assert audit.audit_changelog_text(txt) == []
+
+
+def test_changelog_catches_format_violations():
+    bad = (
+        "-" * 99 + "\n"
+        "Version: 0.0.0\n"
+        "Date: 2026-12-16\n"
+        "Date: 2026-12-17\n"
+        "    - Entry before category\n"
+        "  Features:\n"
+        "\t- Tabbed line\n"
+        "    - Trailing space \n"
+    )
+    findings = audit.audit_changelog_text(bad)
+    msgs = "\n".join(f.message for f in findings)
+    assert "0.0.0" in msgs
+    assert "duplicate Date:" in msgs
+    assert "before any 2-space category" in msgs
+    assert "tabs are forbidden" in msgs
+    assert "trailing whitespace" in msgs
+
+
+def test_changelog_catches_duplicate_version_and_blank_after_sep():
+    bad = (
+        "-" * 99 + "\n"
+        "\n"
+        "Version: 0.1.0\n"
+        + "-" * 99 + "\n"
+        "Version: 0.1.0\n"
+        + "-" * 99 + "\n"
+        "Version: 0.1.0\n"
+    )
+    findings = audit.audit_changelog_text(bad)
+    msgs = "\n".join(f.message for f in findings)
+    assert "not blank" in msgs
+    assert "duplicate version" in msgs
+
+
+# ---------------------------------------------------------------------------
+# 2. Static runtime / desync / lifecycle checks
+# ---------------------------------------------------------------------------
+
+def _mk_mod(tmp_path, files: dict[str, str]):
+    mod_dir = tmp_path / "sample"
+    mod_dir.mkdir(parents=True)
+    for rel, content in files.items():
+        p = mod_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    return mod_dir
+
+
+def test_static_catches_duplicate_events_and_unsafe_on_load(tmp_path):
+    root = _mk_mod(
+        tmp_path,
+        {
+            "control.lua": (
+                "script.on_init(function() storage.x = 1 end)\n"
+                "script.on_load(function()\n"
+                "  local _ = game.tick\n"
+                "  rendering.clear()\n"
+                "  storage.x = 2\n"
+                "end)\n"
+                "script.on_event(defines.events.on_tick, function() end)\n"
+                "script.on_event(defines.events.on_tick, function() end)\n"
+                "script.on_nth_tick(60, function() end)\n"
+                "script.on_nth_tick(60, function() end)\n"
+                "script.on_event(defines.events.on_built_entity, function() end)\n"
+            ),
+            ".DS_Store": "junk",
+        },
+    )
+    findings = audit.audit_static(root)
+    assert "unsafe-on-load" in _rules(findings, "ERROR")
+    assert len([f for f in findings if f.rule == "unsafe-on-load"]) == 3
+    assert len([f for f in findings if f.rule == "duplicate-on-event"]) == 2
+    assert "incomplete-build-events" in _rules(findings, "WARN")
+    assert "missing-config-changed" in _rules(findings, "WARN")
+    assert "stray-mod-file" in _rules(findings, "WARN")
+
+
+def test_static_handles_list_events_nil_unreg_and_storage_alias(tmp_path):
+    root = _mk_mod(
+        tmp_path,
+        {
+            "control.lua": (
+                "local alias\n"
+                "local function tick() end\n"
+                "script.on_init(function()\n"
+                "  storage.data = {}\n"
+                "  alias = storage.data\n"
+                "  script.on_event(defines.events.on_tick, tick)\n"
+                "end)\n"
+                "script.on_configuration_changed(function() end)\n"
+                "script.on_load(function()\n"
+                "  alias = storage.data\n"
+                "  script.on_event(defines.events.on_tick, tick)\n"
+                "end)\n"
+                "script.on_event(defines.events.on_tick, nil)\n"
+                "script.on_event({\n"
+                "  defines.events.on_built_entity,\n"
+                "  defines.events.on_robot_built_entity,\n"
+                "  defines.events.script_raised_built,\n"
+                "  defines.events.script_raised_revive,\n"
+                "  defines.events.on_entity_cloned,\n"
+                "}, function() end)\n"
+            )
+        },
+    )
+    assert audit.audit_static(root) == []
+
+
+def test_static_allows_safe_on_load_and_complete_events(tmp_path):
+    root = _mk_mod(
+        tmp_path,
+        {
+            "control.lua": (
+                "local M = {}\n"
+                "local CONST = { a = 1 }\n"
+                "local lookup = {}\n"
+                "for _, k in ipairs({'a'}) do lookup[k] = true end\n"
+                "script.on_init(function() storage.data = {} end)\n"
+                "script.on_configuration_changed(function() end)\n"
+                "script.on_load(function()\n"
+                "  local ref = storage.data\n"
+                "  if ref and ref.active then script.on_event(defines.events.on_tick, function() end) end\n"
+                "end)\n"
+                "local function on_built(e) local x = lookup[e.name]; return CONST.a, x end\n"
+                "script.on_event(defines.events.on_built_entity, on_built)\n"
+                "script.on_event(defines.events.on_robot_built_entity, on_built)\n"
+                "script.on_event(defines.events.script_raised_built, on_built)\n"
+                "script.on_event(defines.events.script_raised_revive, on_built)\n"
+                "script.on_event(defines.events.on_entity_cloned, on_built)\n"
+                "return M\n"
+            )
+        },
+    )
+    findings = audit.audit_static(root)
+    assert findings == []
+
+
+def test_static_mutable_module_locals_and_tables(tmp_path):
+    root = _mk_mod(
+        tmp_path,
+        {
+            "control.lua": (
+                "local mod = {}\n"
+                "local count = 0\n"
+                "local cache = {}\n"
+                "local list_cache = {}\n"
+                "local safe_param = 10\n"
+                "local function tick(safe_param)\n"
+                "  safe_param = safe_param + 1\n"
+                "  count = count + 1\n"
+                "  cache[1] = true\n"
+                "  table.insert(list_cache, 1)\n"
+                "end\n"
+                "return mod\n"
+            )
+        },
+    )
+    findings = audit.audit_static(root)
+    mut = [f for f in findings if f.rule == "mutable-module-local"]
+    msgs = "\n".join(f.message for f in mut)
+    assert "'count'" in msgs
+    assert "'cache'" in msgs
+    assert "'list_cache'" in msgs
+    assert "'safe_param'" not in msgs
+    assert "'mod'" not in msgs
+
+
+def test_cli_static(tmp_path, capsys):
+    mod = _mk_mod(tmp_path, {
+        "info.json": '{"name":"sample"}',
+        "control.lua": "script.on_init(function() end)",
+    })
+    args = ["mod", "audit", str(mod), "static", "--json"]
+    assert lab.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["warnings"] == 1
+    assert lab.main(args + ["--strict"]) == 1
+    assert not json.loads(capsys.readouterr().out)["ok"]
+    (mod / "changelog.txt").write_text("invalid")
+    assert lab.main(args) == 1
+    assert json.loads(capsys.readouterr().out)["errors"] > 0
+
+
+def test_suppression_is_specific(tmp_path):
+    code = "script.on_load(function() storage.count = 1 end)"
+    for suffix in ("", "-extra"):
+        mod = _mk_mod(tmp_path / ("case" + suffix), {
+            "control.lua": code + " -- lab:allow-unsafe-on-load" + suffix,
+        })
+        assert bool(audit.audit_static(mod)) == bool(suffix)

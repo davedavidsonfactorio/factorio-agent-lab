@@ -3,6 +3,7 @@
 
 Your own mod (any folder with an info.json):
   python3 workbench/lab.py mod new <dir> [--name N] [--title T]
+  python3 workbench/lab.py mod audit <dir> static [--strict] [--json]
   python3 workbench/lab.py mod check <dir> [--strict] [--locale] [--prefix P] [--with DIR ...] [--space-age] [--json]
   python3 workbench/lab.py mod inspect <dir> [type/name] [--diff vanilla|BASE] [--filter PAT] [--json]
   python3 workbench/lab.py mod test <dir> [--tests DIR] [--added-later] [--upgrade-from DIR] [--save FILE] [--json]
@@ -469,6 +470,29 @@ def cmd_mod_agents(a) -> int:
 
 def _issue_dict(i) -> dict:
     return {"severity": i.severity, "rule": i.rule, "path": i.path, "line": i.line, "message": i.message}
+
+
+def cmd_mod_audit(a) -> int:
+    from dataclasses import asdict
+    import audit
+
+    if _mods_from(a, a.json_out) is None:
+        return 2
+    try:
+        findings = audit.audit_static(a.dir)
+    except OSError as exc:
+        return _cli_err(f"mod audit: {exc}", a.json_out)
+    errors = sum(f.severity == "ERROR" for f in findings)
+    warnings = sum(f.severity == "WARN" for f in findings)
+    ok = not errors and not (a.strict and warnings)
+    if a.json_out:
+        print(json.dumps(dict(ok=ok, errors=errors, warnings=warnings,
+                              findings=[asdict(f) for f in findings])))
+    else:
+        for finding in findings:
+            print(finding.format())
+        print(f"static audit: {errors} errors, {warnings} warnings")
+    return int(not ok)
 
 
 def cmd_mod_check(a) -> int:
@@ -1149,6 +1173,13 @@ def _add_mod_parsers(sub) -> None:
 
     p = msub.add_parser("agents", help="print the AGENTS.md block that tells your agent how to use the engine")
     p.set_defaults(fn=cmd_mod_agents)
+
+    p = msub.add_parser("audit", help="audit runtime Lua and changelog format without launching Factorio")
+    p.add_argument("dir")
+    p.add_argument("mode", choices=["static"])
+    p.add_argument("--strict", action="store_true", help="treat warnings as errors")
+    p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
+    p.set_defaults(fn=cmd_mod_audit, with_mods=[])
 
     p = msub.add_parser("check", help="static checks, load in headless Factorio, sprite specs vs PNGs, unused data")
     common_args(p)

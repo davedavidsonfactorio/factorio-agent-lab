@@ -155,3 +155,16 @@ Pin to a commit SHA or release tag when you want reproducible CI. Inputs: `mod-p
 - Tell you whether the mod is fun. A human still has to play it.
 
 Ideas and friction reports are welcome: open an issue with the "Tried it on my mod" template.
+
+## Static audit
+
+Run `lab mod audit path/to/mod static` without a Factorio install. It checks
+`changelog.txt` when present and scans `control.lua` and `scripts/**/*.lua` for
+unsafe load handlers, duplicate event registrations and mutable state outside
+storage. It also warns about missing migration and build event handlers.
+
+These are heuristics. For example, a mod that needs no migrations can safely
+omit a configuration change handler. Inspect findings before using `--strict`
+to fail on warnings. Use `--json` for machine-readable findings. For a false
+positive on a registration or mutable local, put `-- lab:allow-<rule>` on the
+reported line, for example `-- lab:allow-duplicate-on-event`.
