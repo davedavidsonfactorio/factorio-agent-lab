@@ -1444,17 +1444,62 @@ def test_package_mod_clean_zip_exclusions_and_validation(tmp_path, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert rc == 0 and payload["ok"] is True
     assert payload["zip_path"] == str(cli_out / "clean-pkg-mod_1.2.3.zip")
+    valid_bytes = (cli_out / "clean-pkg-mod_1.2.3.zip").read_bytes()
 
-    # Wrong thumbnail size + missing changelog -> WARN only (still builds zip unless --strict)
+    # Consecutive releases into an output directory inside mod_dir must prune out_dir (no prior zips packed!)
+    in_mod_dist = mod_dir / "dist"
+    f_v1, zp_v1 = audit.package_mod(mod_dir, out_dir=in_mod_dist)
+    assert zp_v1 and os.path.isfile(zp_v1)
+    info_data = json.loads((mod_dir / "info.json").read_text(encoding="utf-8"))
+    info_data["version"] = "1.2.4"
+    (mod_dir / "info.json").write_text(json.dumps(info_data), encoding="utf-8")
+    f_v2, zp_v2 = audit.package_mod(mod_dir, out_dir=in_mod_dist)
+    assert zp_v2 and os.path.isfile(zp_v2)
+    with zipfile.ZipFile(zp_v2, "r") as zf2:
+        assert not any(n.endswith(".zip") for n in zf2.namelist())
+    # Restore version 1.2.3 for subsequent strict-mode overwrite preservation test
+    info_data["version"] = "1.2.3"
+    (mod_dir / "info.json").write_text(json.dumps(info_data), encoding="utf-8")
+
+    # Wrong thumbnail size + missing changelog -> WARN only; --strict preserves existing archive and returns zip_path=None
     (mod_dir / "changelog.txt").unlink()
     _write_png(mod_dir / "thumbnail.png", 64, 64)
+    rc_strict = lab.main(["mod", "audit", str(mod_dir), "package", "--out", str(cli_out), "--strict", "--json"])
+    payload_strict = json.loads(capsys.readouterr().out)
+    assert rc_strict == 1
+    assert payload_strict["zip_path"] is None
+    assert (cli_out / "clean-pkg-mod_1.2.3.zip").read_bytes() == valid_bytes
     rc_warn = lab.main(["mod", "audit", str(mod_dir), "package", "--out", str(cli_out), "--json"])
     payload_warn = json.loads(capsys.readouterr().out)
-    assert rc_warn == 0
+    assert rc_warn == 0 and payload_warn["zip_path"] == str(cli_out / "clean-pkg-mod_1.2.3.zip")
     assert {"package-changelog", "package-thumbnail"} <= {f["rule"] for f in payload_warn["findings"]}
-    rc_strict = lab.main(["mod", "audit", str(mod_dir), "package", "--out", str(cli_out), "--strict", "--json"])
-    assert rc_strict == 1
-    capsys.readouterr()
+
+    # Truncated PNG with valid 24-byte 144x144 header fails thumbnail verification
+    _write_png(mod_dir / "thumbnail.png", 144, 144)
+    full_png = (mod_dir / "thumbnail.png").read_bytes()
+    (mod_dir / "thumbnail.png").write_bytes(full_png[:32])
+    trunc_findings, trunc_zip = audit.package_mod(mod_dir, out_dir=tmp_path / "trunc_dist")
+    assert trunc_zip is None
+    assert any(f.severity == "ERROR" and f.rule == "package-thumbnail" for f in trunc_findings)
+    _write_png(mod_dir / "thumbnail.png", 144, 144)
+
+    # Internal directory symlink is rejected explicitly (never silently omitted)
+    (mod_dir / "real_dir").mkdir()
+    (mod_dir / "real_dir" / "a.lua").write_text("return 1\n", encoding="utf-8")
+    (mod_dir / "linked_dir").symlink_to(mod_dir / "real_dir")
+    dir_sym_findings, dir_sym_zip = audit.package_mod(mod_dir, out_dir=tmp_path / "dirsym_dist")
+    assert dir_sym_zip is None
+    assert any(f.severity == "ERROR" and f.rule == "package-symlink" and f.subject == "linked_dir" for f in dir_sym_findings)
+    (mod_dir / "linked_dir").unlink()
+
+    # Symlink loop is caught cleanly as package-symlink (no RuntimeError escape)
+    (mod_dir / "loop_a.lua").symlink_to(mod_dir / "loop_b.lua")
+    (mod_dir / "loop_b.lua").symlink_to(mod_dir / "loop_a.lua")
+    loop_findings, loop_zip = audit.package_mod(mod_dir, out_dir=tmp_path / "loop_dist")
+    assert loop_zip is None
+    assert any(f.severity == "ERROR" and f.rule == "package-symlink" for f in loop_findings)
+    (mod_dir / "loop_a.lua").unlink()
+    (mod_dir / "loop_b.lua").unlink()
 
     # Escaping symlink inside mod fails packaging loudly without writing a zip
     outside = tmp_path / "secret.txt"
@@ -1465,6 +1510,51 @@ def test_package_mod_clean_zip_exclusions_and_validation(tmp_path, capsys):
     assert bad_zip is None
     assert any(f.severity == "ERROR" and f.rule == "package-symlink" for f in err_findings)
     assert not bad_out.exists() or not list(bad_out.glob("*.zip"))
+
+
+def test_audit_all_orchestration_shared_dump(tmp_path, monkeypatch):
+    """Verify audit_all calls all 4 passes, shares a single data-stage dump, and sets need_baseline properly."""
+    import test_runner
+
+    mod_dir = _mk_mod(tmp_path / "orch", {
+        "info.json": '{"name":"orch","version":"0.1.0","title":"Orch","author":"test","factorio_version":"2.1"}',
+    })
+    calls: list[tuple] = []
+    fake_dump = {"item": {"o-a": {"name": "o-a"}}}
+    fake_base = {"item": {}}
+
+    def fake_load_dumps(mods, main_name, **kw):
+        calls.append(("load", kw["need_baseline"]))
+        return test_runner.Result(ok=True, dump=fake_dump), (fake_base if kw["need_baseline"] else None), ""
+
+    monkeypatch.setattr(audit, "load_audit_dumps", fake_load_dumps)
+    monkeypatch.setattr(audit, "audit_static", lambda d: (calls.append(("static",)), [audit.Finding("INFO", "s-ok", "s", "ok")])[1])
+    monkeypatch.setattr(audit, "audit_prototypes", lambda dump, d, **kw: (calls.append(("proto", dump is fake_dump, kw["baseline_dump"] is fake_base)), [audit.Finding("INFO", "p-ok", "p", "ok")])[1])
+    monkeypatch.setattr(audit, "audit_engine", lambda d, **kw: (calls.append(("engine", kw["dump"] is fake_dump, kw["ownership"] is not None)), [audit.Finding("INFO", "e-ok", "e", "ok")])[1])
+    monkeypatch.setattr(audit, "audit_live", lambda d, **kw: (calls.append(("live", kw["ownership"] is not None)), [audit.Finding("INFO", "l-ok", "l", "ok")])[1])
+
+    # 1. Without prefix: need_baseline=True, single load shared across proto/engine/live
+    res = audit.audit_all(mod_dir)
+    assert [f.rule for f in res] == ["s-ok", "p-ok", "e-ok", "l-ok"]
+    assert calls == [
+        ("static",),
+        ("load", True),
+        ("proto", True, True),
+        ("engine", True, True),
+        ("live", True),
+    ]
+
+    # 2. With prefix (without verify_prefix): need_baseline=False
+    calls.clear()
+    audit.audit_all(mod_dir, prefix="o-")
+    assert ("load", False) in calls
+    assert ("proto", True, False) in calls
+
+    # 3. With prefix + verify_prefix: need_baseline=True
+    calls.clear()
+    audit.audit_all(mod_dir, prefix="o-", verify_prefix=True)
+    assert ("load", True) in calls
+    assert ("proto", True, True) in calls
 
 
 def test_package_mod_invalid_info_and_cli_flag_guards(tmp_path, capsys):

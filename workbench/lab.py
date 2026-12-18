@@ -563,7 +563,7 @@ def cmd_mod_audit(a) -> int:
     findings: list[audit.Finding] = []
     if a.mode == "package":
         try:
-            findings, zip_path = audit.package_mod(a.dir, out_dir=out_dir)
+            findings, zip_path = audit.package_mod(a.dir, out_dir=out_dir, strict=a.strict)
         except OSError as exc:
             return _cli_err(f"mod audit package: {exc}", json_out)
     else:

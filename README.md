@@ -15,7 +15,8 @@ export PATH="$HOME/factorio-agent-lab/bin:$PATH"
 lab doctor                        # which Factorio, luac and Blender it found
 lab mod new my-mod                # or point it at your existing mod folder
 lab mod check my-mod --strict --locale # lints Lua, loads headless, checks sprites, unused fields, locale
-lab mod audit my-mod                   # best-practices audit (static, proto, engine, live GUI) + Mod Portal zip
+lab mod audit my-mod                   # best-practices audit (static, proto, engine, live GUI)
+lab mod audit my-mod package           # validates release metadata and builds a clean Mod Portal zip
 lab mod inspect my-mod                 # diff your data.raw prototypes against vanilla (or inspect one type/name)
 lab mod test my-mod                    # runs in-game test scenarios and migration/upgrade/save tests
 lab mod bench my-mod --budget-ms 1.0   # UPS cost over vanilla (+ subsystem breakdown on --verbose or budget fail)
