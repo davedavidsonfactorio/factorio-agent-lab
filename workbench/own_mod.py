@@ -285,7 +285,7 @@ def parse_settings(settings_file: str | None = None, pairs: list[str] | None = N
     return out
 
 
-def make_settings_mod(overrides: dict, out_root: str, depends: list[str]) -> str:
+def make_settings_mod(overrides: dict, out_root: str, depends: list[str], ignore_unknown: bool = False) -> str:
     """Create a tiny agent-lab-settings mod that overrides setting default_values in settings-final-fixes.lua.
 
     Factorio applies default_value to every startup, runtime-global and runtime-per-user setting when no
@@ -302,6 +302,11 @@ def make_settings_mod(overrides: dict, out_root: str, depends: list[str]) -> str
                    "author": "factorio-agent-lab", "factorio_version": "2.1",
                    "dependencies": ["base >= 2.1", *depends]}, f, indent=2)
     overrides_lua = to_lua(overrides)
+    unknown_line = (
+        ""
+        if ignore_unknown
+        else '  if not found then error("agent-lab-settings: unknown mod setting: " .. tostring(name)) end\n'
+    )
     lua = (
         f"local overrides = {overrides_lua}\n"
         'local setting_types = {"bool-setting", "int-setting", "double-setting", "string-setting", "color-setting"}\n'
@@ -315,8 +320,8 @@ def make_settings_mod(overrides: dict, out_root: str, depends: list[str]) -> str
         "      break\n"
         "    end\n"
         "  end\n"
-        '  if not found then error("agent-lab-settings: unknown mod setting: " .. tostring(name)) end\n'
-        "end\n"
+        + unknown_line
+        + "end\n"
     )
     with open(os.path.join(mod_dir, "settings-final-fixes.lua"), "w", encoding="utf-8", newline="\n") as f:
         f.write(lua)

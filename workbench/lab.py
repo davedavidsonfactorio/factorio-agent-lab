@@ -431,12 +431,13 @@ def _settings_from(a, json_out: bool = False) -> dict | None:
         return None
 
 
-def _apply_settings(mods: dict[str, str], overrides: dict, work_dir: str) -> dict[str, str]:
+def _apply_settings(mods: dict[str, str], overrides: dict, work_dir: str,
+                    ignore_unknown: bool = False) -> dict[str, str]:
     import own_mod
 
     if not overrides:
         return mods
-    smod = own_mod.make_settings_mod(overrides, work_dir, list(mods))
+    smod = own_mod.make_settings_mod(overrides, work_dir, list(mods), ignore_unknown=ignore_unknown)
     return {**mods, common.SETTINGS_MOD_NAME: smod}
 
 
@@ -488,7 +489,7 @@ def _load_audit_dumps(mods: dict[str, str], main_name: str, overrides: dict, fac
         base_mods = {k: v for k, v in mods.items() if k != main_name}
         base_work = os.path.join(work, "base")
         os.makedirs(base_work, exist_ok=True)
-        base_load_mods = _apply_settings(base_mods, overrides, base_work) if (base_mods and overrides) else base_mods
+        base_load_mods = _apply_settings(base_mods, overrides, base_work, ignore_unknown=True) if overrides else base_mods
         base_load = test_runner.load_data_stage(base_load_mods, factorio, disabled=disabled, check_unused=False)
         if base_load.ok:
             return load, base_load.dump, ""
@@ -504,6 +505,22 @@ def cmd_mod_audit(a) -> int:
     prefix = getattr(a, "prefix", None)
     verify_prefix = getattr(a, "verify_prefix", False)
     json_out = getattr(a, "json_out", False)
+    if a.mode == "static":
+        disallowed = []
+        if prefix is not None:
+            disallowed.append("--prefix")
+        if verify_prefix:
+            disallowed.append("--verify-prefix")
+        if getattr(a, "with_mods", None):
+            disallowed.append("--with")
+        if getattr(a, "space_age", False):
+            disallowed.append("--space-age")
+        if getattr(a, "settings", None):
+            disallowed.append("--settings")
+        if getattr(a, "setting", None):
+            disallowed.append("--setting")
+        if disallowed:
+            return _cli_err(f"mod audit static: unsupported option(s) for static mode: {', '.join(disallowed)}", json_out)
     if prefix is not None and not prefix:
         return _cli_err("mod audit: --prefix must not be empty", json_out)
     if verify_prefix and prefix is None:

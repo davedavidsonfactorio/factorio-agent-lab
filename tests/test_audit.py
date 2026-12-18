@@ -618,6 +618,109 @@ def test_cli_proto_validation(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["ok"] is False
     assert lab.main(["mod", "audit", str(mod), "proto", "--verify-prefix", "--json"]) == 2
     assert json.loads(capsys.readouterr().out)["ok"] is False
+    # Static mode rejects proto-only options
+    assert lab.main(["mod", "audit", str(mod), "static", "--prefix", "foo-", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert lab.main(["mod", "audit", str(mod), "static", "--space-age", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+def test_static_on_load_table_insert_alias_and_block_shadowing(tmp_path):
+    mod = _mk_mod(tmp_path, {
+        "control.lua": """
+local count = 0
+local loop_var = 0
+local function tick(cond)
+  if cond then
+    local count = 10
+    count = count + 1
+  end
+  count = count + 1
+  for loop_var = 1, 3 do
+    local _ = loop_var
+  end
+  loop_var = loop_var + 1
+end
+script.on_load(function()
+  table.insert(storage.queue, 1)
+end)
+script.on_load(function()
+  local state = storage.data
+  state.count = 1
+end)
+""",
+    })
+    findings = audit.audit_static(mod)
+    mut = [f for f in findings if f.rule == "mutable-module-local"]
+    assert {f.subject for f in mut} == {"control.lua:9", "control.lua:13"}
+    unsafe = [f for f in findings if f.rule == "unsafe-on-load"]
+    assert [f.subject for f in unsafe] == ["control.lua:15", "control.lua:18"]
+
+
+def test_proto_deep_tech_chain_fixed_recipe_fluid_filter_and_external_art():
+    base = _base_dump()
+    mod = json.loads(json.dumps(base))
+
+    # 1,200-node tech chain (exceeds Python default recursion limit 1000)
+    prev = None
+    for idx in range(1200):
+        name = f"deep-tech-{idx}"
+        mod["technology"][name] = {
+            "name": name,
+            "icon": "__demo__/t.png",
+            "prerequisites": [prev] if prev else [],
+        }
+        prev = name
+
+    # Machine with fixed_recipe cannot craft another recipe in the same category
+    mod["assembling-machine"]["fixed-only"] = {
+        "name": "fixed-only",
+        "crafting_categories": ["exotic-cat"],
+        "fixed_recipe": "other-recipe",
+        "picture": {"filename": "__art-lib__/graphics/machine.png"},
+    }
+    mod["recipe"]["blocked-by-fixed"] = {
+        "name": "blocked-by-fixed",
+        "category": "exotic-cat",
+        "icon": "__art-lib__/graphics/r.png",
+        "ingredients": [{"type": "item", "name": "iron-plate", "amount": 1}],
+        "results": [{"type": "item", "name": "iron-plate", "amount": 1}],
+    }
+
+    # Machine with water-filtered input box cannot craft recipe requiring crude-oil
+    mod["fluid"]["crude-oil"] = {"name": "crude-oil", "icon": "__art-lib__/graphics/oil.png"}
+    mod["assembling-machine"]["water-plant"] = {
+        "name": "water-plant",
+        "crafting_categories": ["water-only-cat"],
+        "picture": {"filename": "__art-lib__/graphics/plant.png"},
+        "fluid_boxes": [
+            {"production_type": "input", "filter": "water", "pipe_covers": {}},
+        ],
+    }
+    mod["recipe"]["needs-oil"] = {
+        "name": "needs-oil",
+        "category": "water-only-cat",
+        "icon": "__art-lib__/graphics/r.png",
+        "ingredients": [{"type": "fluid", "name": "crude-oil", "amount": 10}],
+        "results": [{"type": "item", "name": "iron-plate", "amount": 1}],
+    }
+    # Explicit fluidbox_index = 2 on a 1-box machine fails
+    mod["recipe"]["bad-fb-index"] = {
+        "name": "bad-fb-index",
+        "category": "water-only-cat",
+        "icon": "__art-lib__/graphics/r.png",
+        "ingredients": [{"type": "fluid", "name": "water", "amount": 10, "fluidbox_index": 2}],
+        "results": [{"type": "item", "name": "iron-plate", "amount": 1}],
+    }
+
+    findings = audit.audit_prototypes(mod, baseline_dump=base, mod_name="demo")
+    by_subj = {(f.rule, f.subject) for f in findings}
+    assert ("recipe-no-crafter", "recipe/blocked-by-fixed") in by_subj
+    assert ("recipe-fluidbox-shortfall", "recipe/needs-oil") in by_subj
+    assert ("recipe-fluidbox-shortfall", "recipe/bad-fb-index") in by_subj
+    # External library art (__art-lib__/) must not be counted as vanilla placeholder art
+    ph = [f for f in findings if f.rule == "placeholder-art"]
+    assert ph and "0/2 entities" in ph[0].message
 
 
 @pytest.mark.engine
@@ -757,6 +860,71 @@ end
     assert "locale-complete" not in {f["rule"] for f in out["findings"]}
     inf = [f for f in out["findings"] if f["rule"] == "ownership-inferred"][0]
     assert "2 target-dependent addition(s)" in inf["message"]
+
+    # Prefix verification with companion mod in --strict mode: inferred non-prefixed addition is INFO, not WARN
+    rc_vp = lab.main([
+        "mod", "audit", str(target), "proto",
+        "--with", str(companion), "--prefix", "at-", "--verify-prefix", "--strict", "--json",
+    ])
+    out_vp = json.loads(capsys.readouterr().out)
+    assert rc_vp == 0
+    unpref_inf = [f for f in out_vp["findings"] if f["rule"] == "unprefixed-prototype"]
+    assert len(unpref_inf) == 1
+    assert unpref_inf[0]["subject"] == "item/ac-cond-item"
+    assert unpref_inf[0]["severity"] == "INFO"
+
+    # Baseline settings consistency: startup setting on companion mod applied identically to target & baseline
+    # while target-only startup setting is ignored in baseline without failing or misattributing prototypes
+    target_with_set = _mk_mod(tmp_path / "ts", {
+        "info.json": json.dumps({
+            "name": "audit-target-set",
+            "version": "0.1.0",
+            "title": "Audit Target Settings",
+            "author": "test",
+            "factorio_version": "2.1",
+            "dependencies": ["base >= 2.1"],
+        }),
+        "settings.lua": (
+            'data:extend({{type="bool-setting",name="ats-flag",setting_type="startup",default_value=false}})\n'
+        ),
+        "data.lua": (
+            'if settings.startup["ats-flag"].value then\n'
+            '  local it = table.deepcopy(data.raw.item["iron-plate"]); it.name = "ats-item"; data:extend({it})\n'
+            'end\n'
+        ),
+        "locale/en/locale.cfg": "[item-name]\nats-item=ATS Item\n",
+    })
+    comp_with_set = _mk_mod(tmp_path / "cs", {
+        "info.json": json.dumps({
+            "name": "audit-comp-set",
+            "version": "0.1.0",
+            "title": "Audit Comp Settings",
+            "author": "test",
+            "factorio_version": "2.1",
+            "dependencies": ["base >= 2.1"],
+        }),
+        "settings.lua": (
+            'data:extend({{type="bool-setting",name="acs-flag",setting_type="startup",default_value=false}})\n'
+        ),
+        "data.lua": (
+            'if settings.startup["acs-flag"].value then\n'
+            '  local it = table.deepcopy(data.raw.item["iron-plate"]); it.name = "acs-item"; data:extend({it})\n'
+            'end\n'
+        ),
+        "locale/en/locale.cfg": "[item-name]\nacs-item=ACS Item\n",
+    })
+    rc_set = lab.main([
+        "mod", "audit", str(target_with_set), "proto",
+        "--with", str(comp_with_set),
+        "--setting", "acs-flag=true",
+        "--setting", "ats-flag=true",
+        "--json",
+    ])
+    out_set = json.loads(capsys.readouterr().out)
+    assert rc_set == 0
+    inf_set = [f for f in out_set["findings"] if f["rule"] == "ownership-inferred"]
+    # acs-item appears in BOTH target and baseline (since acs-flag=true applies to both), so only ats-item is added!
+    assert inf_set and "1 target-dependent addition(s)" in inf_set[0]["message"]
 
     # Hard reverse dependency: --with mod requires audit-target so baseline without audit-target fails -> uncertain
     hard_dep = _mk_mod(tmp_path / "h", {

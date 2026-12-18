@@ -394,8 +394,8 @@ def _audit_mutable_module_locals(cleaned: str, directive_lines: list[str], rel: 
     # Top-level candidate mutable locals: name -> decl_line
     top_locals: dict[str, int] = {}
     top_tables: dict[str, int] = {}
-    # Locals shadowed inside the current function scope (cleared when leaving function)
-    fn_shadowed: list[set[str]] = []
+    # Locals shadowed inside each lexical block (pushed on block entry, popped on end/until)
+    block_shadowed: list[set[str]] = []
     brace_depth = 0
     reassigned: dict[str, tuple[int, int]] = {}
 
@@ -439,8 +439,8 @@ def _audit_mutable_module_locals(cleaned: str, directive_lines: list[str], rel: 
                     for nm in names:
                         if nm != returned_mod and not nm.isupper() and not _allowed(directive_lines[ln - 1], "mutable-module-local"):
                             top_locals[nm] = ln
-            elif fn_depth > 0 and fn_shadowed:
-                fn_shadowed[-1].update(names)
+            elif block_shadowed:
+                block_shadowed[-1].update(names)
             i += 1
             continue
 
@@ -458,7 +458,7 @@ def _audit_mutable_module_locals(cleaned: str, directive_lines: list[str], rel: 
                 if toks[k][0][0].isalpha() or toks[k][0][0] == "_":
                     params.add(toks[k][0])
                 k += 1
-            fn_shadowed.append(params)
+            block_shadowed.append(params)
             i += 1
             continue
 
@@ -466,13 +466,14 @@ def _audit_mutable_module_locals(cleaned: str, directive_lines: list[str], rel: 
             stack.append("loop")
             depth += 1
             expect_do_after_loop = True
-            if fn_depth > 0 and fn_shadowed and tok == "for":
-                # Loop variables shadow top-level locals
+            loop_vars: set[str] = set()
+            if tok == "for":
                 k = i + 1
                 while k < n and toks[k][0] not in ("=", "in", "do"):
                     if toks[k][0][0].isalpha() or toks[k][0][0] == "_":
-                        fn_shadowed[-1].add(toks[k][0])
+                        loop_vars.add(toks[k][0])
                     k += 1
+            block_shadowed.append(loop_vars)
             i += 1
             continue
 
@@ -482,12 +483,20 @@ def _audit_mutable_module_locals(cleaned: str, directive_lines: list[str], rel: 
             else:
                 stack.append("other")
                 depth += 1
+                block_shadowed.append(set())
             i += 1
             continue
 
         if tok in ("if", "repeat"):
             stack.append("other")
             depth += 1
+            block_shadowed.append(set())
+            i += 1
+            continue
+
+        if tok in ("elseif", "else"):
+            if block_shadowed:
+                block_shadowed[-1].clear()
             i += 1
             continue
 
@@ -495,17 +504,17 @@ def _audit_mutable_module_locals(cleaned: str, directive_lines: list[str], rel: 
             if stack:
                 kind = stack.pop()
                 depth = max(0, depth - 1)
+                if block_shadowed:
+                    block_shadowed.pop()
                 if kind == "function":
                     fn_depth = max(0, fn_depth - 1)
-                    if fn_shadowed:
-                        fn_shadowed.pop()
             i += 1
             continue
 
         # Detect reassignment `name = ...` or table mutation `tbl[...] = ...` / `tbl.k = ...` / `table.insert(tbl, ...)` inside a function
         if fn_depth > 0:
             prev = toks[i - 1][0] if i > 0 else ""
-            is_shadowed = any(tok in s for s in fn_shadowed)
+            is_shadowed = any(tok in s for s in block_shadowed)
             if tok in top_locals and not (brace_depth and prev in ("{", ",", ";")) and nxt == "=" and prev not in (".", ":") and not is_shadowed:
                 # Allow canonical storage alias binding (`data = storage.data` in on_init/on_load)
                 if nxt2 != "storage" and not _allowed(directive_lines[ln - 1], "mutable-module-local"):
@@ -527,7 +536,7 @@ def _audit_mutable_module_locals(cleaned: str, directive_lines: list[str], rel: 
                     reassigned.setdefault(tok, (top_tables[tok], ln))
             elif tok == "table" and nxt == "." and nxt2 in ("insert", "remove") and nxt3 == "(":
                 arg_tok = toks[i + 4][0] if i + 4 < n else ""
-                if arg_tok in top_tables and not any(arg_tok in s for s in fn_shadowed):
+                if arg_tok in top_tables and not any(arg_tok in s for s in block_shadowed):
                     if not _allowed(directive_lines[ln - 1], "mutable-module-local"):
                         reassigned.setdefault(arg_tok, (top_tables[arg_tok], ln))
 
@@ -637,7 +646,26 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
                         "script.on_load() references 'rendering' (forbidden during on_load)",
                     )
                 )
-            if re.search(r"\bstorage(?:\s*\.\s*\w+|\s*\[[^\]]*\])*\s*=(?!=)", body):
+            storage_mutated = bool(
+                re.search(r"\bstorage(?:\s*\.\s*\w+|\s*\[[^\]]*\])*\s*=(?!=)", body)
+                or re.search(r"\btable\s*\.\s*(?:insert|remove|sort)\s*\(\s*storage\b", body)
+            )
+            if not storage_mutated:
+                aliases = {
+                    m.group(1)
+                    for m in re.finditer(
+                        r"\b(?:local\s+)?([A-Za-z_]\w*)\s*=\s*storage(?:\s*\.\s*\w+|\s*\[[^\]]*\])*",
+                        body,
+                    )
+                    if m.group(1) != "storage"
+                }
+                for alias in aliases:
+                    if re.search(rf"\b{re.escape(alias)}\s*(?:\.\s*\w+|\[[^\]]*\])+\s*=(?!=)", body) or re.search(
+                        rf"\btable\s*\.\s*(?:insert|remove|sort)\s*\(\s*{re.escape(alias)}\b", body
+                    ):
+                        storage_mutated = True
+                        break
+            if storage_mutated:
                 findings.append(
                     Finding(
                         "ERROR",
@@ -958,8 +986,73 @@ def _recipe_has_icon(recipe: dict, all_items: dict[str, dict], all_fluids: dict[
     return isinstance(prod, dict) and _has_icon(prod)
 
 
+_BUILTIN_ASSET_PREFIXES = (
+    "__base__/",
+    "__core__/",
+    "__space-age__/",
+    "__elevated-rails__/",
+    "__quality__/",
+)
+
+
+def _uses_builtin_placeholder_art(assets: list[str], mod_name: str) -> bool:
+    return (
+        bool(assets)
+        and any(a.startswith(_BUILTIN_ASSET_PREFIXES) for a in assets)
+        and not any(a.startswith(f"__{mod_name}__/") for a in assets)
+    )
+
+
+def _machine_fluid_boxes_match(
+    eproto: dict,
+    fluid_ings: list[dict],
+    fluid_outs: list[dict],
+) -> bool:
+    """Return True if `eproto`'s fluid boxes can satisfy every fluid ingredient/result (including filters & fluidbox_index)."""
+    if not fluid_ings and not fluid_outs:
+        return True
+    fbs = _entity_fluid_boxes(eproto)
+    in_boxes = [idx for idx, b in enumerate(fbs) if b.get("production_type") in ("input", "input-output")]
+    out_boxes = [idx for idx, b in enumerate(fbs) if b.get("production_type") in ("output", "input-output")]
+
+    candidates: list[list[int]] = []
+    for reqs, pool in ((fluid_ings, in_boxes), (fluid_outs, out_boxes)):
+        for req in reqs:
+            fname = req.get("name")
+            fb_idx = req.get("fluidbox_index")
+            if isinstance(fb_idx, int) and not isinstance(fb_idx, bool) and fb_idx >= 1:
+                if fb_idx > len(pool):
+                    return False
+                bid = pool[fb_idx - 1]
+                bfilter = fbs[bid].get("filter")
+                if bfilter is not None and bfilter != fname:
+                    return False
+                candidates.append([bid])
+            else:
+                opts = [bid for bid in pool if fbs[bid].get("filter") in (None, fname)]
+                if not opts:
+                    return False
+                candidates.append(opts)
+
+    candidates.sort(key=len)
+    used: set[int] = set()
+
+    def assign(pos: int) -> bool:
+        if pos == len(candidates):
+            return True
+        for bid in candidates[pos]:
+            if bid not in used:
+                used.add(bid)
+                if assign(pos + 1):
+                    return True
+                used.remove(bid)
+        return False
+
+    return assign(0)
+
+
 def _tech_reachability(all_techs: dict[str, dict]) -> tuple[set[str], dict[str, str]]:
-    """Return (reachable_techs, blocked_reasons) across all technologies.
+    """Return (reachable_techs, blocked_reasons) across all technologies using iterative post-order DFS.
 
     `blocked_reasons` maps unreachable tech names to the blocking cause when blocked by
     `enabled = false` or a hidden/disabled prerequisite (dangling/cyclic prereqs are reported
@@ -969,54 +1062,53 @@ def _tech_reachability(all_techs: dict[str, dict]) -> tuple[set[str], dict[str, 
     reachable: dict[str, bool] = {}
     blocked: dict[str, str] = {}
 
-    def visit(tname: str) -> bool:
-        st = state.get(tname, 0)
-        if st == 2:
-            return reachable[tname]
-        if st == 1:
-            return False  # cycle
-        state[tname] = 1
-        tp = all_techs.get(tname)
-        if not isinstance(tp, dict):
-            state[tname] = 2
-            reachable[tname] = False
-            return False
-        if tp.get("hidden"):
-            state[tname] = 2
-            reachable[tname] = False
-            return False
-        if tp.get("enabled") is False:
-            blocked[tname] = "technology has enabled=false"
-            state[tname] = 2
-            reachable[tname] = False
-            return False
-
-        ok = True
-        for pre in tp.get("prerequisites") or []:
-            if not isinstance(pre, str) or pre not in all_techs:
-                ok = False
-                continue
-            pre_proto = all_techs[pre]
-            if not isinstance(pre_proto, dict):
-                ok = False
-                continue
-            if pre_proto.get("hidden"):
-                blocked.setdefault(tname, f"depends on hidden technology '{pre}'")
-                ok = False
-            elif pre_proto.get("enabled") is False:
-                blocked.setdefault(tname, f"depends on disabled technology '{pre}'")
-                ok = False
-            elif not visit(pre):
-                if pre in blocked:
-                    blocked.setdefault(tname, f"prerequisite '{pre}' is unreachable ({blocked[pre]})")
-                ok = False
-
-        state[tname] = 2
-        reachable[tname] = ok
-        return ok
-
-    for name in sorted(all_techs):
-        visit(name)
+    for start in sorted(all_techs):
+        if state.get(start, 0) != 0:
+            continue
+        stack: list[tuple[str, bool]] = [(start, False)]
+        while stack:
+            tname, post = stack.pop()
+            if not post:
+                if state.get(tname, 0) != 0:
+                    continue
+                tp = all_techs.get(tname)
+                if not isinstance(tp, dict) or tp.get("hidden"):
+                    state[tname] = 2
+                    reachable[tname] = False
+                    continue
+                if tp.get("enabled") is False:
+                    blocked[tname] = "technology has enabled=false"
+                    state[tname] = 2
+                    reachable[tname] = False
+                    continue
+                state[tname] = 1
+                stack.append((tname, True))
+                for pre in reversed(tp.get("prerequisites") or []):
+                    if isinstance(pre, str) and pre in all_techs and state.get(pre, 0) == 0:
+                        stack.append((pre, False))
+            else:
+                tp = all_techs[tname]
+                ok = True
+                for pre in tp.get("prerequisites") or []:
+                    if not isinstance(pre, str) or pre not in all_techs:
+                        ok = False
+                        continue
+                    pre_proto = all_techs[pre]
+                    if not isinstance(pre_proto, dict):
+                        ok = False
+                        continue
+                    if pre_proto.get("hidden"):
+                        blocked.setdefault(tname, f"depends on hidden technology '{pre}'")
+                        ok = False
+                    elif pre_proto.get("enabled") is False:
+                        blocked.setdefault(tname, f"depends on disabled technology '{pre}'")
+                        ok = False
+                    elif not reachable.get(pre, False):
+                        if pre in blocked:
+                            blocked.setdefault(tname, f"prerequisite '{pre}' is unreachable ({blocked[pre]})")
+                        ok = False
+                state[tname] = 2
+                reachable[tname] = ok
 
     return {k for k, v in reachable.items() if v}, blocked
 
@@ -1091,28 +1183,57 @@ def audit_prototypes(
             )
         )
 
-    # Flag unprefixed additions when both --prefix and a baseline dump are provided
+    # Flag unprefixed additions when both --prefix and a baseline dump are provided.
+    # In inferred mode (--with companion mods active), non-prefixed additions may belong to a companion mod,
+    # so report them as INFO (never failing --strict) and scope confirmed prototype checks to `prefix`.
     if prefix is not None and baseline_dump is not None:
+        inferred = ownership.mode == "inferred"
         for ptype in sorted(ownership.added):
             for name in sorted(ownership.added[ptype]):
                 if not name.startswith(prefix):
                     findings.append(
                         Finding(
-                            "WARN",
+                            "INFO" if inferred else "WARN",
                             "unprefixed-prototype",
                             f"{ptype}/{name}",
-                            f"added prototype '{name}' does not start with expected prefix {prefix!r}",
-                            "prefix custom prototype names to avoid collisions with other mods",
+                            (
+                                f"inferred addition '{name}' does not start with expected prefix {prefix!r} "
+                                "(may be a conditional addition from a companion --with mod)"
+                                if inferred
+                                else f"added prototype '{name}' does not start with expected prefix {prefix!r}"
+                            ),
+                            (
+                                "re-run without --with to confirm whether the target mod added this prototype"
+                                if inferred
+                                else "prefix custom prototype names to avoid collisions with other mods"
+                            ),
                         )
                     )
 
+    # When both --prefix and --with companion mods are active (inferred mode), restrict target-mod checks
+    # to confirmed `prefix`-matching prototypes so conditional companion additions cannot produce false violations.
+    effective_ownership = ownership
+    if ownership.mode == "inferred" and prefix is not None:
+        effective_ownership = PrototypeOwnership(
+            mode="prefix",
+            added={
+                ptype: {n for n in names if n.startswith(prefix)}
+                for ptype, names in ownership.added.items()
+                if any(n.startswith(prefix) for n in names)
+            },
+            modified=ownership.modified,
+            removed=ownership.removed,
+            prefix=prefix,
+        )
+
     # English locale coverage (reuses validator.lint_locale_against_dump)
     if mod_dir is not None:
+        use_prefix_for_locale = prefix if (baseline_dump is None or (ownership.mode == "inferred" and prefix is not None)) else None
         locale_issues = validator.lint_locale_against_dump(
             dump,
             str(mod_dir),
-            prefix=prefix if baseline_dump is None else None,
-            baseline_dump=baseline_dump,
+            prefix=use_prefix_for_locale,
+            baseline_dump=None if use_prefix_for_locale is not None else baseline_dump,
             extra_mod_dirs=extra_mod_dirs,
         )
         for issue in locale_issues:
@@ -1128,7 +1249,7 @@ def audit_prototypes(
             if not isinstance(proto, dict):
                 continue
             all_items[name] = proto
-            if ownership.owns(it, name):
+            if effective_ownership.owns(it, name):
                 owned_items[name] = proto
 
     all_fluids: dict[str, dict] = {
@@ -1141,7 +1262,7 @@ def audit_prototypes(
             if not isinstance(proto, dict):
                 continue
             all_entities[name] = (et, proto)
-            if ownership.owns(et, name):
+            if effective_ownership.owns(et, name):
                 owned_entities[name] = (et, proto)
 
     all_tiles: dict[str, dict] = {
@@ -1165,7 +1286,7 @@ def audit_prototypes(
     for (group, layer), names in sorted(tiles_by_layer.items()):
         if len(names) <= 1:
             continue
-        owned_in_bucket = [n for n in names if ownership.owns("tile", n) and not all_tiles[n].get("hidden")]
+        owned_in_bucket = [n for n in names if effective_ownership.owns("tile", n) and not all_tiles[n].get("hidden")]
         if owned_in_bucket:
             findings.append(
                 Finding(
@@ -1183,17 +1304,13 @@ def audit_prototypes(
         if isinstance(ch, dict):
             hand_cats.update(ch.get("crafting_categories") or [])
 
-    crafters_by_cat: dict[str, list[tuple[str, dict, int, int, int]]] = {}
+    crafters_by_cat: dict[str, list[tuple[str, dict]]] = {}
     for et in ("assembling-machine", "furnace", "rocket-silo"):
         for ename, eproto in (dump.get(et) or {}).items():
             if not isinstance(eproto, dict) or eproto.get("hidden"):
                 continue
-            fbs = _entity_fluid_boxes(eproto)
-            n_in = sum(1 for b in fbs if b.get("production_type") in ("input", "input-output"))
-            n_out = sum(1 for b in fbs if b.get("production_type") in ("output", "input-output"))
-            n_tot = sum(1 for b in fbs if b.get("production_type") in ("input", "output", "input-output"))
             for cat in eproto.get("crafting_categories") or []:
-                crafters_by_cat.setdefault(cat, []).append((ename, eproto, n_in, n_out, n_tot))
+                crafters_by_cat.setdefault(cat, []).append((ename, eproto))
 
     all_recipe_unlockers: dict[str, list[str]] = {}
     for tname, tp in sorted(all_techs.items()):
@@ -1208,16 +1325,22 @@ def audit_prototypes(
     # 3. Recipes: crafters, fluid-box capacity, icons, reachability, spoilage, subgroups & UI order
     order_map: dict[tuple[str, str, str], list[str]] = {}
     for rname, r in sorted(all_recipes.items()):
-        if not ownership.owns("recipe", rname) or r.get("hidden"):
+        if not effective_ownership.owns("recipe", rname) or r.get("hidden"):
             continue
         ings = r.get("ingredients") or []
         results = r.get("results") or []
-        n_fi = sum(1 for x in ings if isinstance(x, dict) and x.get("type") == "fluid")
-        n_fo = sum(1 for x in results if isinstance(x, dict) and x.get("type") == "fluid")
+        fluid_ings = [x for x in ings if isinstance(x, dict) and x.get("type") == "fluid"]
+        fluid_outs = [x for x in results if isinstance(x, dict) and x.get("type") == "fluid"]
+        n_fi, n_fo = len(fluid_ings), len(fluid_outs)
         cats = _recipe_categories(r)
 
         can_hand = (n_fi == 0 and n_fo == 0) and any(c in hand_cats for c in cats)
-        machines = [m for c in cats for m in crafters_by_cat.get(c, [])]
+        machines = [
+            (ename, eproto)
+            for c in cats
+            for ename, eproto in crafters_by_cat.get(c, [])
+            if not eproto.get("fixed_recipe") or eproto.get("fixed_recipe") == rname
+        ]
         if not can_hand and not machines:
             findings.append(
                 Finding(
@@ -1228,17 +1351,13 @@ def audit_prototypes(
                 )
             )
         elif n_fi > 0 or n_fo > 0:
-            capable = [
-                m[0] for m in machines
-                if m[2] >= n_fi and m[3] >= n_fo and m[4] >= (n_fi + n_fo)
-            ]
-            if not capable:
+            if not any(_machine_fluid_boxes_match(eproto, fluid_ings, fluid_outs) for _, eproto in machines):
                 findings.append(
                     Finding(
                         "ERROR",
                         "recipe-fluidbox-shortfall",
                         f"recipe/{rname}",
-                        f"needs {n_fi} fluid input(s) and {n_fo} fluid output(s), but no matching machine in {cats} has enough fluid_boxes",
+                        f"needs {n_fi} fluid input(s) and {n_fo} fluid output(s), but no matching machine in {cats} has compatible fluid_boxes",
                     )
                 )
 
@@ -1423,7 +1542,7 @@ def audit_prototypes(
             for k in _ENTITY_GRAPHICS_KEYS:
                 if ep.get(k):
                     _collect_asset_strings(ep[k], assets)
-            if assets and not any(a.startswith(f"__{mod_name}__/") for a in assets):
+            if _uses_builtin_placeholder_art(assets, mod_name):
                 placeholder_entities += 1
 
         burner = ep.get("burner") or (ep.get("energy_source") if (ep.get("energy_source") or {}).get("type") == "burner" else None)
@@ -1466,7 +1585,7 @@ def audit_prototypes(
         elif mod_name:
             iassets: list[str] = []
             _collect_asset_strings(ip.get("icon") or ip.get("icons"), iassets)
-            if iassets and not any(a.startswith(f"__{mod_name}__/") for a in iassets):
+            if _uses_builtin_placeholder_art(iassets, mod_name):
                 placeholder_items += 1
 
         pr = ip.get("place_result")
@@ -1523,7 +1642,7 @@ def audit_prototypes(
                     cur = all_items[cur].get("spoil_result")
 
     for fname, fp in sorted(all_fluids.items()):
-        if not ownership.owns("fluid", fname) or fp.get("hidden"):
+        if not effective_ownership.owns("fluid", fname) or fp.get("hidden"):
             continue
         if not _has_icon(fp):
             findings.append(Finding("ERROR", "missing-icon", f"fluid/{fname}", "fluid has neither icon nor icons"))
@@ -1546,7 +1665,7 @@ def audit_prototypes(
 
     # 6. Technologies: icons, prerequisites DAG, dangling unlocks/triggers/ingredients, reachability, duplicate unlocks
     owned_tech_unlockers: dict[str, list[str]] = {}
-    owned_techs = sorted(t for t in all_techs if ownership.owns("technology", t))
+    owned_techs = sorted(t for t in all_techs if effective_ownership.owns("technology", t))
     for tname in owned_techs:
         tp = all_techs[tname]
         if not tp.get("hidden") and not _has_icon(tp):
@@ -1618,7 +1737,7 @@ def audit_prototypes(
                 dfs_stack.pop()
 
     # Duplicate recipe unlocks involving owned recipes or owned technologies
-    checked_unlock_recipes = set(owned_tech_unlockers) | {r for r in all_recipe_unlockers if ownership.owns("recipe", r)}
+    checked_unlock_recipes = set(owned_tech_unlockers) | {r for r in all_recipe_unlockers if effective_ownership.owns("recipe", r)}
     for rname in sorted(checked_unlock_recipes):
         tlist = all_recipe_unlockers.get(rname, [])
         if len(tlist) > 1:
