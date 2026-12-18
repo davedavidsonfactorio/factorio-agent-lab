@@ -82,13 +82,12 @@ jobs:
           factorio-version: ${{ env.FACTORIO_VERSION }}
           check-strict: "true"
           check-locale: "true"
-          # NOTE: audit-strict awaits decoupling tests/test_audit.py::test_engine_audit_all_default_mode_hello_mod
-          # from examples/hello-mod's missing-config-changed warning (strict mode is exercised below on proto).
           audit: "all"
+          audit-strict: "true"
           audit-ticks: "60"
           added-later: "true"
           budget-ms: "1.0"
-      - name: Strict audit and prefix inputs smoke check (examples/hello-mod via composite action)
+      - name: Prefix inputs smoke check (examples/hello-mod via composite action)
         uses: ./
         with:
           mod-path: examples/hello-mod
