@@ -1,12 +1,14 @@
 -- Ember kiln: each ember-kiln-hearth tracks its own temperature (0..100).
--- Running hot (50..90%) grants live speed and productivity bonuses via Factorio 2.1 local_effect.
--- Hitting 100% trips a thermal lockout until it cools to 35%. Adjacent water tiles quench heat;
--- neighboring working kilns radiate extra heat. Smelt GOAL items across your kilns to win.
+-- Running hot (50..89% sweet spot; max bonus holds through 90..99% warning) grants live speed and
+-- productivity bonuses via Factorio 2.1 local_effect. Hitting 100% trips a thermal lockout until
+-- cooled to 35%. Adjacent water tiles quench heat for sustained operation; neighboring working kilns
+-- radiate extra heat. Smelt GOAL items across your kilns to win.
 
 local KILN = "ember-kiln-hearth"
-local STEP_TICKS = 30        -- 0.5 s per thermal update
+local STEP_TICKS = 30         -- 0.5 s per thermal update
 local GOAL = 250
 local CROWD_RADIUS_SQ = 30.25 -- 5.5 tiles center-to-center
+local WATER_SEARCH_HALF = 2.5 -- 5x5 tile box centered on the 3x3 kiln (1-tile perimeter ring)
 
 local BASE_HEAT_GAIN = 6.0
 local CROWD_HEAT_GAIN = 3.0
@@ -61,8 +63,8 @@ end
 local function count_perimeter_water(entity)
   local p = entity.position
   local area = {
-    left_top = { x = p.x - 2.5, y = p.y - 2.5 },
-    right_bottom = { x = p.x + 2.5, y = p.y + 2.5 },
+    left_top = { x = p.x - WATER_SEARCH_HALF, y = p.y - WATER_SEARCH_HALF },
+    right_bottom = { x = p.x + WATER_SEARCH_HALF, y = p.y + WATER_SEARCH_HALF },
   }
   return entity.surface.count_tiles_filtered({ area = area, name = WATER_TILES })
 end
@@ -74,6 +76,50 @@ local function destroy_bars(record)
   record.bar_fg = nil
 end
 
+local function unlink_neighbors(id, record)
+  if not record.neighbors then return end
+  for other_id in pairs(record.neighbors) do
+    local other = storage.kilns[other_id]
+    if other and other.neighbors then
+      other.neighbors[id] = nil
+    end
+  end
+  record.neighbors = {}
+end
+
+local function link_neighbors(id, record)
+  record.neighbors = {}
+  for other_id, other in pairs(storage.kilns) do
+    if other_id ~= id and other.surface_index == record.surface_index then
+      local dx = other.x - record.x
+      local dy = other.y - record.y
+      if dx * dx + dy * dy <= CROWD_RADIUS_SQ then
+        record.neighbors[other_id] = true
+        other.neighbors = other.neighbors or {}
+        other.neighbors[id] = true
+      end
+    end
+  end
+end
+
+local function rebuild_all_neighbors()
+  for id, record in pairs(storage.kilns) do
+    if record.entity and record.entity.valid then
+      local p = record.entity.position
+      record.x = p.x
+      record.y = p.y
+      record.surface_index = record.entity.surface.index
+      record.neighbors = {}
+    else
+      destroy_bars(record)
+      storage.kilns[id] = nil
+    end
+  end
+  for id, record in pairs(storage.kilns) do
+    link_neighbors(id, record)
+  end
+end
+
 local function bar_color(heat, locked)
   if locked then return COLOR_LOCKED end
   if heat >= WARN_MIN then return COLOR_HOT end
@@ -83,12 +129,10 @@ end
 
 local function sync_bars(record)
   local e = record.entity
-  local p = e.position
-  local surface = e.surface
-  local left = p.x - BAR_HALF_W
-  local right = p.x + BAR_HALF_W
-  local top = p.y + BAR_TOP_Y
-  local bot = p.y + BAR_BOT_Y
+  local left = record.x - BAR_HALF_W
+  local right = record.x + BAR_HALF_W
+  local top = record.y + BAR_TOP_Y
+  local bot = record.y + BAR_BOT_Y
 
   if not (record.bar_bg and record.bar_bg.valid) then
     record.bar_bg = rendering.draw_rectangle({
@@ -96,7 +140,7 @@ local function sync_bars(record)
       filled = true,
       left_top = { left - 0.04, top - 0.04 },
       right_bottom = { right + 0.04, bot + 0.04 },
-      surface = surface,
+      surface = e.surface,
     })
   end
 
@@ -110,7 +154,7 @@ local function sync_bars(record)
       filled = true,
       left_top = { left, top },
       right_bottom = { fill_right, bot },
-      surface = surface,
+      surface = e.surface,
     })
   else
     record.bar_fg.set_corners({ left, top }, { fill_right, bot })
@@ -124,6 +168,7 @@ local function compute_effects(heat, locked)
     local spd = math.floor(heat * 0.5) / 100
     return spd, 0
   end
+  -- Peak bonus holds through the 90..99% warning band right until lockout at 100%.
   local frac = math.min(1.0, (heat - SWEET_MIN) / (WARN_MIN - SWEET_MIN))
   local spd = math.floor(50 + 50 * frac + 0.5) / 100
   local prod = math.floor(25 + 25 * frac + 0.5) / 100
@@ -179,22 +224,33 @@ local function track(entity)
   if not (entity and entity.valid and entity.name == KILN) then return end
   ensure_storage()
   local id = entity.unit_number
+  local p = entity.position
   local existing = storage.kilns[id]
   if existing then
+    unlink_neighbors(id, existing)
     existing.entity = entity
+    existing.x = p.x
+    existing.y = p.y
+    existing.surface_index = entity.surface.index
     existing.water_tiles = count_perimeter_water(entity)
+    link_neighbors(id, existing)
     apply_state(existing, false)
     return
   end
   local record = {
     entity = entity,
+    x = p.x,
+    y = p.y,
+    surface_index = entity.surface.index,
     heat = 0,
     locked = false,
     water_tiles = count_perimeter_water(entity),
+    neighbors = {},
     bar_bg = nil,
     bar_fg = nil,
   }
   storage.kilns[id] = record
+  link_neighbors(id, record)
   apply_state(record, false)
 end
 
@@ -205,20 +261,43 @@ local function untrack(event)
   local id = e.unit_number
   local record = storage.kilns[id]
   if record then
+    unlink_neighbors(id, record)
     destroy_bars(record)
     storage.kilns[id] = nil
   end
   storage.banked = storage.banked + e.products_finished
 end
 
-local function refresh_water_on_surface(surface_index)
+local function refresh_water_on_surface(surface_index, tiles)
   ensure_storage()
+  local min_x, max_x, min_y, max_y
+  if tiles and #tiles > 0 then
+    for i = 1, #tiles do
+      local pos = tiles[i].position
+      local tx = pos.x or pos[1]
+      local ty = pos.y or pos[2]
+      if tx and ty then
+        if not min_x or tx < min_x then min_x = tx end
+        if not max_x or tx > max_x then max_x = tx end
+        if not min_y or ty < min_y then min_y = ty end
+        if not max_y or ty > max_y then max_y = ty end
+      end
+    end
+  end
+  -- Tile coordinate (tx, ty) covers [tx, tx+1] x [ty, ty+1]; expand bbox by WATER_SEARCH_HALF + 1.
+  local pad = WATER_SEARCH_HALF + 1.0
   for id, record in pairs(storage.kilns) do
     if record.entity and record.entity.valid then
-      if record.entity.surface.index == surface_index then
-        record.water_tiles = count_perimeter_water(record.entity)
+      if record.surface_index == surface_index then
+        if not min_x or (
+          record.x >= min_x - pad and record.x <= max_x + pad
+          and record.y >= min_y - pad and record.y <= max_y + pad
+        ) then
+          record.water_tiles = count_perimeter_water(record.entity)
+        end
       end
     else
+      unlink_neighbors(id, record)
       destroy_bars(record)
       storage.kilns[id] = nil
     end
@@ -276,6 +355,7 @@ local function update(event)
       active_ids[#active_ids + 1] = id
       working[id] = (not record.locked) and (e.status == defines.entity_status.working)
     else
+      unlink_neighbors(id, record)
       destroy_bars(record)
       storage.kilns[id] = nil
     end
@@ -290,26 +370,13 @@ local function update(event)
     local id = active_ids[i]
     local record = storage.kilns[id]
     local e = record.entity
-    local p = e.position
-    local sidx = e.surface.index
     local is_working = working[id]
 
     local neighbors = 0
-    if is_working then
-      for j = 1, kiln_count do
-        if j ~= i then
-          local other_id = active_ids[j]
-          if working[other_id] then
-            local oe = storage.kilns[other_id].entity
-            if oe.surface.index == sidx then
-              local op = oe.position
-              local dx = op.x - p.x
-              local dy = op.y - p.y
-              if dx * dx + dy * dy <= CROWD_RADIUS_SQ then
-                neighbors = neighbors + 1
-              end
-            end
-          end
+    if is_working and record.neighbors then
+      for other_id in pairs(record.neighbors) do
+        if working[other_id] then
+          neighbors = neighbors + 1
         end
       end
     end
@@ -339,7 +406,7 @@ local function update(event)
     total_smelted = total_smelted + e.products_finished
     if record.locked then
       locked_count = locked_count + 1
-    elseif record.heat >= SWEET_MIN then
+    elseif record.heat >= SWEET_MIN and record.heat < WARN_MIN then
       optimal_count = optimal_count + 1
     end
   end
@@ -374,7 +441,7 @@ end
 
 local function on_tile_changed(event)
   if event.surface_index then
-    refresh_water_on_surface(event.surface_index)
+    refresh_water_on_surface(event.surface_index, event.tiles)
   end
 end
 
@@ -390,6 +457,7 @@ script.on_configuration_changed(function()
   if game.forces.player and game.forces.player.recipes[KILN] then
     game.forces.player.recipes[KILN].enabled = true
   end
+  rebuild_all_neighbors()
   for _, surface in pairs(game.surfaces) do
     refresh_water_on_surface(surface.index)
   end

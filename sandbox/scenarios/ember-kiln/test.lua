@@ -1,9 +1,12 @@
 local t = require("__agent-lab-harness__.harness")
 
 local KILN = "ember-kiln-hearth"
+local GOAL = 250
+local INITIAL_ORE = 50
 local dry_kiln, shore_kiln, crowd_a, crowd_b
 local dry_id, shore_id, crowd_a_id, crowd_b_id
 local shore_bar_bg, shore_bar_fg, crowd_a_bar_fg
+local shore_ore_inserted
 
 local function set_area_tiles(surface, x0, y0, x1, y1, tile_name)
   local tiles = {}
@@ -26,7 +29,7 @@ end
 
 local function fuel_and_load(kiln)
   kiln.insert({ name = "coal", count = 50 })
-  kiln.insert({ name = "iron-ore", count = 100 })
+  return kiln.insert({ name = "iron-ore", count = INITIAL_ORE })
 end
 
 -- Step 1: Verify init state (recipe unlocked, starter gear, starter water availability),
@@ -67,7 +70,7 @@ t.at(1, function()
   shore_bar_bg = storage.kilns[shore_id].bar_bg
   shore_bar_fg = storage.kilns[shore_id].bar_fg
   t.check("thermal_bar_created", shore_bar_bg and shore_bar_bg.valid and shore_bar_fg and shore_bar_fg.valid)
-  fuel_and_load(shore_kiln)
+  shore_ore_inserted = fuel_and_load(shore_kiln)
 
   -- Zone C: Two crowded dry kilns side-by-side at (0.5, 40.5) and (3.5, 40.5) (distance = 3 <= 5.5).
   set_area_tiles(surface, -6, 34, 10, 46, "grass-1")
@@ -77,6 +80,9 @@ t.at(1, function()
   t.check("crowded_kilns_placed", crowd_a and crowd_a.valid and crowd_b and crowd_b.valid)
   crowd_a_id = crowd_a.unit_number
   crowd_b_id = crowd_b.unit_number
+  t.check("crowded_neighbors_cached",
+    storage.kilns[crowd_a_id].neighbors[crowd_b_id] == true and storage.kilns[crowd_b_id].neighbors[crowd_a_id] == true)
+  t.check("solo_has_no_neighbors", next(storage.kilns[dry_id].neighbors) == nil)
   crowd_a_bar_fg = storage.kilns[crowd_a_id].bar_fg
   fuel_and_load(crowd_a)
   fuel_and_load(crowd_b)
@@ -94,11 +100,13 @@ t.at(1, function()
       string.format("dry_heat=%.1f", storage.kilns[dry_id].heat))
 
     crowd_a.destroy({ raise_destroy = true })
+    t.check("neighbor_unlinked_on_destroy",
+      storage.kilns[crowd_b_id] and storage.kilns[crowd_b_id].neighbors[crowd_a_id] == nil)
     crowd_b.destroy({ raise_destroy = true })
     t.check("destroyed_kilns_untracked", storage.kilns[crowd_a_id] == nil and storage.kilns[crowd_b_id] == nil)
     t.check("destroyed_kiln_bar_cleaned", not crowd_a_bar_fg.valid)
 
-    -- Stage 4: Wait for solo dry kiln to overheat while shoreline kiln holds the 50..90% sweet spot.
+    -- Stage 4: Wait for solo dry kiln to overheat while shoreline kiln holds the 50..89% sweet spot.
     t.wait_until("dry_solo_overheats", function()
       return storage.kilns[dry_id] and storage.kilns[dry_id].locked
     end, 700, function()
@@ -113,10 +121,16 @@ t.at(1, function()
         eff and string.format("spd=%.2f prod=%.2f", eff.speed or 0, eff.productivity or 0) or "nil")
       t.check("shore_green_status_diode",
         shore_kiln.custom_status and shore_kiln.custom_status.diode == defines.entity_status_diode.green)
-      t.check("shore_produced_plates", shore_kiln.products_finished > 0, shore_kiln.products_finished)
-      t.check("shore_earned_bonus_progress_or_output",
-        shore_kiln.bonus_progress > 0 or shore_kiln.products_finished >= 2,
-        string.format("bonus=%.3f finished=%d", shore_kiln.bonus_progress, shore_kiln.products_finished))
+
+      -- Verify real productivity output: plates produced strictly exceed iron ore consumed (1:1 base recipe).
+      local ore_left = shore_kiln.get_inventory(defines.inventory.crafter_input).get_item_count("iron-ore")
+      local ore_consumed = shore_ore_inserted - ore_left
+      local plates_out = shore_kiln.get_inventory(defines.inventory.crafter_output).get_item_count("iron-plate")
+      t.check("shore_produced_plates", plates_out > 0 and shore_kiln.products_finished > 0,
+        string.format("plates=%d finished=%d", plates_out, shore_kiln.products_finished))
+      t.check("shore_productivity_active",
+        shore_kiln.bonus_progress > 0 and (plates_out + shore_kiln.bonus_progress) > ore_consumed,
+        string.format("plates=%d ore_consumed=%d bonus_progress=%.3f", plates_out, ore_consumed, shore_kiln.bonus_progress))
 
       -- Stage 5: Wait for solo dry kiln to cool <= 35% and recover from lockout.
       t.wait_until("dry_solo_recovers_from_lockout", function()
@@ -126,7 +140,17 @@ t.at(1, function()
         t.check("dry_solo_cooled_below_unlock", storage.kilns[dry_id].heat <= 35,
           string.format("heat=%.1f", storage.kilns[dry_id].heat))
 
-        -- Landfilling the shoreline pond must live-update water_tiles to 0 via tile-change event.
+        -- By recovery (~4s later in the sweet spot), productivity has emitted strictly more plates than ore removed.
+        local ore_left_late = shore_kiln.get_inventory(defines.inventory.crafter_input).get_item_count("iron-ore")
+        local ore_consumed_late = shore_ore_inserted - ore_left_late
+        local plates_out_late = shore_kiln.get_inventory(defines.inventory.crafter_output).get_item_count("iron-plate")
+        t.check("shore_productivity_created_bonus_plates", plates_out_late > ore_consumed_late,
+          string.format("plates=%d ore_consumed=%d", plates_out_late, ore_consumed_late))
+
+        -- Distant tile change must NOT disturb shoreline kiln's cached water count;
+        -- landfilling its own adjacent water must live-update water_tiles to 0.
+        set_area_tiles(surface, 36, -4, 36, -4, "dirt-1")
+        t.eq("distant_tile_change_preserves_water", storage.kilns[shore_id].water_tiles, 3)
         set_area_tiles(surface, -42, -2, -40, -2, "grass-1")
         t.eq("tile_change_refreshed_water_to_zero", storage.kilns[shore_id].water_tiles, 0)
 
@@ -138,16 +162,22 @@ t.at(1, function()
         t.check("mined_kiln_untracked", storage.kilns[shore_id] == nil)
         t.check("render_bars_destroyed_on_mine", not shore_bar_bg.valid and not shore_bar_fg.valid)
 
-        -- Destroy remaining dry kiln cleanly, then push banked past GOAL to test victory trigger.
-        dry_kiln.destroy({ raise_destroy = true })
-        t.check("all_kilns_cleaned", next(storage.kilns) == nil)
-        storage.banked = storage.banked + 300
+        -- Set banked just 1 short of GOAL so real smelting in dry_kiln must cross the finish line.
+        -- First assert victory does NOT trigger prematurely at GOAL - 1.
+        local target_banked = GOAL - 1 - dry_kiln.products_finished
+        storage.banked = target_banked
+        local dry_before_win = dry_kiln.products_finished
+        t.check("no_premature_victory_below_goal", storage.won_tick == nil)
 
-        -- Stage 6: Victory must trigger on the next thermal step.
-        t.wait_until("victory_triggered", function()
+        -- Stage 6: Real smelting completion in dry_kiln pushes total_smelted >= GOAL and triggers victory.
+        t.wait_until("victory_triggered_by_real_smelt", function()
           return storage.won_tick ~= nil
-        end, 90, function()
+        end, 300, function()
+          t.check("real_smelt_crossed_goal", dry_kiln.products_finished > dry_before_win,
+            string.format("before=%d after=%d", dry_before_win, dry_kiln.products_finished))
           t.check("won_tick_recorded", storage.won_tick > 0, storage.won_tick)
+          dry_kiln.destroy({ raise_destroy = true })
+          t.check("all_kilns_cleaned", next(storage.kilns) == nil)
           t.done()
         end)
       end)
