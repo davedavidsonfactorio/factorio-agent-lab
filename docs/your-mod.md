@@ -145,12 +145,13 @@ jobs:
           check-strict: "true"
           check-locale: "true"
           audit: "all"
-          audit-strict: "true"
+          # audit-strict: "true"  # enable after inspecting/resolving warnings
           added-later: "true"
           budget-ms: "1.0"
 ```
 
-Pin to a commit SHA or release tag when you want reproducible CI. When `summary: "true"` (the default), the action
+Pin to a commit SHA or release tag when you want reproducible CI. Enable `audit-strict: "true"` once you have reviewed
+or suppressed heuristic warnings (`-- lab:allow-<rule>`). When `summary: "true"` (the default), the action
 appends markdown tables for `lab mod audit` (mode, error/warning/info counts, and findings), `lab mod test`, and
 `lab mod bench` to `$GITHUB_STEP_SUMMARY`.
 

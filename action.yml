@@ -249,10 +249,13 @@ runs:
           AUDIT_RC=0
           "$LAB" mod audit "$IN_MOD_PATH" "$AUDIT_MODE" "${AUDIT_ARGS[@]}" --json > "$AUDIT_JSON" || AUDIT_RC=$?
 
-          AUDIT_JSON_FILE="$AUDIT_JSON" AUDIT_MODE="$AUDIT_MODE" AUDIT_RC="$AUDIT_RC" python3 - <<'PY'
+          PY_RC=0
+          AUDIT_JSON_FILE="$AUDIT_JSON" AUDIT_MODE="$AUDIT_MODE" AUDIT_RC="$AUDIT_RC" python3 - <<'PY' || PY_RC=$?
+        import html
         import json
         import os
         import re
+        import sys
 
         json_path = os.environ["AUDIT_JSON_FILE"]
         mode = os.environ["AUDIT_MODE"]
@@ -260,12 +263,17 @@ runs:
         want_summary = os.environ.get("IN_SUMMARY") == "true" and bool(os.environ.get("GITHUB_STEP_SUMMARY"))
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "")
 
-        def md_cell(val: object) -> str:
+        _MD_ESCAPE_RE = re.compile(r"([\\|`*_\[\]~])")
+
+        def md_text(val: object) -> str:
             text = str(val if val is not None else "")
-            return text.replace("\\", "\\\\").replace("|", "\\|").replace("\r", "").replace("\n", "<br>")
+            text = html.escape(text, quote=False)
+            text = _MD_ESCAPE_RE.sub(r"\\\1", text)
+            return text.replace("\r", "").replace("\n", "<br>")
 
         def md_code(val: object) -> str:
-            text = md_cell(val)
+            text = str(val if val is not None else "").replace("\r", "").replace("\n", " ")
+            text = text.replace("|", "\\|")
             ticks = max((len(m) for m in re.findall(r"`+", text)), default=0) + 1
             fence = "`" * ticks
             if text.startswith("`") or text.endswith("`"):
@@ -274,14 +282,16 @@ runs:
 
         raw = open(json_path, encoding="utf-8", errors="replace").read()
         data = None
+        parse_err = None
         try:
             data = json.loads(raw)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            parse_err = str(exc)
             if raw.strip():
                 print(raw.rstrip())
 
-        if isinstance(data, dict) and "findings" in data:
-            findings = data.get("findings") or []
+        if isinstance(data, dict) and isinstance(data.get("findings"), list):
+            findings = data["findings"]
             errors = int(data.get("errors", 0))
             warnings = int(data.get("warnings", 0))
             infos = int(data.get("infos", 0))
@@ -322,10 +332,10 @@ runs:
                         if hint:
                             msg = f"{msg} ({hint})"
                         lines.append(
-                            f"| {md_cell(f.get('severity', ''))} "
+                            f"| {md_text(f.get('severity', ''))} "
                             f"| {md_code(f.get('rule', ''))} "
                             f"| {md_code(f.get('subject', ''))} "
-                            f"| {md_cell(msg)} |"
+                            f"| {md_text(msg)} |"
                         )
                     if len(findings) > max_rows:
                         lines.append("")
@@ -333,19 +343,29 @@ runs:
                     lines.append("")
                 with open(summary_path, "a", encoding="utf-8") as fh:
                     fh.write("\n".join(lines) + "\n")
+            if not ok:
+                sys.exit(rc if rc != 0 else 1)
         elif isinstance(data, dict) and "error" in data:
             err = str(data["error"])
             print(err)
             if want_summary:
                 with open(summary_path, "a", encoding="utf-8") as fh:
-                    fh.write(f"### Mod audit ({mode}): FAIL\n\n- **Error:** {md_cell(err)}\n\n")
-        elif want_summary and rc != 0:
-            with open(summary_path, "a", encoding="utf-8") as fh:
-                fh.write(f"### Mod audit ({mode}): FAIL (exit {rc})\n\nSee step log for details.\n\n")
+                    fh.write(f"### Mod audit ({mode}): FAIL\n\n- **Error:** {md_text(err)}\n\n")
+            sys.exit(rc if rc != 0 else 1)
+        else:
+            reason = f"invalid JSON from `lab mod audit --json` ({parse_err})" if parse_err else "unexpected JSON schema from `lab mod audit --json`"
+            print(f"::error::{reason}")
+            if want_summary:
+                with open(summary_path, "a", encoding="utf-8") as fh:
+                    fh.write(f"### Mod audit ({mode}): FAIL\n\n- **Error:** {md_text(reason)}\n\n")
+            sys.exit(rc if rc != 0 else 1)
         PY
           rm -f "$AUDIT_JSON"
           if [ "$AUDIT_RC" -ne 0 ]; then
             exit "$AUDIT_RC"
+          fi
+          if [ "$PY_RC" -ne 0 ]; then
+            exit "$PY_RC"
           fi
         fi
 
