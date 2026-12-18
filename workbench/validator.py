@@ -170,9 +170,11 @@ def _luac() -> str | None:
     return _luac_info()[0]
 
 
-# Sandbox style rules that are legal Factorio Lua: in your own mod (lint_mod) they are warnings, not errors.
-# Factorio's math.random is deterministic (seeded per map), and Lua 5.2 has goto.
-MOD_WARN_RULES = frozenset({"no-goto", "no-math-random"})
+# Sandbox style rules that are legal Factorio Lua (or overly noisy on non-entity tables):
+# in your own mod (lint_mod) they are warnings, not errors.
+# Factorio's math.random is deterministic (seeded per map), Lua 5.2 has goto, and `.active = ...`
+# is legal on plain Lua tables and LuaLogisticSection.active in Factorio 2.1.
+MOD_WARN_RULES = frozenset({"no-goto", "no-math-random", "no-active-write"})
 
 
 def lint_lua(path: str, rel: str, issues: list[Issue], warn_rules: frozenset = frozenset()) -> None:
@@ -196,7 +198,7 @@ def lint_lua(path: str, rel: str, issues: list[Issue], warn_rules: frozenset = f
 
 def _assets(path: str, rel: str, slug: str, mod_root_for_assets: str, issues: list[Issue]) -> None:
     own = f"scenarios/{slug}/"
-    for i, line in enumerate(open(path, encoding="utf-8", errors="replace").read().splitlines(), 1):
+    for i, line in enumerate(open(path, encoding="utf-8-sig", errors="replace").read().splitlines(), 1):
         code = line.split("--", 1)[0]
         for m in ASSET_RE.finditer(code):
             asset = m.group(1)
@@ -217,7 +219,7 @@ def _locale(path: str, rel: str, issues: list[Issue], forbid_title_keys: bool,
     start with it so a scenario cannot rename vanilla or another scenario's prototypes for everyone."""
     seen: dict[tuple[str, str], int] = {}
     section = ""
-    for i, line in enumerate(open(path, encoding="utf-8", errors="replace").read().splitlines(), 1):
+    for i, line in enumerate(open(path, encoding="utf-8-sig", errors="replace").read().splitlines(), 1):
         s = line.strip()
         if not s or s.startswith(("#", ";")):
             continue
@@ -497,14 +499,36 @@ def check_sprite_specs(dump: dict, mod_dir: str, mod_name: str = MOD_NAME) -> li
                 issues.append(Issue("ERROR", "sprite-missing", where, 0, f"{fn} does not exist"))
             elif fn.lower().endswith(".png"):
                 w, h = dims(node)
-                frames = num(node.get("frame_count"), 1) or 1
-                line = num(node.get("line_length")) or frames
-                rows = -(-frames // line) * max(1, num(node.get("direction_count"), 1))
-                need_w = num(node.get("x")) + w * min(line, frames)
+                has_frame_count = node.get("frame_count") is not None
+                frames = max(1, num(node.get("frame_count"), 1))
+                dirs = max(1, num(node.get("direction_count"), 1))
+                variations = max(1, num(node.get("variation_count"), 1))
+                raw_line = num(node.get("line_length"))
+                if frames == 1 and dirs > 1:
+                    if raw_line > 0:
+                        cols = min(raw_line, dirs)
+                        rows = -(-dirs // raw_line)
+                    elif has_frame_count:
+                        cols = 1
+                        rows = dirs
+                    else:
+                        cols = dirs
+                        rows = 1
+                    line = raw_line or cols
+                elif frames == 1 and dirs == 1 and variations > 1:
+                    line = raw_line or variations
+                    cols = min(line, variations)
+                    rows = -(-variations // line)
+                else:
+                    line = raw_line or frames
+                    cols = min(line, frames)
+                    rows = -(-frames // line) * dirs
+                need_w = num(node.get("x")) + w * cols
                 need_h = num(node.get("y")) + h * rows
                 if w and h and (need_w > sz[0] or need_h > sz[1]):
+                    extra = f", {dirs} directions" if dirs > 1 else (f", {variations} variations" if variations > 1 else "")
                     issues.append(Issue("ERROR", "sprite-spec", where, 0,
-                                        f"{fn}: spec needs {need_w}x{need_h} px ({frames} frames, line_length {line}, "
+                                        f"{fn}: spec needs {need_w}x{need_h} px ({frames} frames{extra}, line_length {line}, "
                                         f"{w}x{h} each) but the PNG is {sz[0]}x{sz[1]}"))
         for f in node.get("filenames") or []:
             if isinstance(f, str) and f.startswith(prefix) and size_of(f) is None:
@@ -574,7 +598,7 @@ def read_info(mod_dir: str) -> dict:
     if not os.path.isfile(path):
         raise FileNotFoundError(f"{mod_dir} has no info.json: point lab at the folder that holds it")
     try:
-        info = json.load(open(path, encoding="utf-8"))
+        info = json.load(open(path, encoding="utf-8-sig"))
     except json.JSONDecodeError as e:
         raise ValueError(f"{path}: invalid JSON: {e}") from e
     if not isinstance(info, dict) or not isinstance(info.get("name"), str):
@@ -610,7 +634,25 @@ def _mod_assets(path: str, rel: str, mod_name: str, mod_dir: str, issues: list[I
             issues.append(Issue("ERROR", "asset-exists", rel, line_no, f"'__{mod_name}__/{asset}' escapes mod directory"))
             continue
         if not os.path.isfile(on_disk):
-            issues.append(Issue("ERROR", "asset-exists", rel, line_no, f"'__{mod_name}__/{asset}' does not exist"))
+            before = cleaned[:m.start()].rstrip()
+            is_require = bool(re.search(r"(?<![.\w])require\s*\(?$", before))
+            resolved_req = False
+            if is_require and not asset.endswith(".lua"):
+                candidates = [asset + ".lua"]
+                if "." in asset:
+                    candidates.append(asset.replace(".", "/") + ".lua")
+                for cand in candidates:
+                    cand_path = os.path.join(mod_dir, cand)
+                    cand_real = os.path.realpath(cand_path)
+                    if not (cand_real == mod_real or cand_real.startswith(mod_real + os.sep)):
+                        issues.append(Issue("ERROR", "asset-exists", rel, line_no, f"'__{mod_name}__/{asset}' escapes mod directory"))
+                        resolved_req = True
+                        break
+                    if os.path.isfile(cand_path):
+                        resolved_req = True
+                        break
+            if not resolved_req:
+                issues.append(Issue("ERROR", "asset-exists", rel, line_no, f"'__{mod_name}__/{asset}' does not exist"))
 
 
 # Complete Factorio 2.1 ItemPrototype and EntityPrototype typenames (fallback when doc-html is absent).
@@ -792,6 +834,10 @@ def lint_locale_against_dump(
                 continue
             if name in sections.get(locale_sec, ()):
                 continue
+            if proto_cat == "technology":
+                m_lvl = re.match(r"^(.+)-\d+$", name)
+                if m_lvl and m_lvl.group(1) in sections.get(locale_sec, ()):
+                    continue
             if proto_cat in item_types and item_localized(name, proto_cat, proto):
                 continue
             if proto_cat == "recipe":

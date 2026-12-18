@@ -339,20 +339,45 @@ def run_process(cmd: list[str], timeout: int | None = 600, env: dict | None = No
     return result
 
 
-def _first_error(log: str, max_follow: int = 6) -> str:
-    """Return the first error line plus up to `max_follow` lines of Lua stack traceback."""
+_ERROR_CONT_LINE = re.compile(
+    r"^(?:Error\b|stack traceback:|Lua[A-Za-z0-9_]*\b|attempt to\b|__[^_\s]+__/|\[C\]:)"
+)
+
+
+def _first_error(log: str, max_follow: int = 12) -> str:
+    """Return the first error line plus up to `max_follow` lines of Lua stack traceback.
+
+    Factorio separates the header (`Error: The mod ... caused a non-recoverable error.` /
+    `Please report this error to the mod author.`) from `Error while running event ...` and
+    `stack traceback:` with a single blank line; bridge that blank line only when the next
+    non-blank line is a recognizable error or Lua traceback continuation."""
     stdout_sep = STDOUT_MARK.strip()
     lines = log.splitlines()
+    n = len(lines)
     for i, ln in enumerate(lines):
         if _ERROR_LINE.search(ln):
             chunk = [ln.strip()]
-            for nxt in lines[i + 1:i + 1 + max_follow]:
+            j = i + 1
+            while j < n and len(chunk) <= max_follow:
+                nxt = lines[j]
                 s_nxt = nxt.strip()
-                if not s_nxt or s_nxt == stdout_sep:
+                if s_nxt == stdout_sep:
+                    break
+                if not s_nxt:
+                    # Bridge at most one blank line when followed by an error/traceback continuation.
+                    if j + 1 < n:
+                        peek = lines[j + 1]
+                        s_peek = peek.strip()
+                        if s_peek and s_peek != stdout_sep and (
+                            _ERROR_LINE.search(peek) or _ERROR_CONT_LINE.match(s_peek)
+                        ):
+                            j += 1
+                            continue
                     break
                 if _FACTORIO_TS.match(nxt) and not _ERROR_LINE.search(nxt):
                     break
                 chunk.append(s_nxt)
+                j += 1
             return "\n".join(chunk)
     return ""
 

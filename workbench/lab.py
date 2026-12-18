@@ -683,23 +683,30 @@ def cmd_mod_check(a) -> int:
     if overrides is None:
         return 2
     main_name = next(iter(mods))
-    issues = []
-    for d in mods.values():
-        issues += validator.lint_mod(d)
+    # Only lint the target mod: --with mods are dependencies enabled alongside, not under static review.
+    issues = validator.lint_mod(mods[main_name])
     work = tempfile.mkdtemp(prefix="lab-check-")
     try:
         load_mods = _apply_settings(mods, overrides, work)
         load = test_runner.load_data_stage(load_mods, a.factorio, disabled=_disabled(a))
         baseline_dump = None
-        if load.ok and locale and prefix is None:
+        baseline_unused: set[tuple[str, str]] = set()
+        need_baseline = load.ok and ((locale and prefix is None) or len(mods) > 1)
+        if need_baseline:
             base_mods = {k: v for k, v in mods.items() if k != main_name}
             base_work = os.path.join(work, "base")
             os.makedirs(base_work, exist_ok=True)
             base_load_mods = _apply_settings(base_mods, overrides, base_work) if base_mods else {}
-            base_load = test_runner.load_data_stage(base_load_mods, a.factorio, disabled=_disabled(a), check_unused=False)
+            base_load = test_runner.load_data_stage(
+                base_load_mods, a.factorio, disabled=_disabled(a), check_unused=(len(mods) > 1),
+            )
             if base_load.ok:
                 baseline_dump = base_load.dump
-            else:
+                if len(mods) > 1:
+                    baseline_unused = {
+                        (i.path, i.message) for i in validator.check_unused_prototype_data(base_load.log)
+                    }
+            elif locale and prefix is None:
                 issues.append(validator.Issue(
                     "WARN", "locale-baseline", main_name, 0,
                     f"could not build baseline dump without '{main_name}' ({base_load.reason}); pass --prefix to check locale",
@@ -724,12 +731,17 @@ def cmd_mod_check(a) -> int:
         _print_issues(issues, strict=strict)
         print(f"FAIL data stage: {', '.join(mods)} did not load: {load.reason}\n{load.tail(30)}")
         return 1
-    for name, d in mods.items():
-        issues += validator.check_sprite_specs(load.dump, d, name)
+    issues += validator.check_sprite_specs(load.dump, mods[main_name], main_name)
     if locale:
         if prefix is not None or baseline_dump is not None:
-            issues += validator.lint_locale_against_dump(load.dump, mods[main_name], prefix=prefix, baseline_dump=baseline_dump)
-    issues += validator.check_unused_prototype_data(load.log)
+            extra_dirs = [d for n, d in mods.items() if n != main_name]
+            issues += validator.lint_locale_against_dump(
+                load.dump, mods[main_name], prefix=prefix, baseline_dump=baseline_dump, extra_mod_dirs=extra_dirs,
+            )
+    unused_issues = validator.check_unused_prototype_data(load.log)
+    if baseline_unused:
+        unused_issues = [i for i in unused_issues if (i.path, i.message) not in baseline_unused]
+    issues += unused_issues
     errors = [i for i in issues if i.severity == "ERROR"]
     warns = [i for i in issues if i.severity != "ERROR"]
     rc = 1 if (errors or (strict and warns)) else 0

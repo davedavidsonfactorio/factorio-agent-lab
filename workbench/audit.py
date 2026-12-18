@@ -46,6 +46,8 @@ _SEMVER_RE = re.compile(r"^([0-9]{1,5})\.([0-9]{1,5})\.([0-9]{1,5})$")
 def audit_changelog_text(text: str, subject: str = "changelog.txt") -> list[Finding]:
     """Validate Factorio's strict changelog.txt format (lua-api.factorio.com/latest/auxiliary/changelog-format.html)."""
     findings: list[Finding] = []
+    if text.startswith("\ufeff"):
+        text = text[1:]
     lines = text.splitlines()
     if not lines:
         findings.append(Finding("ERROR", "changelog-format", subject, "changelog.txt is empty"))
@@ -163,7 +165,7 @@ def _lua_token_stream(cleaned: str) -> list[tuple[str, int]]:
             op = "..." if cleaned.startswith("...", i) else ".."
             toks.append((op, line))
             i += len(op)
-        elif ch in "(){}[],;=.:+-*/%^":
+        elif ch in "(){}[],;=.:+-*/%^#":
             if ch == "=" and i + 1 < n and cleaned[i + 1] == "=":
                 toks.append(("==", line))
                 i += 2
@@ -280,6 +282,26 @@ def _extract_on_load_bodies(cleaned: str, directive_lines: list[str]) -> list[tu
     return results
 
 
+def _extract_defines_events(slice_toks: list[tuple[str, int]]) -> list[str]:
+    """Extract all `defines.events.<name>` references from a slice of Lua tokens."""
+    evs: list[str] = []
+    j = 0
+    m = len(slice_toks)
+    while j + 4 < m:
+        if (
+            slice_toks[j][0] == "defines"
+            and slice_toks[j + 1][0] == "."
+            and slice_toks[j + 2][0] == "events"
+            and slice_toks[j + 3][0] == "."
+            and (slice_toks[j + 4][0][0].isalpha() or slice_toks[j + 4][0][0] == "_")
+        ):
+            evs.append(f"defines.events.{slice_toks[j + 4][0]}")
+            j += 5
+        else:
+            j += 1
+    return evs
+
+
 def _scan_event_registrations(
     cleaned: str,
     directive_lines: list[str],
@@ -290,7 +312,8 @@ def _scan_event_registrations(
 ) -> None:
     """Scan script.on_event / script.on_nth_tick via token stream.
 
-    - Supports both single `defines.events.X` and list `{defines.events.X, defines.events.Y}` forms.
+    - Supports single `defines.events.X`, inline `{defines.events.X, ...}`, same-file event tables
+      (`local evs = {defines.events.X, ...}; script.on_event(evs, fn)`), and `for _, ev in pairs/ipairs(...)` loops.
     - Ignores unregistrations where the handler argument is `nil`.
     - Tracks top-level registrations (depth == 0) separately for duplicate-overwrite errors so
       conditional re-registration inside `on_load` / `on_init` / helper functions is not flagged.
@@ -298,7 +321,47 @@ def _scan_event_registrations(
     toks = _lua_token_stream(cleaned)
     depth = 0
     expect_do = False
+    # Unified lexical scope stack: frame maps identifier -> (kind, events_or_None, func_depth)
+    # kind in ("table", "loop", "other") so innermost locals/params/loop vars always shadow outer ones.
+    binding_stack: list[dict[str, tuple[str, list[str] | None, int]]] = [{}]
+    block_kind_stack: list[str] = []
+    fn_depth = 0
     i, n = 0, len(toks)
+
+    def _matching_close(start: int, open_ch: str, close_ch: str) -> int:
+        lvl = 1
+        k = start + 1
+        while k < n and lvl > 0:
+            if toks[k][0] == open_ch:
+                lvl += 1
+            elif toks[k][0] == close_ch:
+                lvl -= 1
+            k += 1
+        return k  # index immediately after matching close_ch (or n)
+
+    def _lookup_binding(var: str) -> tuple[str, list[str] | None, int] | None:
+        for frame in reversed(binding_stack):
+            if var in frame:
+                return frame[var]
+        return None
+
+    def _resolve_event_var(var: str) -> tuple[list[str], bool]:
+        """Resolve an identifier via innermost lexical binding; returns (events, from_loop_var)."""
+        b = _lookup_binding(var)
+        if b is None or b[1] is None:
+            return [], False
+        return b[1], b[0] == "loop"
+
+    def _can_mutate_table(binding: tuple[str, list[str] | None, int] | None) -> bool:
+        """Only propagate table appends when inside the same function depth (never from an uncalled nested function)."""
+        return binding is not None and binding[0] == "table" and binding[1] is not None and binding[2] == fn_depth
+
+    def _invalidate_table(var: str) -> None:
+        for frame in reversed(binding_stack):
+            if var in frame:
+                if frame[var][0] == "table" and frame[var][2] == fn_depth:
+                    frame[var] = ("other", None, frame[var][2])
+                return
 
     while i < n:
         tok, ln = toks[i]
@@ -306,13 +369,111 @@ def _scan_event_registrations(
         nxt2 = toks[i + 2][0] if i + 2 < n else ""
         nxt3 = toks[i + 3][0] if i + 3 < n else ""
 
-        if tok in ("function", "if", "repeat"):
+        # Track lexical local bindings: event tables (`local evs = { ... }` including empty `{}`) and shadows
+        if tok == "local" and nxt != "function" and nxt and (nxt[0].isalpha() or nxt[0] == "_"):
+            if nxt2 == "=" and nxt3 == "{":
+                end_brace = _matching_close(i + 3, "{", "}")
+                found = _extract_defines_events(toks[i + 4 : end_brace - 1])
+                binding_stack[-1][nxt] = ("table", list(found), fn_depth)
+            else:
+                j_loc = i + 1
+                while j_loc < n and (toks[j_loc][0][0].isalpha() or toks[j_loc][0][0] == "_"):
+                    binding_stack[-1][toks[j_loc][0]] = ("other", None, fn_depth)
+                    j_loc += 1
+                    if j_loc < n and toks[j_loc][0] == ",":
+                        j_loc += 1
+                    else:
+                        break
+
+        # Track appends to known event tables: only `evs[#evs + 1] = defines.events.X` or `table.insert(evs, defines.events.X)`
+        if nxt == "[" and (tok[0].isalpha() or tok[0] == "_"):
+            binding = _lookup_binding(tok)
+            if _can_mutate_table(binding):
+                end_br = _matching_close(i + 1, "[", "]")
+                if end_br < n and toks[end_br][0] == "=":
+                    idx_toks = [t for t, _ in toks[i + 2 : end_br - 1]]
+                    is_len_append = idx_toks == ["#", tok, "+", "1"]
+                    if is_len_append:
+                        rhs_evs = _extract_defines_events(toks[end_br + 1 : min(n, end_br + 7)])
+                        for ev in rhs_evs:
+                            if ev not in binding[1]:
+                                binding[1].append(ev)
+                    else:
+                        # Arbitrary indexed overwrite or nil removal invalidates static event-list tracking
+                        _invalidate_table(tok)
+        if tok == "table" and nxt == "." and nxt2 == "insert" and nxt3 == "(":
+            end_p = _matching_close(i + 3, "(", ")")
+            inner = toks[i + 4 : end_p - 1]
+            if inner:
+                binding = _lookup_binding(inner[0][0])
+                if _can_mutate_table(binding):
+                    for ev in _extract_defines_events(inner[1:]):
+                        if ev not in binding[1]:
+                            binding[1].append(ev)
+
+        if tok == "function":
             depth += 1
+            fn_depth += 1
+            param_frame: dict[str, tuple[str, list[str] | None, int]] = {}
+            k_p = i + 1
+            while k_p < n and toks[k_p][0] != "(":
+                k_p += 1
+            k_p += 1
+            while k_p < n and toks[k_p][0] != ")":
+                pt = toks[k_p][0]
+                if pt[0].isalpha() or pt[0] == "_":
+                    param_frame[pt] = ("other", None, fn_depth)
+                k_p += 1
+            binding_stack.append(param_frame)
+            block_kind_stack.append("function")
             i += 1
             continue
-        if tok in ("for", "while"):
+        if tok in ("if", "repeat"):
+            depth += 1
+            binding_stack.append({})
+            block_kind_stack.append("other")
+            i += 1
+            continue
+        if tok in ("elseif", "else"):
+            if len(binding_stack) > 1:
+                binding_stack[-1].clear()
+            i += 1
+            continue
+        if tok == "for":
             depth += 1
             expect_do = True
+            frame: dict[str, tuple[str, list[str] | None, int]] = {}
+            # Parse `for k, v in pairs/ipairs(<tbl_or_literal>) do` (requires 2+ loop vars for value binding)
+            k = i + 1
+            lvars: list[str] = []
+            while k < n and toks[k][0] not in ("=", "in", "do"):
+                t = toks[k][0]
+                if t != "," and (t[0].isalpha() or t[0] == "_"):
+                    lvars.append(t)
+                k += 1
+            for lv in lvars:
+                frame[lv] = ("other", None, fn_depth)
+            if k < n and toks[k][0] == "in" and len(lvars) >= 2:
+                val_var = lvars[1]
+                if k + 2 < n and toks[k + 1][0] in ("pairs", "ipairs") and toks[k + 2][0] == "(":
+                    end_p = _matching_close(k + 2, "(", ")")
+                    iter_toks = toks[k + 3 : end_p - 1]
+                    iter_evs = _extract_defines_events(iter_toks)
+                    if not iter_evs and len(iter_toks) == 1:
+                        b_iter = _lookup_binding(iter_toks[0][0])
+                        if b_iter is not None and b_iter[0] == "table" and b_iter[1]:
+                            iter_evs = list(b_iter[1])
+                    if iter_evs:
+                        frame[val_var] = ("loop", iter_evs, fn_depth)
+            binding_stack.append(frame)
+            block_kind_stack.append("for")
+            i += 1
+            continue
+        if tok == "while":
+            depth += 1
+            expect_do = True
+            binding_stack.append({})
+            block_kind_stack.append("other")
             i += 1
             continue
         if tok == "do":
@@ -320,10 +481,18 @@ def _scan_event_registrations(
                 expect_do = False
             else:
                 depth += 1
+                binding_stack.append({})
+                block_kind_stack.append("other")
             i += 1
             continue
         if tok in ("end", "until"):
             depth = max(0, depth - 1)
+            if len(binding_stack) > 1:
+                binding_stack.pop()
+            if block_kind_stack:
+                popped_kind = block_kind_stack.pop()
+                if popped_kind == "function":
+                    fn_depth = max(0, fn_depth - 1)
             i += 1
             continue
 
@@ -354,23 +523,17 @@ def _scan_event_registrations(
                 is_nil = len(arg1) == 1 and arg1[0][0] == "nil"
                 if not is_nil:
                     if kind == "on_event":
-                        # Extract all defines.events.<name> from arg0 (handles single & { ... } list form)
-                        evs: list[str] = []
-                        j = 0
-                        while j + 4 < len(arg0):
-                            if (
-                                arg0[j][0] == "defines"
-                                and arg0[j + 1][0] == "."
-                                and arg0[j + 2][0] == "events"
-                                and arg0[j + 3][0] == "."
-                            ):
-                                evs.append(f"defines.events.{arg0[j + 4][0]}")
-                                j += 5
-                            else:
-                                j += 1
+                        # Extract defines.events.<name> directly or via loop/table alias
+                        evs = _extract_defines_events(arg0)
+                        from_loop_var = False
+                        if not evs and len(arg0) == 1:
+                            evs, from_loop_var = _resolve_event_var(arg0[0][0])
+                        is_unconditional_top = depth == 0 or (
+                            from_loop_var and bool(block_kind_stack) and all(bk == "for" for bk in block_kind_stack)
+                        )
                         for ev in evs:
                             all_events.setdefault(ev, []).append((rel, ln))
-                            if depth == 0 and not _allowed(directive_lines[ln - 1], "duplicate-on-event"):
+                            if is_unconditional_top and not _allowed(directive_lines[ln - 1], "duplicate-on-event"):
                                 top_events.setdefault(ev, []).append((rel, ln))
                     elif kind == "on_nth_tick":
                         # Match integer literal(s) in arg0
@@ -385,6 +548,44 @@ def _scan_event_registrations(
             i += 3
             continue
         i += 1
+
+
+def _split_rhs_first_tokens(toks: list[tuple[str, int]], eq_idx: int, limit: int) -> list[str]:
+    """Return the first token of each top-level comma-separated RHS expression after `=` (skipping anonymous functions)."""
+    n = len(toks)
+    rhs_firsts: list[str] = []
+    if eq_idx >= n or toks[eq_idx][0] != "=":
+        return rhs_firsts
+    k = eq_idx + 1
+    edepth = 0
+    need_first = True
+    while k < n and len(rhs_firsts) < limit:
+        rt = toks[k][0]
+        if need_first:
+            rhs_firsts.append(rt)
+            need_first = False
+            if rt == "function":
+                span = _extract_block_from_toks(toks, k)
+                if span:
+                    k = span[1] + 1
+                    continue
+                break
+        if rt == "function" and edepth == 0:
+            span = _extract_block_from_toks(toks, k)
+            if span:
+                k = span[1] + 1
+                continue
+            break
+        if rt in ("(", "{", "["):
+            edepth += 1
+        elif rt in (")", "}", "]"):
+            edepth = max(0, edepth - 1)
+        elif rt == "," and edepth == 0:
+            need_first = True
+        elif edepth == 0 and rt in (";", "local", "if", "for", "while", "repeat", "do", "return", "end", "elseif", "else", "until"):
+            break
+        k += 1
+    return rhs_firsts
 
 
 def _audit_mutable_module_locals(cleaned: str, directive_lines: list[str], rel: str, findings: list[Finding]) -> None:
@@ -435,17 +636,17 @@ def _audit_mutable_module_locals(cleaned: str, directive_lines: list[str], rel: 
                 else:
                     break
             if depth == 0:
-                # Ignore module/constant tables, require(...), function(...) and ALL_CAPS constants
-                rhs = toks[j + 1][0] if j + 1 < n and toks[j][0] == "=" else ""
-                if rhs == "{":
-                    for nm in names:
-                        if nm != returned_mod and not nm.isupper() and not _allowed(directive_lines[ln - 1], "mutable-module-local"):
-                            top_tables[nm] = ln
-                            top_locals[nm] = ln
-                elif rhs not in ("require", "function"):
-                    for nm in names:
-                        if nm != returned_mod and not nm.isupper() and not _allowed(directive_lines[ln - 1], "mutable-module-local"):
-                            top_locals[nm] = ln
+                # Split top-level RHS expressions so `local a, b = function() end, {}` classifies each variable individually.
+                rhs_firsts = _split_rhs_first_tokens(toks, j, len(names)) if j < n and toks[j][0] == "=" else []
+                for idx_nm, nm in enumerate(names):
+                    rhs = rhs_firsts[idx_nm] if idx_nm < len(rhs_firsts) else ""
+                    if nm == returned_mod or nm.isupper() or _allowed(directive_lines[ln - 1], "mutable-module-local"):
+                        continue
+                    if rhs == "{":
+                        top_tables[nm] = ln
+                        top_locals[nm] = ln
+                    elif rhs not in ("require", "function"):
+                        top_locals[nm] = ln
             elif block_shadowed:
                 block_shadowed[-1].update(names)
             i += 1
@@ -518,13 +719,67 @@ def _audit_mutable_module_locals(cleaned: str, directive_lines: list[str], rel: 
             i += 1
             continue
 
-        # Detect reassignment `name = ...` or table mutation `tbl[...] = ...` / `tbl.k = ...` / `table.insert(tbl, ...)` inside a function
+        # Detect reassignment `name = ...` / `a, b = ...` or table mutation `tbl[...] = ...` / `tbl.k = ...` / `table.insert(tbl, ...)` inside a function
         if fn_depth > 0:
             prev = toks[i - 1][0] if i > 0 else ""
             is_shadowed = any(tok in s for s in block_shadowed)
-            if tok in top_locals and not (brace_depth and prev in ("{", ",", ";")) and nxt == "=" and prev not in (".", ":") and not is_shadowed:
-                # Allow canonical storage alias binding (`data = storage.data` in on_init/on_load)
-                if nxt2 != "storage" and not _allowed(directive_lines[ln - 1], "mutable-module-local"):
+            eq_idx = -1
+            if tok in top_locals and not (brace_depth and prev in ("{", ",", ";")) and prev not in (".", ":") and not is_shadowed:
+                if nxt == "=":
+                    eq_idx = i + 1
+                elif not brace_depth and nxt == ",":
+                    k_lhs = i + 1
+                    while k_lhs < n and toks[k_lhs][0] == ",":
+                        k_lhs += 1
+                        if k_lhs >= n or not (toks[k_lhs][0][0].isalpha() or toks[k_lhs][0][0] == "_"):
+                            break
+                        k_lhs += 1
+                        while k_lhs < n and toks[k_lhs][0] in (".", "["):
+                            if toks[k_lhs][0] == ".":
+                                k_lhs += 2
+                            else:
+                                b_lvl = 1
+                                k_lhs += 1
+                                while k_lhs < n and b_lvl > 0:
+                                    if toks[k_lhs][0] == "[":
+                                        b_lvl += 1
+                                    elif toks[k_lhs][0] == "]":
+                                        b_lvl -= 1
+                                    k_lhs += 1
+                    if k_lhs < n and toks[k_lhs][0] == "=":
+                        eq_idx = k_lhs
+            if eq_idx >= 0:
+                # Determine this variable's 0-based slot in a multi-assignment LHS and pair with its matching RHS expression.
+                lhs_pos = 0
+                if prev == ",":
+                    k_back = i - 1
+                    while k_back >= 0 and toks[k_back][0] == ",":
+                        lhs_pos += 1
+                        k_back -= 1
+                        # Walk backward over a single LHS item: `ident`, `a.b`, `a[idx]` (never across two adjacent idents)
+                        while k_back >= 0:
+                            bt = toks[k_back][0]
+                            if bt == "]":
+                                b_lvl = 1
+                                k_back -= 1
+                                while k_back >= 0 and b_lvl > 0:
+                                    if toks[k_back][0] == "]":
+                                        b_lvl += 1
+                                    elif toks[k_back][0] == "[":
+                                        b_lvl -= 1
+                                    k_back -= 1
+                                continue
+                            if bt[0].isalpha() or bt[0] == "_":
+                                k_back -= 1
+                                if k_back >= 0 and toks[k_back][0] == ".":
+                                    k_back -= 1
+                                    continue
+                                break
+                            break
+                rhs_firsts = _split_rhs_first_tokens(toks, eq_idx, lhs_pos + 1)
+                paired_rhs = rhs_firsts[lhs_pos] if lhs_pos < len(rhs_firsts) else ""
+                # Allow canonical storage alias binding (`data = storage.data` / `a, b = storage.a, storage.b`)
+                if paired_rhs != "storage" and not _allowed(directive_lines[ln - 1], "mutable-module-local"):
                     reassigned.setdefault(tok, (top_locals[tok], ln))
             elif tok in top_tables and prev not in (".", ":", "{", ",") and not is_shadowed:
                 # Direct index/field write: tbl[expr] = ... or tbl.field = ...
@@ -572,7 +827,7 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
         source = Path(path)
         if not source.resolve().is_relative_to(Path(mod_dir).resolve()) or not source.is_file():
             raise OSError(f"expected a regular file inside the mod: {path}")
-        return source.read_text(encoding="utf-8", errors="replace")
+        return source.read_text(encoding="utf-8-sig", errors="replace")
 
     # 1. Stray files in mod directory
     for dirpath, dirnames, filenames in os.walk(mod_dir):
@@ -753,10 +1008,25 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
 
 _ENTITY_GRAPHICS_KEYS = (
     "graphics_set",
+    "graphics_set_flipped",
+    "wet_mining_graphics_set",
+    "platform_graphics_set",
+    "ground_picture_set",
+    "elevated_picture_set",
     "animation",
     "animations",
+    "base_animation",
+    "idle_animation",
+    "continuous_animation",
+    "power_on_animation",
+    "fluid_animation",
+    "light_animation",
+    "top_animations",
     "picture",
     "pictures",
+    "lower_pictures",
+    "active_picture",
+    "working_light_picture",
     "structure",
     "belt_animation_set",
     "on_animation",
@@ -766,13 +1036,21 @@ _ENTITY_GRAPHICS_KEYS = (
     "base",
     "base_picture",
     "picture_on",
+    "picture_off",
     "picture_safe",
+    "picture_set",
+    "picture_set_enemy",
     "variations",
+    "growth_variations",
     "hand_base_picture",
     "platform_picture",
     "horizontal_animation",
     "vertical_animation",
     "connection_sprites",
+    "fence_pictures",
+    "cannon_base_pictures",
+    "base_day_sprite",
+    "rocket_sprite",
     "orientations",
     "run_animation",
     "folded_animation",
@@ -2410,8 +2688,9 @@ def parse_live_probe_log(rc: int, log_text: str, mod_name: str) -> list[Finding]
         findings.insert(0, Finding("INFO", "live-player-gui", mod_name, f"{label} ({summary_text})"))
 
     if not saw_summary or (rc == 0 and not passed_line) or (rc != 0 and not has_reported_error):
+        first_err = test_runner._first_error(log_text)
         err_lines = [ln for ln in log_only.splitlines() if "Error" in ln or "LAB-AUDIT" in ln][-15:]
-        detail = "\n".join(err_lines) if err_lines else log_only[-1200:]
+        detail = first_err or ("\n".join(err_lines) if err_lines else log_text[-1200:])
         findings.append(
             Finding(
                 "ERROR",
@@ -2528,8 +2807,8 @@ def audit_live(
                 findings.append(Finding("ERROR", "live-timeout", mod_name, f"--create timed out after {timeout}s"))
                 return findings
             if rc_create != 0 or not os.path.exists(save_zip):
-                tail = test_runner._logfile_part(log_create)[-1500:]
-                findings.append(Finding("ERROR", "live-create", mod_name, f"--create failed (rc={rc_create}):\n{tail}"))
+                detail = test_runner._first_error(log_create) or log_create[-1500:]
+                findings.append(Finding("ERROR", "live-create", mod_name, f"--create failed (rc={rc_create}):\n{detail}"))
                 return findings
 
             # Step 2: --benchmark --benchmark-consistency (tests on_load + C++ consistency + baseline ms/tick)
@@ -2541,8 +2820,8 @@ def audit_live(
                 findings.append(Finding("ERROR", "live-timeout", mod_name, f"--benchmark-consistency timed out after {timeout}s"))
                 return findings
             if rc_bench != 0:
-                tail = test_runner._logfile_part(log_bench)[-1500:]
-                findings.append(Finding("ERROR", "live-consistency", mod_name, f"--benchmark-consistency failed (rc={rc_bench}):\n{tail}"))
+                detail = test_runner._first_error(log_bench) or log_bench[-1500:]
+                findings.append(Finding("ERROR", "live-consistency", mod_name, f"--benchmark-consistency failed (rc={rc_bench}):\n{detail}"))
                 return findings
             m_avg = re.search(r"avg:\s*([0-9.]+)\s*ms", log_bench)
             avg_txt = f" (avg {m_avg.group(1)} ms/tick)" if m_avg else ""
@@ -2773,7 +3052,7 @@ def package_mod(
         return findings, None
 
     try:
-        info = json.loads(info_resolved.read_text(encoding="utf-8"))
+        info = json.loads(info_resolved.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         findings.append(Finding("ERROR", "package-info", "info.json", f"invalid info.json: {exc}"))
         return findings, None
@@ -2809,7 +3088,7 @@ def package_mod(
         if cl_resolved is None or not cl_resolved.is_file() or not cl_resolved.is_relative_to(mod_real):
             findings.append(Finding("ERROR", "package-symlink", "changelog.txt", "changelog.txt escapes mod directory or is broken"))
         else:
-            findings.extend(audit_changelog_text(cl_resolved.read_text(encoding="utf-8", errors="replace"), "changelog.txt"))
+            findings.extend(audit_changelog_text(cl_resolved.read_text(encoding="utf-8-sig", errors="replace"), "changelog.txt"))
     else:
         findings.append(Finding("WARN", "package-changelog", str(name or mod_dir), "changelog.txt not found (recommended for Mod Portal)"))
 
