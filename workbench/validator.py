@@ -51,9 +51,10 @@ class Issue:
         return f"{self.severity} [{self.rule}] {loc}: {self.message}"
 
 
-def strip_lua(src: str, keep_strings: bool = False) -> str:
+def strip_lua(src: str, keep_strings: bool = False, *, keep_line_comments: bool = False) -> str:
     """Blank out comments and string literals (newlines kept) so code rules don't fire inside them.
 
+    keep_line_comments preserves short comments for inline audit directives.
     keep_strings=True blanks comments only, for rules that match on string contents (the test hook)."""
     out, i, n = [], 0, len(src)
 
@@ -83,7 +84,7 @@ def strip_lua(src: str, keep_strings: bool = False) -> str:
                 continue
             j = src.find("\n", i)
             j = n if j < 0 else j
-            out.append(" " * (j - i))
+            out.append(src[i:j] if keep_line_comments else " " * (j - i))
             i = j
             continue
         if c == "[" and long_open(i) is not None:

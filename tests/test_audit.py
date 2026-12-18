@@ -217,3 +217,75 @@ def test_suppression_is_specific(tmp_path):
             "control.lua": code + " -- lab:allow-unsafe-on-load" + suffix,
         })
         assert bool(audit.audit_static(mod)) == bool(suffix)
+
+
+def test_string_is_not_a_suppression(tmp_path):
+    mod = _mk_mod(tmp_path, {
+        "control.lua": 'script.on_load(function() storage.x = "-- lab:allow-all " end)',
+    })
+    assert _rules(audit.audit_static(mod)) == {"unsafe-on-load"}
+
+
+def test_on_load_multiline_for_and_named_handler(tmp_path):
+    root = _mk_mod(
+        tmp_path,
+        {
+            "control.lua": (
+                "local function my_loader()\n"
+                "  for k, v in pairs(\n"
+                "    storage.items or {}) do\n"
+                "    local _ = k\n"
+                "  end\n"
+                "  storage.bad = true\n"
+                "end\n"
+                "script.on_load(my_loader)\n"
+                "script.on_load(function()\n"
+                "  for k, v in pairs(\n"
+                "    storage.items or {}) do\n"
+                "    local _ = v\n"
+                "  end\n"
+                "  local _ = game.tick\n"
+                "end)\n"
+            )
+        },
+    )
+    findings = audit.audit_static(root)
+    unsafe = [f for f in findings if f.rule == "unsafe-on-load"]
+    assert len(unsafe) == 2
+
+
+def test_only_examine_handler_body(tmp_path):
+    mod = _mk_mod(tmp_path, {
+        "control.lua": 'script.on_load(function() end) local tick = game.tick\n'
+                       'script.on_load(function() storage["key"] = 1 end)',
+    })
+    assert [f.subject for f in audit.audit_static(mod)] == ["control.lua:2"]
+
+
+def test_deferred_handlers_and_expressions(tmp_path):
+    mod = _mk_mod(tmp_path, {
+        ".git": "gitdir: elsewhere",
+        "control.lua": """
+script.on_load(function()
+  local mode = storage.game.mode
+  cfg.storage.ready = true
+  script.on_event(defines.events.on_tick, function() storage.tick = game.tick end)
+end)
+script.on_nth_tick(60 * 60, tick)
+script.on_nth_tick(60, other)
+script.on_init(init) -- lab:allow-missing-config-changed
+script.on_event(defines.events.on_built_entity, build) -- lab:allow-incomplete-build-events
+""",
+    })
+    assert audit.audit_static(mod) == []
+
+
+def test_reset_table_and_ignore_record_field(tmp_path):
+    mod = _mk_mod(tmp_path, {"control.lua": """
+local count = 0
+local cache = {}
+local function reset()
+  cache = { a = 1; count = 2 }
+end
+"""})
+    assert [f.subject for f in audit.audit_static(mod)] == ["control.lua:5"]

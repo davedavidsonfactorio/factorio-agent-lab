@@ -6,7 +6,7 @@ from pathlib import Path
 
 import validator
 
-_STRAY_NAMES = {".DS_Store", "Thumbs.db", ".git", "__pycache__"}
+_STRAY_NAMES = {".DS_Store", "Thumbs.db", "__pycache__"}
 _STRAY_SUFFIXES = (".swp", ".swo", ".bak", "~", ".orig", ".pyc")
 
 
@@ -32,7 +32,7 @@ def _allowed(raw_line: str, rule: str) -> bool:
 # ---------------------------------------------------------------------------
 
 _CHANGELOG_SEP = "-" * 99
-_SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+_SEMVER_RE = re.compile(r"^([0-9]{1,5})\.([0-9]{1,5})\.([0-9]{1,5})$")
 
 
 def audit_changelog_text(text: str, subject: str = "changelog.txt") -> list[Finding]:
@@ -101,6 +101,8 @@ def audit_changelog_text(text: str, subject: str = "changelog.txt") -> list[Find
             continue
 
         if line.startswith("Date: "):
+            if in_category:
+                findings.append(Finding("ERROR", "changelog-format", f"{subject}:{ln}", "Date: must precede categories"))
             if has_date:
                 findings.append(Finding("ERROR", "changelog-format", f"{subject}:{ln}", "duplicate Date: line in version section"))
             has_date = True
@@ -149,7 +151,7 @@ def _lua_token_stream(cleaned: str) -> list[tuple[str, int]]:
                 j += 1
             toks.append((cleaned[i:j], line))
             i = j
-        elif ch in "(){}[],;=.":
+        elif ch in "(){}[],;=.:+-*/%^":
             if ch == "=" and i + 1 < n and cleaned[i + 1] == "=":
                 toks.append(("==", line))
                 i += 2
@@ -190,7 +192,7 @@ def _extract_block_from_toks(toks: list[tuple[str, int]], start_idx: int) -> tup
         elif toks[k][0] == ")":
             pdepth -= 1
         k += 1
-    body_start_line = toks[k][1] if k < n else toks[start_idx][1]
+    body_start = k
     depth = 1
     expect_do = False
     while k < n:
@@ -208,15 +210,14 @@ def _extract_block_from_toks(toks: list[tuple[str, int]], start_idx: int) -> tup
         elif tk in ("end", "until"):
             depth -= 1
             if depth == 0:
-                return (body_start_line, ln)
+                return body_start, k
         k += 1
     return None
 
 
-def _extract_on_load_bodies(cleaned: str, raw_lines: list[str]) -> list[tuple[int, str]]:
+def _extract_on_load_bodies(cleaned: str, directive_lines: list[str]) -> list[tuple[int, str]]:
     """Return (line_no, body_text) for inline and same-file named script.on_load(...) handlers."""
     toks = _lua_token_stream(cleaned)
-    cleaned_lines = cleaned.splitlines()
     n = len(toks)
 
     named_fns: dict[str, tuple[int, int]] = {}
@@ -231,16 +232,24 @@ def _extract_on_load_bodies(cleaned: str, raw_lines: list[str]) -> list[tuple[in
     while i + 4 < n:
         if toks[i][0] == "script" and toks[i + 1][0] == "." and toks[i + 2][0] == "on_load" and toks[i + 3][0] == "(":
             call_line = toks[i][1]
-            if not _allowed(raw_lines[call_line - 1], "unsafe-on-load"):
+            if not _allowed(directive_lines[call_line - 1], "unsafe-on-load"):
                 arg_tok = toks[i + 4][0]
-                if arg_tok == "function":
-                    span = _extract_block_from_toks(toks, i + 4)
-                    if span:
-                        s_ln, e_ln = span
-                        results.append((call_line, "\n".join(cleaned_lines[s_ln - 1 : e_ln])))
-                elif arg_tok in named_fns:
-                    s_ln, e_ln = named_fns[arg_tok]
-                    results.append((call_line, "\n".join(cleaned_lines[s_ln - 1 : e_ln])))
+                span = _extract_block_from_toks(toks, i + 4) if arg_tok == "function" else named_fns.get(arg_tok)
+                if span:
+                    start, stop = span
+                    body = []
+                    while start < stop:
+                        token = toks[start][0]
+                        if token == "function":
+                            nested = _extract_block_from_toks(toks, start)
+                            if nested:
+                                start = nested[1] + 1
+                                continue
+                        if token in {"game", "rendering", "storage"} and body and body[-1] in {".", ":"}:
+                            token = "_field"
+                        body.append(token)
+                        start += 1
+                    results.append((call_line, " ".join(body)))
             i += 4
             continue
         i += 1
@@ -249,7 +258,7 @@ def _extract_on_load_bodies(cleaned: str, raw_lines: list[str]) -> list[tuple[in
 
 def _scan_event_registrations(
     cleaned: str,
-    raw_lines: list[str],
+    directive_lines: list[str],
     rel: str,
     top_events: dict[str, list[tuple[str, int]]],
     all_events: dict[str, list[tuple[str, int]]],
@@ -337,20 +346,24 @@ def _scan_event_registrations(
                                 j += 1
                         for ev in evs:
                             all_events.setdefault(ev, []).append((rel, ln))
-                            if depth == 0 and not _allowed(raw_lines[ln - 1], "duplicate-on-event"):
+                            if depth == 0 and not _allowed(directive_lines[ln - 1], "duplicate-on-event"):
                                 top_events.setdefault(ev, []).append((rel, ln))
                     elif kind == "on_nth_tick":
                         # Match integer literal(s) in arg0
+                        expr = " ".join(t for t, _ in arg0)
+                        if not re.fullmatch(r"\d+|\{ \d+(?: [,;] \d+)*(?: [,;])? \}", expr):
+                            i += 3
+                            continue
                         ticks_found = [t for t, _ in arg0 if t.isdigit()]
                         for tk in ticks_found:
-                            if depth == 0 and not _allowed(raw_lines[ln - 1], "duplicate-on-event"):
+                            if depth == 0 and not _allowed(directive_lines[ln - 1], "duplicate-on-event"):
                                 top_nth.setdefault(tk, []).append((rel, ln))
             i += 3
             continue
         i += 1
 
 
-def _audit_mutable_module_locals(cleaned: str, raw_lines: list[str], rel: str, findings: list[Finding]) -> None:
+def _audit_mutable_module_locals(cleaned: str, directive_lines: list[str], rel: str, findings: list[Finding]) -> None:
     """Flag top-level 'local x = <scalar/nil>' reassigned inside a function (desync risk outside storage)."""
     toks = _lua_token_stream(cleaned)
     # Track block depth: 0 = module top-level, >0 = inside function/control block
@@ -366,7 +379,8 @@ def _audit_mutable_module_locals(cleaned: str, raw_lines: list[str], rel: str, f
     top_tables: dict[str, int] = {}
     # Locals shadowed inside the current function scope (cleared when leaving function)
     fn_shadowed: list[set[str]] = []
-    reassigned: dict[str, int] = {}
+    brace_depth = 0
+    reassigned: dict[str, tuple[int, int]] = {}
 
     i, n = 0, len(toks)
     expect_do_after_loop = False
@@ -375,6 +389,11 @@ def _audit_mutable_module_locals(cleaned: str, raw_lines: list[str], rel: str, f
         nxt = toks[i + 1][0] if i + 1 < n else ""
         nxt2 = toks[i + 2][0] if i + 2 < n else ""
         nxt3 = toks[i + 3][0] if i + 3 < n else ""
+
+        if tok == "{":
+            brace_depth += 1
+        elif tok == "}":
+            brace_depth = max(0, brace_depth - 1)
 
         if tok == "local":
             if nxt == "function":
@@ -396,11 +415,12 @@ def _audit_mutable_module_locals(cleaned: str, raw_lines: list[str], rel: str, f
                 rhs = toks[j + 1][0] if j + 1 < n and toks[j][0] == "=" else ""
                 if rhs == "{":
                     for nm in names:
-                        if nm != returned_mod and not nm.isupper() and not _allowed(raw_lines[ln - 1], "mutable-module-local"):
+                        if nm != returned_mod and not nm.isupper() and not _allowed(directive_lines[ln - 1], "mutable-module-local"):
                             top_tables[nm] = ln
+                            top_locals[nm] = ln
                 elif rhs not in ("require", "function"):
                     for nm in names:
-                        if nm != returned_mod and not nm.isupper() and not _allowed(raw_lines[ln - 1], "mutable-module-local"):
+                        if nm != returned_mod and not nm.isupper() and not _allowed(directive_lines[ln - 1], "mutable-module-local"):
                             top_locals[nm] = ln
             elif fn_depth > 0 and fn_shadowed:
                 fn_shadowed[-1].update(names)
@@ -469,9 +489,9 @@ def _audit_mutable_module_locals(cleaned: str, raw_lines: list[str], rel: str, f
         if fn_depth > 0:
             prev = toks[i - 1][0] if i > 0 else ""
             is_shadowed = any(tok in s for s in fn_shadowed)
-            if tok in top_locals and nxt == "=" and prev not in (".", ":", "{", ",") and not is_shadowed:
+            if tok in top_locals and not (brace_depth and prev == ";") and nxt == "=" and prev not in (".", ":", "{", ",") and not is_shadowed:
                 # Allow canonical storage alias binding (`data = storage.data` in on_init/on_load)
-                if nxt2 != "storage" and not _allowed(raw_lines[ln - 1], "mutable-module-local"):
+                if nxt2 != "storage" and not _allowed(directive_lines[ln - 1], "mutable-module-local"):
                     reassigned.setdefault(tok, (top_locals[tok], ln))
             elif tok in top_tables and prev not in (".", ":", "{", ",") and not is_shadowed:
                 # Direct index/field write: tbl[expr] = ... or tbl.field = ...
@@ -484,18 +504,16 @@ def _audit_mutable_module_locals(cleaned: str, raw_lines: list[str], rel: str, f
                         elif toks[k][0] == "]":
                             bdepth -= 1
                         k += 1
-                    if k < n and toks[k][0] == "=" and not _allowed(raw_lines[ln - 1], "mutable-module-local"):
+                    if k < n and toks[k][0] == "=" and not _allowed(directive_lines[ln - 1], "mutable-module-local"):
                         reassigned.setdefault(tok, (top_tables[tok], ln))
-                elif nxt == "." and nxt3 == "=" and not _allowed(raw_lines[ln - 1], "mutable-module-local"):
+                elif nxt == "." and nxt3 == "=" and not _allowed(directive_lines[ln - 1], "mutable-module-local"):
                     reassigned.setdefault(tok, (top_tables[tok], ln))
             elif tok == "table" and nxt == "." and nxt2 in ("insert", "remove") and nxt3 == "(":
                 arg_tok = toks[i + 4][0] if i + 4 < n else ""
                 if arg_tok in top_tables and not any(arg_tok in s for s in fn_shadowed):
-                    if not _allowed(raw_lines[ln - 1], "mutable-module-local"):
+                    if not _allowed(directive_lines[ln - 1], "mutable-module-local"):
                         reassigned.setdefault(arg_tok, (top_tables[arg_tok], ln))
 
-        # Avoid unused warning on nxt2/nxt3
-        _ = (nxt2, nxt3)
         i += 1
 
     for nm, (decl_ln, assign_ln) in sorted(reassigned.items(), key=lambda kv: kv[1][1]):
@@ -514,8 +532,14 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
     """Static best-practices audit of control-stage Lua, changelog.txt, and mod directory hygiene."""
     findings: list[Finding] = []
     if not os.path.isdir(mod_dir):
-        findings.append(Finding("ERROR", "mod-dir", mod_dir, "mod directory does not exist"))
+        findings.append(Finding("ERROR", "mod-dir", str(mod_dir), "mod directory does not exist"))
         return findings
+
+    def read_source(path):
+        source = Path(path)
+        if not source.resolve().is_relative_to(Path(mod_dir).resolve()) or not source.is_file():
+            raise OSError(f"expected a regular file inside the mod: {path}")
+        return source.read_text(encoding="utf-8", errors="replace")
 
     # 1. Stray files in mod directory
     for dirpath, dirnames, filenames in os.walk(mod_dir):
@@ -536,7 +560,7 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
     cl_path = os.path.join(mod_dir, "changelog.txt")
     if os.path.exists(cl_path):
         rel = os.path.relpath(cl_path, mod_dir).replace(os.sep, "/")
-        findings.extend(audit_changelog_text(Path(cl_path).read_text(encoding="utf-8", errors="replace"), rel))
+        findings.extend(audit_changelog_text(read_source(cl_path), rel))
 
     # 3. Runtime Lua checks across control.lua and scripts/**/*.lua
     runtime_files: list[str] = []
@@ -554,24 +578,30 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
     event_regs: dict[str, list[tuple[str, int]]] = {}
     all_event_regs: dict[str, list[tuple[str, int]]] = {}
     nth_regs: dict[str, list[tuple[str, int]]] = {}
-    has_on_init = False
+    init_site = None
+    suppressed_build_sites = set()
     has_on_config_changed = False
 
     for path in runtime_files:
         rel = os.path.relpath(path, mod_dir).replace(os.sep, "/")
-        raw = Path(path).read_text(encoding="utf-8", errors="replace")
-        raw_lines = raw.splitlines()
+        raw = read_source(path)
+        directive_lines = validator.strip_lua(raw, keep_line_comments=True).split("\n")
         cleaned = validator.strip_lua(raw)
 
-        if re.search(r"\bscript\.on_init\s*\(", cleaned):
-            has_on_init = True
+        for match in re.finditer(r"\bscript\.on_init\s*\(", cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            if not _allowed(directive_lines[line - 1], "missing-config-changed"):
+                init_site = f"{rel}:{line}"
+        for line, text in enumerate(directive_lines, 1):
+            if _allowed(text, "incomplete-build-events"):
+                suppressed_build_sites.add((rel, line))
         if re.search(r"\bscript\.on_configuration_changed\s*\(", cleaned):
             has_on_config_changed = True
 
-        _scan_event_registrations(cleaned, raw_lines, rel, event_regs, all_event_regs, nth_regs)
+        _scan_event_registrations(cleaned, directive_lines, rel, event_regs, all_event_regs, nth_regs)
 
         # on_load safety
-        for start_ln, body in _extract_on_load_bodies(cleaned, raw_lines):
+        for start_ln, body in _extract_on_load_bodies(cleaned, directive_lines):
             if re.search(r"\bgame\s*[\.\[]", body):
                 findings.append(
                     Finding(
@@ -590,7 +620,7 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
                         "script.on_load() references 'rendering' (forbidden during on_load)",
                     )
                 )
-            if re.search(r"\bstorage\s*(?:\.[A-Za-z0-9_]+|\[[^\]]+\])+\s*=(?!=)", body):
+            if re.search(r"\bstorage(?:\s*\.\s*\w+|\s*\[[^\]]*\])+\s*=(?!=)", body):
                 findings.append(
                     Finding(
                         "ERROR",
@@ -601,7 +631,7 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
                 )
 
         # Mutable module-level locals
-        _audit_mutable_module_locals(cleaned, raw_lines, rel, findings)
+        _audit_mutable_module_locals(cleaned, directive_lines, rel, findings)
 
     # Report duplicate event registrations (silently overwrite each other in Factorio!)
     for ev, locs in sorted(event_regs.items()):
@@ -636,10 +666,11 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
         "defines.events.on_entity_cloned",
     }
     present_built = built_events & set(all_event_regs)
-    if present_built:
+    sites = sorted({site for ev in present_built for site in all_event_regs[ev]} - suppressed_build_sites)
+    if sites:
         missing_built = sorted(e.split(".")[-1] for e in (built_events - present_built))
         if missing_built:
-            first_rel, first_ln = all_event_regs[min(present_built)][0]
+            first_rel, first_ln = sites[0]
             findings.append(
                 Finding(
                     "WARN",
@@ -650,12 +681,12 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
                 )
             )
 
-    if has_on_init and not has_on_config_changed:
+    if init_site and not has_on_config_changed:
         findings.append(
             Finding(
                 "WARN",
                 "missing-config-changed",
-                os.path.relpath(ctrl, mod_dir).replace(os.sep, "/"),
+                init_site,
                 "script.on_init() is registered without script.on_configuration_changed()",
                 "existing saves won't migrate storage/tunables across mod updates",
             )
