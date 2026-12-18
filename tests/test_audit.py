@@ -1501,6 +1501,38 @@ def test_package_mod_clean_zip_exclusions_and_validation(tmp_path, capsys):
     (mod_dir / "loop_a.lua").unlink()
     (mod_dir / "loop_b.lua").unlink()
 
+    # Output directory equal to mod_dir is rejected cleanly (never embeds prior release zips)
+    same_findings, same_zip = audit.package_mod(mod_dir, out_dir=mod_dir)
+    assert same_zip is None
+    assert any(f.severity == "ERROR" and f.rule == "package-out" for f in same_findings)
+
+    # Internal file symlink pointing at an excluded hidden file (.env) is rejected
+    (mod_dir / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (mod_dir / "config.txt").symlink_to(mod_dir / ".env")
+    env_findings, env_zip = audit.package_mod(mod_dir, out_dir=tmp_path / "env_dist")
+    assert env_zip is None
+    assert any(f.severity == "ERROR" and f.rule == "package-symlink" and f.subject == "config.txt" for f in env_findings)
+    (mod_dir / "config.txt").unlink()
+    (mod_dir / ".env").unlink()
+
+    # Missing Pillow path emits WARN so --strict refuses unverified thumbnail PNG
+    import builtins
+    real_import = builtins.__import__
+
+    def _no_pil(name, *a, **kw):
+        if name == "PIL" or name.startswith("PIL."):
+            raise ImportError("no PIL")
+        return real_import(name, *a, **kw)
+
+    orig_import = builtins.__import__
+    try:
+        builtins.__import__ = _no_pil
+        np_findings, np_zip = audit.package_mod(mod_dir, out_dir=tmp_path / "nopil_dist", strict=True)
+    finally:
+        builtins.__import__ = orig_import
+    assert np_zip is None
+    assert any(f.severity == "WARN" and f.rule == "package-thumbnail" and "Pillow" in f.message for f in np_findings)
+
     # Escaping symlink inside mod fails packaging loudly without writing a zip
     outside = tmp_path / "secret.txt"
     outside.write_text("outside", encoding="utf-8")

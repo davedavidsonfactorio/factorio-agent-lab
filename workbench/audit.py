@@ -2644,8 +2644,8 @@ def audit_all(
 _PACKAGE_EXCLUDE_DIRS = frozenset({"lab-tests", "lab-preview", "art", ".git", "__pycache__"})
 
 
-def _check_thumbnail_png(path: Path) -> tuple[tuple[int, int] | None, str | None]:
-    """Return ((width, height), error_message) for a thumbnail PNG, verifying full image integrity when Pillow is installed."""
+def _check_thumbnail_png(path: Path) -> tuple[tuple[int, int] | None, str | None, str | None]:
+    """Return ((width, height), error_message, warning_message) for a thumbnail PNG."""
     try:
         from PIL import Image
     except ImportError:
@@ -2653,23 +2653,38 @@ def _check_thumbnail_png(path: Path) -> tuple[tuple[int, int] | None, str | None
             with open(path, "rb") as f:
                 hdr = f.read(24)
             if len(hdr) == 24 and hdr[:8] == b"\x89PNG\r\n\x1a\n" and hdr[12:16] == b"IHDR":
-                return struct.unpack(">II", hdr[16:24]), None
-            return None, "thumbnail.png is not a valid PNG"
+                return (
+                    struct.unpack(">II", hdr[16:24]),
+                    None,
+                    "Pillow not installed: thumbnail.png integrity could not be fully verified (install Pillow)",
+                )
+            return None, "thumbnail.png is not a valid PNG", None
         except OSError as exc:
-            return None, f"unreadable thumbnail.png: {exc}"
+            return None, f"unreadable thumbnail.png: {exc}", None
 
     try:
         with Image.open(path) as im:
             if im.format != "PNG":
-                return None, f"thumbnail.png must be PNG, got {im.format}"
+                return None, f"thumbnail.png must be PNG, got {im.format}", None
             size = (im.width, im.height)
             im.verify()
         # Re-open and decode pixel data so truncated IDAT streams fail loudly
         with Image.open(path) as im2:
             im2.load()
-        return size, None
+        return size, None, None
     except Exception as exc:  # noqa: BLE001 - corrupt/truncated PNG
-        return None, f"corrupt or truncated thumbnail.png: {exc}"
+        return None, f"corrupt or truncated thumbnail.png: {exc}", None
+
+
+def _is_excluded_package_rel(rel: Path) -> bool:
+    parts = rel.parts
+    if not parts:
+        return True
+    for d in parts[:-1]:
+        if d.startswith(".") or d in _STRAY_NAMES or d in _PACKAGE_EXCLUDE_DIRS:
+            return True
+    fn = parts[-1]
+    return fn.startswith(".") or fn in _STRAY_NAMES or fn.endswith(_STRAY_SUFFIXES)
 
 
 def _safe_resolve(path: Path) -> Path | None:
@@ -2677,16 +2692,6 @@ def _safe_resolve(path: Path) -> Path | None:
         return path.resolve(strict=True)
     except (OSError, RuntimeError):
         return None
-
-
-def _is_within(child: Path, parent: Path) -> bool:
-    resolved = _safe_resolve(child)
-    if resolved is None:
-        return False
-    try:
-        return resolved.is_relative_to(parent)
-    except ValueError:
-        return False
 
 
 def package_mod(
@@ -2704,6 +2709,22 @@ def package_mod(
     mod_real = _safe_resolve(mod_root)
     if mod_real is None:
         findings.append(Finding("ERROR", "package-info", str(mod_dir), "could not resolve mod directory"))
+        return findings, None
+
+    try:
+        out_root = Path(out_dir).resolve() if out_dir is not None else (mod_real.parent / "dist")
+    except (OSError, RuntimeError) as exc:
+        findings.append(Finding("ERROR", "package-out", str(out_dir), f"invalid output directory: {exc}"))
+        return findings, None
+    if out_root == mod_real:
+        findings.append(
+            Finding(
+                "ERROR",
+                "package-out",
+                str(out_root),
+                "output directory must not be the mod root itself (use a separate --out directory such as dist)",
+            )
+        )
         return findings, None
 
     info_path = mod_root / "info.json"
@@ -2761,16 +2782,18 @@ def package_mod(
         if thumb_resolved is None or not thumb_resolved.is_file() or not thumb_resolved.is_relative_to(mod_real):
             findings.append(Finding("ERROR", "package-symlink", "thumbnail.png", "thumbnail.png escapes mod directory or is broken"))
         else:
-            sz, err_msg = _check_thumbnail_png(thumb_resolved)
+            sz, err_msg, warn_msg = _check_thumbnail_png(thumb_resolved)
             if err_msg:
                 findings.append(Finding("ERROR", "package-thumbnail", "thumbnail.png", err_msg))
-            elif sz != (144, 144):
-                findings.append(Finding("WARN", "package-thumbnail", "thumbnail.png", f"size is {sz}, Mod Portal recommends 144x144"))
+            else:
+                if warn_msg:
+                    findings.append(Finding("WARN", "package-thumbnail", "thumbnail.png", warn_msg))
+                if sz != (144, 144):
+                    findings.append(Finding("WARN", "package-thumbnail", "thumbnail.png", f"size is {sz}, Mod Portal recommends 144x144"))
 
-    out_root = Path(out_dir).resolve() if out_dir is not None else (mod_real.parent / "dist")
     pkg_stem = f"{name}_{ver}" if (isinstance(name, str) and name and ver) else "mod"
     final_zip = out_root / f"{pkg_stem}.zip"
-    prune_out_dir = out_root != mod_real and out_root.is_relative_to(mod_real)
+    prune_out_dir = out_root.is_relative_to(mod_real)
 
     def _on_walk_error(exc: OSError) -> None:
         subject = exc.filename or str(mod_real)
@@ -2812,11 +2835,20 @@ def package_mod(
                         Finding("ERROR", "package-symlink", rel, "symlink escapes mod folder, loops, or does not target a regular file")
                     )
                     continue
-                if resolved == final_zip:
+                target_rel = resolved.relative_to(mod_real)
+                if _is_excluded_package_rel(target_rel) or (prune_out_dir and resolved.is_relative_to(out_root)):
+                    findings.append(
+                        Finding(
+                            "ERROR",
+                            "package-symlink",
+                            rel,
+                            f"symlink targets excluded path '{target_rel.as_posix()}'",
+                        )
+                    )
                     continue
                 pack_files.append((resolved, f"{pkg_stem}/{rel}"))
                 continue
-            if full == final_zip or not full.is_file():
+            if not full.is_file():
                 continue
             pack_files.append((full, f"{pkg_stem}/{rel}"))
 
