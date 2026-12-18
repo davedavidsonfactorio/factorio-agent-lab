@@ -708,16 +708,17 @@ def lint_locale_against_dump(
     baseline_dump: dict | None = None,
     lang: str = "en",
     extra_mod_dirs: list[str] | None = None,
+    owned: dict[str, set[str]] | None = None,
 ) -> list[Issue]:
     """Verify owned non-hidden tiles, fluids, items, recipes, technologies and entities have locale keys
     under `locale/<lang>/*.cfg`.
 
-    Selects prototypes matching `prefix` when given, otherwise those present in `dump` but absent from
-    `baseline_dump`."""
+    Selects prototypes from `owned` when given, else those matching `prefix`, otherwise those present in
+    `dump` but absent from `baseline_dump`."""
     if prefix is not None and not prefix:
         raise ValueError("prefix must be a non-empty string")
-    if prefix is None and baseline_dump is None:
-        raise ValueError("lint_locale_against_dump requires either prefix or baseline_dump")
+    if owned is None and prefix is None and baseline_dump is None:
+        raise ValueError("lint_locale_against_dump requires owned, prefix, or baseline_dump")
     sections = parse_locale_dir(mod_dir, lang=lang)
     for extra in extra_mod_dirs or ():
         for sec, keys in parse_locale_dir(extra, lang=lang).items():
@@ -727,6 +728,8 @@ def lint_locale_against_dump(
     loc_label = f"locale/{lang}/*.cfg"
 
     def is_owned(proto_cat: str, name: str) -> bool:
+        if owned is not None:
+            return name in owned.get(proto_cat, ())
         if prefix is not None:
             return name.startswith(prefix)
         base_bucket = (baseline_dump.get(proto_cat) or {}) if baseline_dump is not None else {}

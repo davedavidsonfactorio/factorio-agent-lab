@@ -648,29 +648,71 @@ script.on_load(function()
   local state = storage.data
   state.count = 1
 end)
+script.on_load(function()
+  local state = storage.data
+  state.settings.enabled = true
+end)
+script.on_load(function()
+  local state = storage.data
+  state["a"].b = 1
+end)
 """,
     })
     findings = audit.audit_static(mod)
     mut = [f for f in findings if f.rule == "mutable-module-local"]
     assert {f.subject for f in mut} == {"control.lua:9", "control.lua:13"}
     unsafe = [f for f in findings if f.rule == "unsafe-on-load"]
-    assert [f.subject for f in unsafe] == ["control.lua:15", "control.lua:18"]
+    assert [f.subject for f in unsafe] == ["control.lua:15", "control.lua:18", "control.lua:22", "control.lua:26"]
 
 
 def test_proto_deep_tech_chain_fixed_recipe_fluid_filter_and_external_art():
     base = _base_dump()
     mod = json.loads(json.dumps(base))
 
-    # 1,200-node tech chain (exceeds Python default recursion limit 1000)
-    prev = None
+    # 1,200-node tech chain sorted forward (deep-tech-0000 -> deep-tech-0001 -> ... -> deep-tech-1199)
+    # so the first traversal from sorted order must descend all 1,200 nodes without hitting recursion limit
     for idx in range(1200):
-        name = f"deep-tech-{idx}"
+        name = f"deep-tech-{idx:04d}"
         mod["technology"][name] = {
             "name": name,
             "icon": "__demo__/t.png",
-            "prerequisites": [prev] if prev else [],
+            "prerequisites": [f"deep-tech-{idx + 1:04d}"] if idx < 1199 else [],
         }
-        prev = name
+
+    # Unsatisfiable overlapping fluid-box matching (12 boxes vs 13 ingredients, plus Hall-violating overlap)
+    mod["assembling-machine"]["big-plant"] = {
+        "name": "big-plant",
+        "crafting_categories": ["big-fluid-cat"],
+        "picture": {"filename": "__art-lib__/graphics/big.png"},
+        "fluid_boxes": [{"production_type": "input", "pipe_covers": {}} for _ in range(12)],
+    }
+    mod["recipe"]["too-many-13-fluids"] = {
+        "name": "too-many-13-fluids",
+        "category": "big-fluid-cat",
+        "icon": "__art-lib__/graphics/r.png",
+        "ingredients": [{"type": "fluid", "name": "water", "amount": 1} for _ in range(13)],
+        "results": [{"type": "item", "name": "iron-plate", "amount": 1}],
+    }
+    mod["assembling-machine"]["overlap-plant"] = {
+        "name": "overlap-plant",
+        "crafting_categories": ["overlap-cat"],
+        "picture": {"filename": "__art-lib__/graphics/ov.png"},
+        "fluid_boxes": [
+            {"production_type": "input", "filter": "water", "pipe_covers": {}},
+            {"production_type": "input", "filter": "crude-oil", "pipe_covers": {}},
+            {"production_type": "input", "filter": "crude-oil", "pipe_covers": {}},
+        ],
+    }
+    mod["recipe"]["two-water-need"] = {
+        "name": "two-water-need",
+        "category": "overlap-cat",
+        "icon": "__art-lib__/graphics/r.png",
+        "ingredients": [
+            {"type": "fluid", "name": "water", "amount": 5},
+            {"type": "fluid", "name": "water", "amount": 5},
+        ],
+        "results": [{"type": "item", "name": "iron-plate", "amount": 1}],
+    }
 
     # Machine with fixed_recipe cannot craft another recipe in the same category
     mod["assembling-machine"]["fixed-only"] = {
@@ -718,9 +760,39 @@ def test_proto_deep_tech_chain_fixed_recipe_fluid_filter_and_external_art():
     assert ("recipe-no-crafter", "recipe/blocked-by-fixed") in by_subj
     assert ("recipe-fluidbox-shortfall", "recipe/needs-oil") in by_subj
     assert ("recipe-fluidbox-shortfall", "recipe/bad-fb-index") in by_subj
+    assert ("recipe-fluidbox-shortfall", "recipe/too-many-13-fluids") in by_subj
+    assert ("recipe-fluidbox-shortfall", "recipe/two-water-need") in by_subj
+    # Verify deep chain reachability completed cleanly
+    reachable, _ = audit._tech_reachability(mod["technology"])
+    assert "deep-tech-0000" in reachable and "deep-tech-1199" in reachable
     # External library art (__art-lib__/) must not be counted as vanilla placeholder art
     ph = [f for f in findings if f.rule == "placeholder-art"]
-    assert ph and "0/2 entities" in ph[0].message
+    assert ph and "0/4 entities" in ph[0].message
+
+
+def test_proto_inferred_missing_locale_and_preexisting_prefix_collision(tmp_path):
+    base = _base_dump()
+    # Pre-existing companion prototype collides with target prefix "at-" and has no locale in target
+    base["item"]["at-preexisting"] = {"name": "at-preexisting", "icon": "__comp__/p.png"}
+    mod = json.loads(json.dumps(base))
+    mod["item"]["at-owned"] = {"name": "at-owned", "icon": "__target__/o.png"}
+    mod["item"]["comp-cond-unlocalized"] = {"name": "comp-cond-unlocalized", "icon": "__comp__/c.png"}
+
+    mod_dir = _mk_mod(tmp_path, {
+        "info.json": '{"name":"target","version":"0.1.0","title":"Target","author":"test","factorio_version":"2.1"}',
+        "locale/en/locale.cfg": "[item-name]\nat-owned=Owned\n",
+    })
+
+    # 1. Inferred ownership without --prefix: missing locale on conditional companion item is qualified as INFO
+    inf_findings = audit.audit_prototypes(mod, mod_dir, baseline_dump=base, has_with_mods=True)
+    assert not any(f.severity in ("ERROR", "WARN") for f in inf_findings)
+    loc_inf = [f for f in inf_findings if f.rule == "locale-complete"]
+    assert len(loc_inf) == 1 and loc_inf[0].severity == "INFO" and "comp-cond-unlocalized" in loc_inf[0].message
+
+    # 2. Verified prefix mode with --with: pre-existing companion prototype matching "at-" is NOT audited for locale
+    vp_findings = audit.audit_prototypes(mod, mod_dir, prefix="at-", baseline_dump=base, has_with_mods=True)
+    assert not any(f.rule == "locale-complete" for f in vp_findings)
+    assert not any(f.severity in ("ERROR", "WARN") for f in vp_findings)
 
 
 @pytest.mark.engine
@@ -925,6 +997,34 @@ end
     inf_set = [f for f in out_set["findings"] if f["rule"] == "ownership-inferred"]
     # acs-item appears in BOTH target and baseline (since acs-flag=true applies to both), so only ats-item is added!
     assert inf_set and "1 target-dependent addition(s)" in inf_set[0]["message"]
+
+    # Companion conditionally adds ac-cond-item (localized) AND ac-cond-unloc (deliberately missing locale)
+    companion_unloc = _mk_mod(tmp_path / "cu", {
+        "info.json": json.dumps({
+            "name": "audit-companion-unloc",
+            "version": "0.1.0",
+            "title": "Audit Companion Unloc",
+            "author": "test",
+            "factorio_version": "2.1",
+            "dependencies": ["base >= 2.1", "? audit-target"],
+        }),
+        "data.lua": """
+if mods["audit-target"] then
+  local bonus = table.deepcopy(data.raw.item["iron-plate"])
+  bonus.name = "acu-unloc-item"
+  data:extend({bonus})
+end
+""",
+    })
+    for extra_flags in ([], ["--strict"]):
+        rc_cu = lab.main(["mod", "audit", str(target), "proto", "--with", str(companion_unloc), *extra_flags, "--json"])
+        out_cu = json.loads(capsys.readouterr().out)
+        assert rc_cu == 0  # inferred finding is qualified as INFO so neither normal nor --strict fails
+        assert out_cu["errors"] == 0 and out_cu["warnings"] == 0
+        assert any(
+            f["rule"] == "locale-complete" and f["severity"] == "INFO" and "acu-unloc-item" in f["message"]
+            for f in out_cu["findings"]
+        )
 
     # Hard reverse dependency: --with mod requires audit-target so baseline without audit-target fails -> uncertain
     hard_dep = _mk_mod(tmp_path / "h", {

@@ -660,7 +660,7 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
                     if m.group(1) != "storage"
                 }
                 for alias in aliases:
-                    if re.search(rf"\b{re.escape(alias)}\s*(?:\.\s*\w+|\[[^\]]*\])+\s*=(?!=)", body) or re.search(
+                    if re.search(rf"\b{re.escape(alias)}(?:\s*\.\s*\w+|\s*\[[^\]]*\])+\s*=(?!=)", body) or re.search(
                         rf"\btable\s*\.\s*(?:insert|remove|sort)\s*\(\s*{re.escape(alias)}\b", body
                     ):
                         storage_mutated = True
@@ -1008,12 +1008,15 @@ def _machine_fluid_boxes_match(
     fluid_ings: list[dict],
     fluid_outs: list[dict],
 ) -> bool:
-    """Return True if `eproto`'s fluid boxes can satisfy every fluid ingredient/result (including filters & fluidbox_index)."""
+    """Return True if `eproto`'s fluid boxes can satisfy every fluid ingredient/result (Kuhn bipartite matching)."""
     if not fluid_ings and not fluid_outs:
         return True
     fbs = _entity_fluid_boxes(eproto)
     in_boxes = [idx for idx, b in enumerate(fbs) if b.get("production_type") in ("input", "input-output")]
     out_boxes = [idx for idx, b in enumerate(fbs) if b.get("production_type") in ("output", "input-output")]
+    all_boxes = set(in_boxes) | set(out_boxes)
+    if len(fluid_ings) > len(in_boxes) or len(fluid_outs) > len(out_boxes) or (len(fluid_ings) + len(fluid_outs)) > len(all_boxes):
+        return False
 
     candidates: list[list[int]] = []
     for reqs, pool in ((fluid_ings, in_boxes), (fluid_outs, out_boxes)):
@@ -1034,21 +1037,22 @@ def _machine_fluid_boxes_match(
                     return False
                 candidates.append(opts)
 
-    candidates.sort(key=len)
-    used: set[int] = set()
+    match_box: dict[int, int] = {}
 
-    def assign(pos: int) -> bool:
-        if pos == len(candidates):
-            return True
-        for bid in candidates[pos]:
-            if bid not in used:
-                used.add(bid)
-                if assign(pos + 1):
-                    return True
-                used.remove(bid)
+    def augment(req_idx: int, seen: set[int]) -> bool:
+        for bid in candidates[req_idx]:
+            if bid in seen:
+                continue
+            seen.add(bid)
+            if bid not in match_box or augment(match_box[bid], seen):
+                match_box[bid] = req_idx
+                return True
         return False
 
-    return assign(0)
+    for req_idx in range(len(candidates)):
+        if not augment(req_idx, set()):
+            return False
+    return True
 
 
 def _tech_reachability(all_techs: dict[str, dict]) -> tuple[set[str], dict[str, str]]:
@@ -1226,14 +1230,12 @@ def audit_prototypes(
             prefix=prefix,
         )
 
-    # English locale coverage (reuses validator.lint_locale_against_dump)
+    # English locale coverage (reuses validator.lint_locale_against_dump with the exact resolved ownership)
     if mod_dir is not None:
-        use_prefix_for_locale = prefix if (baseline_dump is None or (ownership.mode == "inferred" and prefix is not None)) else None
         locale_issues = validator.lint_locale_against_dump(
             dump,
             str(mod_dir),
-            prefix=use_prefix_for_locale,
-            baseline_dump=None if use_prefix_for_locale is not None else baseline_dump,
+            owned=effective_ownership.added,
             extra_mod_dirs=extra_mod_dirs,
         )
         for issue in locale_issues:
@@ -1755,5 +1757,21 @@ def audit_prototypes(
                 f"{placeholder_items}/{total_owned_items} items",
             )
         )
+
+    # When ownership is inferred without a confirming --prefix (companion --with mods can conditionally add
+    # prototypes), qualify inferred findings as INFO so they are visible without causing false target-mod failures.
+    if effective_ownership.mode == "inferred":
+        qualified: list[Finding] = []
+        for f in findings:
+            if f.severity in ("ERROR", "WARN"):
+                hint = f"{f.hint}; pass --prefix P or re-run without --with to confirm target ownership" if f.hint else (
+                    "inferred ownership with --with mod(s); pass --prefix P or re-run without --with to confirm"
+                )
+                qualified.append(
+                    Finding("INFO", f.rule, f.subject, f"[inferred {f.severity}] {f.message}", hint)
+                )
+            else:
+                qualified.append(f)
+        return qualified
 
     return findings
