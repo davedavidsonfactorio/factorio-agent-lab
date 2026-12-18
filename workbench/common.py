@@ -8,7 +8,7 @@ import shutil
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Monotonic version of the documented Python surface in ARCHITECTURE.md. External callers check this.
-ENGINE_API_VERSION = 2
+ENGINE_API_VERSION = 3
 WORKBENCH = os.path.join(ROOT, "workbench")
 SANDBOX = os.path.join(ROOT, "sandbox")
 HOST_MOD = os.path.join(SANDBOX, "mod")

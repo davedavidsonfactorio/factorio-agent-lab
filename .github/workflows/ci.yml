@@ -82,6 +82,8 @@ jobs:
           factorio-version: ${{ env.FACTORIO_VERSION }}
           added-later: "true"
           budget-ms: "1.0"
+      - name: Full mod audit on examples/hello-mod
+        run: python3 workbench/lab.py mod audit examples/hello-mod all
       - name: Previews in the run summary
         if: always()
         env:

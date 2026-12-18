@@ -24,7 +24,7 @@ arguments, not the other way round.
 | `workbench/lab.py` | the CLI: argument parsing, printing, exit codes. No Factorio logic of its own | both |
 | `workbench/test_runner.py` | throwaway instances (`Instance`), `test_scenario`, `test_save`, `benchmark_mod`, `benchmark_paired`, `benchmark_configs`, `generate_map_preview`, `load_data_stage`, `run_mod`, verbose timing & log parsing | both |
 | `workbench/validator.py` | static checks: `lint_lua`, `lint_mod`, `check_sprite_specs`, `check_unused_prototype_data`; sandbox contract `lint_scenario`, `check_scope` | both / sandbox |
-| `workbench/audit.py` | static, prototype, engine-diagnostic, and live-GUI audit checks (`audit_static`, `audit_prototypes`, `audit_engine`, `audit_live`) for `lab mod audit` | own mod |
+| `workbench/audit.py` | best-practices audit & Mod Portal packaging (`audit_static`, `audit_prototypes`, `audit_engine`, `audit_live`, `audit_all`, `package_mod`) for `lab mod audit` | own mod |
 | `workbench/own_mod.py` | your-mod helpers: test discovery (`test.json`), generated `agent-lab-tests` & `agent-lab-settings` mods, prototype inspection/diffing, `lab mod new` scaffold | own mod |
 | `workbench/harness/` | the in-game test kit, as its own mod `agent-lab-harness`; enabled in every test instance | both |
 | `workbench/api.py` | `lab api`: queries the API reference (`doc-html/`, JSON) and vanilla Lua that ship with the game | both |
@@ -70,9 +70,9 @@ The Factorio behaviours this relies on are listed, with the version they were ve
 | Piece | Status |
 |---|---|
 | `lab test`, `lab lint`, `lab render`, `lab api`, the harness API (`at`, `check`, `done`, `player`) | stable |
-| `lab mod check/inspect/test/bench/preview/new/render/agents`, `agent-lab-harness` mod name, `lab-tests/` convention | new in 0.2, may still change |
+| `lab mod check/audit/inspect/test/bench/preview/new/render/agents`, `agent-lab-harness` mod name, `lab-tests/` convention | new in 0.2, may still change |
 | `run_mod`, `benchmark_scenario` (Python only) | kept for scripts and overhaul pytest suites |
-| Documented Python surface (`common.ENGINE_API_VERSION`, `test_runner.{Instance,Result,PairedResult,PreviewResult,load_data_stage,run_mod,test_scenario,test_save,benchmark_mod,benchmark_paired,benchmark_configs,generate_map_preview,parse_verbose_timings,top_subsystem_deltas,parse_quantities}`, `validator.{lint_mod,check_sprite_specs,derive_proto_categories,lint_locale_against_dump}`) | versioned via `ENGINE_API_VERSION` (currently `2`) for external pytest suites |
+| Documented Python surface (`common.ENGINE_API_VERSION`, `test_runner.{Instance,Result,PairedResult,PreviewResult,load_data_stage,run_mod,test_scenario,test_save,benchmark_mod,benchmark_paired,benchmark_configs,generate_map_preview,parse_verbose_timings,top_subsystem_deltas,parse_quantities}`, `validator.{lint_mod,check_sprite_specs,derive_proto_categories,lint_locale_against_dump}`, `audit.{Finding,PrototypeOwnership,resolve_prototype_ownership,audit_static,audit_prototypes,audit_engine,audit_live,audit_all,package_mod}`) | versioned via `ENGINE_API_VERSION` (currently `3`) for external pytest suites |
 | Other `validator`/`test_runner` helpers | internal: callable, but no promise yet |
 
 ## Tests

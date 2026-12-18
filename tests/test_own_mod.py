@@ -667,7 +667,7 @@ def test_run_mod_validation_errors():
 
 
 def test_cli_json_outputs_and_validations(tmp_path, monkeypatch, capsys):
-    assert common.ENGINE_API_VERSION == 2
+    assert common.ENGINE_API_VERSION == 3
 
     # 1. lab doctor --json
     with monkeypatch.context() as mp:
@@ -676,7 +676,7 @@ def test_cli_json_outputs_and_validations(tmp_path, monkeypatch, capsys):
         mp.setattr(lab.subprocess, "run", lambda *a, **k: type("P", (), {"stdout": "Version: 2.1.28", "returncode": 0})())
         assert lab.main(["doctor", "--json"]) == 0
         doc = json.loads(capsys.readouterr().out)
-        assert doc["ready"] is True and doc["engine_api_version"] == 2 and doc["factorio"]["version"] == "2.1.28"
+        assert doc["ready"] is True and doc["engine_api_version"] == 3 and doc["factorio"]["version"] == "2.1.28"
 
     # 2. lab mod check --json (pass, real issues serialization, and data-stage failure)
     d = _mod(tmp_path)

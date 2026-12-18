@@ -28,6 +28,7 @@ This mod is built and checked with the Factorio Agent Lab engine
 (https://github.com/davedavidsonfactorio/factorio-agent-lab). `lab` is `bin/lab` in that checkout.
 
 lab mod check . --strict --locale  # static lint + headless load + sprites + unused data + locale coverage
+lab mod audit .                    # best-practices audit (all|static|proto|engine|live|package)
 lab mod inspect .                  # diff your data.raw prototypes against vanilla (or inspect a single type/name)
 lab mod test .                     # runs test scenarios + migration/upgrade tests (--added-later, --upgrade-from DIR)
 lab mod bench . --budget-ms 1.0    # UPS cost over vanilla (+ automatic subsystem breakdown when over budget)
@@ -116,8 +117,8 @@ but they make the download bigger.
 
 ## Advanced: Python / pytest suites for overhaul mods
 
-Large mods with Python-level assertions can import `workbench.test_runner` directly (versioned via
-`common.ENGINE_API_VERSION`, currently `2`):
+Large mods with Python-level assertions can import `workbench.test_runner` and `workbench.audit` directly (versioned via
+`common.ENGINE_API_VERSION`, currently `3`):
 
 - `test_runner.run_mod(mod_dirs, ticks=..., player=True, require_finish=None, added_later=[...], phase2_mods={...}, mod_files={...}, result_prefix="LAB-TEST")`:
   - `player=True` runs Phase 2 via `--test-save` so `game.players[1]` joins (`on_player_created`, GUI, translations). Requires `script.finish_test(true)` by default so timed-out tests cannot falsely pass; pass `require_finish=False` for fixed-duration runs that do not call `script.finish_test`.
@@ -156,7 +157,9 @@ Pin to a commit SHA or release tag when you want reproducible CI. Inputs: `mod-p
 
 Ideas and friction reports are welcome: open an issue with the "Tried it on my mod" template.
 
-## Mod audit (`static`, `proto`, `engine`, and `live`)
+## Mod audit (`all`, `static`, `proto`, `engine`, `live`, and `package`)
+
+Run `lab mod audit path/to/mod` (defaults to `all`, running `static` + `proto` + `engine` + `live` with a shared data-stage dump) or select an individual pass:
 
 - `lab mod audit path/to/mod static` runs without a Factorio install. It checks
   `changelog.txt` when present and scans `control.lua` and `scripts/**/*.lua` for
@@ -185,6 +188,11 @@ Ideas and friction reports are welcome: open an issue with the "Tried it on my m
   before and after tick refreshes, calls `game.check_consistency()`, and verifies
   runtime `request_translations()` for owned non-hidden `localised_name` strings
   across `item`, `fluid`, `entity`, `recipe`, `technology`, and `tile`.
+- `lab mod audit path/to/mod package [--out DIR]` validates `info.json`,
+  `changelog.txt`, `thumbnail.png` (recommends 144x144 PNG), and symlink containment,
+  then atomically builds a clean `<name>_<version>.zip` excluding `lab-tests/`,
+  `lab-preview/`, `art/`, dotfiles/dotdirs, and stray backup files. See
+  `skills/mod-audit/SKILL.md`.
 
 These are heuristics. For example, a mod that needs no migrations can safely
 omit a configuration change handler. Inspect findings before using `--strict`

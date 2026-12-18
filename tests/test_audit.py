@@ -1377,3 +1377,129 @@ end)
     gui_ok = [f for f in out_ok["findings"] if f["rule"] == "live-player-gui" and f["severity"] == "INFO"]
     assert gui_ok and "PASS" in gui_ok[0]["message"] and "goal.alf-cfg-seen" in gui_ok[0]["message"]
     assert "translations=2/2" in gui_ok[0]["message"] and "missing=0" in gui_ok[0]["message"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Mod Portal Packaging (package_mod), all mode & ENGINE_API_VERSION = 3
+# ---------------------------------------------------------------------------
+
+def _write_png(path, width: int, height: int):
+    from PIL import Image
+    Image.new("RGBA", (width, height), (64, 128, 192, 255)).save(path)
+
+
+def test_package_mod_clean_zip_exclusions_and_validation(tmp_path, capsys):
+    import zipfile
+    import common
+
+    assert common.ENGINE_API_VERSION == 3
+
+    mod_dir = _mk_mod(tmp_path / "pkg", {
+        "info.json": json.dumps({
+            "name": "clean-pkg-mod",
+            "version": "1.2.3",
+            "title": "Clean Package Mod",
+            "author": "test",
+            "factorio_version": "2.1",
+            "dependencies": ["base >= 2.1"],
+        }),
+        "control.lua": "script.on_init(function() end)\n",
+        "changelog.txt": (
+            "-" * 99 + "\n"
+            "Version: 1.2.3\n"
+            "Date: 2026-12-18\n"
+            "  Features:\n"
+            "    - Initial release.\n"
+        ),
+        "locale/en/locale.cfg": "[mod-name]\nclean-pkg-mod=Clean Package Mod\n",
+        # Dev-only & stray files that MUST be excluded from Mod Portal zip:
+        "lab-tests/smoke/control.lua": "-- test only\n",
+        "lab-preview/contact.png": "fake",
+        "art/machine.py": "# blender script\n",
+        ".DS_Store": "junk",
+        ".git/HEAD": "ref: refs/heads/main\n",
+        "notes.bak": "backup",
+    })
+    _write_png(mod_dir / "thumbnail.png", 144, 144)
+
+    out_dir = tmp_path / "dist"
+    findings, zip_path = audit.package_mod(mod_dir, out_dir=out_dir)
+    assert not any(f.severity in ("ERROR", "WARN") for f in findings), findings
+    assert zip_path == str(out_dir / "clean-pkg-mod_1.2.3.zip")
+    assert os.path.isfile(zip_path)
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        names = set(zf.namelist())
+    assert "clean-pkg-mod_1.2.3/info.json" in names
+    assert "clean-pkg-mod_1.2.3/control.lua" in names
+    assert "clean-pkg-mod_1.2.3/changelog.txt" in names
+    assert "clean-pkg-mod_1.2.3/thumbnail.png" in names
+    assert "clean-pkg-mod_1.2.3/locale/en/locale.cfg" in names
+    assert not any("lab-tests" in n or "lab-preview" in n or "/art/" in n for n in names)
+    assert not any(".DS_Store" in n or ".git" in n or n.endswith(".bak") for n in names)
+
+    # CLI package mode emits zip_path in JSON
+    cli_out = tmp_path / "cli_dist"
+    rc = lab.main(["mod", "audit", str(mod_dir), "package", "--out", str(cli_out), "--strict", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0 and payload["ok"] is True
+    assert payload["zip_path"] == str(cli_out / "clean-pkg-mod_1.2.3.zip")
+
+    # Wrong thumbnail size + missing changelog -> WARN only (still builds zip unless --strict)
+    (mod_dir / "changelog.txt").unlink()
+    _write_png(mod_dir / "thumbnail.png", 64, 64)
+    rc_warn = lab.main(["mod", "audit", str(mod_dir), "package", "--out", str(cli_out), "--json"])
+    payload_warn = json.loads(capsys.readouterr().out)
+    assert rc_warn == 0
+    assert {"package-changelog", "package-thumbnail"} <= {f["rule"] for f in payload_warn["findings"]}
+    rc_strict = lab.main(["mod", "audit", str(mod_dir), "package", "--out", str(cli_out), "--strict", "--json"])
+    assert rc_strict == 1
+    capsys.readouterr()
+
+    # Escaping symlink inside mod fails packaging loudly without writing a zip
+    outside = tmp_path / "secret.txt"
+    outside.write_text("outside", encoding="utf-8")
+    (mod_dir / "escape.lua").symlink_to(outside)
+    bad_out = tmp_path / "bad_dist"
+    err_findings, bad_zip = audit.package_mod(mod_dir, out_dir=bad_out)
+    assert bad_zip is None
+    assert any(f.severity == "ERROR" and f.rule == "package-symlink" for f in err_findings)
+    assert not bad_out.exists() or not list(bad_out.glob("*.zip"))
+
+
+def test_package_mod_invalid_info_and_cli_flag_guards(tmp_path, capsys):
+    bad_mod = _mk_mod(tmp_path / "bad", {
+        "info.json": json.dumps({"name": "base", "version": "0.0.0", "title": "", "author": "a", "factorio_version": "2.1"}),
+    })
+    findings, zp = audit.package_mod(bad_mod, out_dir=tmp_path / "d")
+    assert zp is None
+    errs = [f for f in findings if f.severity == "ERROR"]
+    assert len(errs) >= 3  # reserved name, 0.0.0 version, missing title
+
+    good_mod = _mk_mod(tmp_path / "good", {
+        "info.json": '{"name":"sample","version":"0.1.0","title":"Sample","author":"test","factorio_version":"2.1"}',
+    })
+    assert lab.main(["mod", "audit", str(good_mod), "package", "--prefix", "s-", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert lab.main(["mod", "audit", str(good_mod), "static", "--out", str(tmp_path), "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert lab.main(["mod", "audit", str(good_mod), "all", "--out", str(tmp_path), "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+@pytest.mark.engine
+def test_engine_audit_all_default_mode_hello_mod(capsys):
+    """Real Factorio 2.1: `lab mod audit examples/hello-mod` defaults to `all` and passes all 4 passes."""
+    import common
+
+    hello_dir = os.path.join(common.ROOT, "examples", "hello-mod")
+    rc = lab.main(["mod", "audit", hello_dir, "--ticks", "20", "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0, out
+    assert out["mode"] == "all"
+    assert out["errors"] == 0
+    rules = {f["rule"] for f in out["findings"]}
+    # Static ran (missing-config-changed on hello-mod) + live ran (live-benchmark, live-player-gui)
+    assert "missing-config-changed" in rules
+    assert "live-benchmark" in rules
+    assert "live-player-gui" in rules

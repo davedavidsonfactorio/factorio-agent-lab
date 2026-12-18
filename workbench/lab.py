@@ -482,8 +482,9 @@ def cmd_mod_audit(a) -> int:
     all_mods = getattr(a, "all_mods", False)
     prefix_only = getattr(a, "prefix_only", False)
     ticks = getattr(a, "ticks", None)
+    out_dir = getattr(a, "out", None)
     json_out = getattr(a, "json_out", False)
-    if a.mode == "static":
+    if a.mode in ("static", "package"):
         disallowed = []
         if prefix is not None:
             disallowed.append("--prefix")
@@ -495,6 +496,8 @@ def cmd_mod_audit(a) -> int:
             disallowed.append("--prefix-only")
         if ticks is not None:
             disallowed.append("--ticks")
+        if a.mode == "static" and out_dir is not None:
+            disallowed.append("--out")
         if getattr(a, "with_mods", None):
             disallowed.append("--with")
         if getattr(a, "space_age", False):
@@ -504,7 +507,7 @@ def cmd_mod_audit(a) -> int:
         if getattr(a, "setting", None):
             disallowed.append("--setting")
         if disallowed:
-            return _cli_err(f"mod audit static: unsupported option(s) for static mode: {', '.join(disallowed)}", json_out)
+            return _cli_err(f"mod audit {a.mode}: unsupported option(s) for {a.mode} mode: {', '.join(disallowed)}", json_out)
     elif a.mode == "proto":
         disallowed = []
         if all_mods:
@@ -513,6 +516,8 @@ def cmd_mod_audit(a) -> int:
             disallowed.append("--prefix-only")
         if ticks is not None:
             disallowed.append("--ticks")
+        if out_dir is not None:
+            disallowed.append("--out")
         if disallowed:
             return _cli_err(f"mod audit proto: unsupported option(s) for proto mode: {', '.join(disallowed)}", json_out)
     elif a.mode == "engine":
@@ -521,6 +526,8 @@ def cmd_mod_audit(a) -> int:
             disallowed.append("--verify-prefix")
         if ticks is not None:
             disallowed.append("--ticks")
+        if out_dir is not None:
+            disallowed.append("--out")
         if disallowed:
             return _cli_err(f"mod audit engine: unsupported option(s) for engine mode: {', '.join(disallowed)}", json_out)
         if all_mods and prefix_only:
@@ -533,86 +540,121 @@ def cmd_mod_audit(a) -> int:
             disallowed.append("--all-mods")
         if prefix_only:
             disallowed.append("--prefix-only")
+        if out_dir is not None:
+            disallowed.append("--out")
         if disallowed:
             return _cli_err(f"mod audit live: unsupported option(s) for live mode: {', '.join(disallowed)}", json_out)
         if ticks is not None and ticks < 1:
             return _cli_err("mod audit live: --ticks must be a positive integer", json_out)
+    elif a.mode == "all":
+        if out_dir is not None:
+            return _cli_err("mod audit all: --out is only supported for package mode", json_out)
+        if all_mods and prefix_only:
+            return _cli_err("mod audit all: --all-mods cannot be combined with --prefix-only", json_out)
+        if ticks is not None and ticks < 1:
+            return _cli_err("mod audit all: --ticks must be a positive integer", json_out)
 
     if prefix is not None and not prefix:
         return _cli_err("mod audit: --prefix must not be empty", json_out)
     if verify_prefix and prefix is None:
         return _cli_err("mod audit: --verify-prefix requires --prefix", json_out)
 
-    mods = _mods_from(a, json_out)
-    if mods is None:
-        return 2
-    overrides = _settings_from(a, json_out)
-    if overrides is None:
-        return 2
-    main_name = next(iter(mods))
-    with_mods_map = {k: v for k, v in mods.items() if k != main_name}
-    extra_dirs = list(with_mods_map.values())
-
+    zip_path: str | None = None
     findings: list[audit.Finding] = []
-    if a.mode == "static":
+    if a.mode == "package":
         try:
-            findings = audit.audit_static(a.dir)
+            findings, zip_path = audit.package_mod(a.dir, out_dir=out_dir)
         except OSError as exc:
-            return _cli_err(f"mod audit: {exc}", json_out)
-    elif a.mode == "proto":
-        need_baseline = (prefix is None) or verify_prefix
-        load, baseline_dump, baseline_error = audit.load_audit_dumps(
-            mods,
-            main_name,
-            overrides=overrides,
-            factorio=a.factorio,
-            disabled=_disabled(a),
-            need_baseline=need_baseline,
-        )
-        if not load.ok:
-            if json_out:
-                return _cli_err(f"data stage failed: {load.reason}", json_out, code=1)
-            print(f"FAIL data stage: {', '.join(mods)} did not load: {load.reason}\n{load.tail(30)}")
-            return 1
-        findings = audit.audit_prototypes(
-            load.dump,
-            mods[main_name],
-            prefix=prefix,
-            baseline_dump=baseline_dump,
-            mod_name=main_name,
-            has_with_mods=bool(extra_dirs),
-            baseline_error=baseline_error,
-            extra_mod_dirs=extra_dirs,
-        )
-    elif a.mode == "engine":
-        findings = audit.audit_engine(
-            mods[main_name],
-            prefix=prefix,
-            with_mods=with_mods_map,
-            overrides=overrides,
-            factorio=a.factorio,
-            disabled=_disabled(a),
-            all_mods=all_mods,
-            prefix_only_unused=prefix_only,
-        )
-    elif a.mode == "live":
-        findings = audit.audit_live(
-            mods[main_name],
-            prefix=prefix,
-            with_mods=with_mods_map,
-            overrides=overrides,
-            factorio=a.factorio,
-            disabled=_disabled(a),
-            ticks=130 if ticks is None else ticks,
-        )
+            return _cli_err(f"mod audit package: {exc}", json_out)
+    else:
+        mods = _mods_from(a, json_out)
+        if mods is None:
+            return 2
+        overrides = _settings_from(a, json_out)
+        if overrides is None:
+            return 2
+        main_name = next(iter(mods))
+        with_mods_map = {k: v for k, v in mods.items() if k != main_name}
+        extra_dirs = list(with_mods_map.values())
+
+        if a.mode == "static":
+            try:
+                findings = audit.audit_static(a.dir)
+            except OSError as exc:
+                return _cli_err(f"mod audit: {exc}", json_out)
+        elif a.mode == "proto":
+            need_baseline = (prefix is None) or verify_prefix
+            load, baseline_dump, baseline_error = audit.load_audit_dumps(
+                mods,
+                main_name,
+                overrides=overrides,
+                factorio=a.factorio,
+                disabled=_disabled(a),
+                need_baseline=need_baseline,
+            )
+            if not load.ok:
+                if json_out:
+                    return _cli_err(f"data stage failed: {load.reason}", json_out, code=1)
+                print(f"FAIL data stage: {', '.join(mods)} did not load: {load.reason}\n{load.tail(30)}")
+                return 1
+            findings = audit.audit_prototypes(
+                load.dump,
+                mods[main_name],
+                prefix=prefix,
+                baseline_dump=baseline_dump,
+                mod_name=main_name,
+                has_with_mods=bool(extra_dirs),
+                baseline_error=baseline_error,
+                extra_mod_dirs=extra_dirs,
+            )
+        elif a.mode == "engine":
+            findings = audit.audit_engine(
+                mods[main_name],
+                prefix=prefix,
+                with_mods=with_mods_map,
+                overrides=overrides,
+                factorio=a.factorio,
+                disabled=_disabled(a),
+                all_mods=all_mods,
+                prefix_only_unused=prefix_only,
+            )
+        elif a.mode == "live":
+            findings = audit.audit_live(
+                mods[main_name],
+                prefix=prefix,
+                with_mods=with_mods_map,
+                overrides=overrides,
+                factorio=a.factorio,
+                disabled=_disabled(a),
+                ticks=130 if ticks is None else ticks,
+            )
+        elif a.mode == "all":
+            try:
+                findings = audit.audit_all(
+                    mods[main_name],
+                    prefix=prefix,
+                    verify_prefix=verify_prefix,
+                    with_mods=with_mods_map,
+                    overrides=overrides,
+                    factorio=a.factorio,
+                    disabled=_disabled(a),
+                    all_mods=all_mods,
+                    prefix_only_unused=prefix_only,
+                    ticks=130 if ticks is None else ticks,
+                )
+            except OSError as exc:
+                return _cli_err(f"mod audit: {exc}", json_out)
 
     errors = sum(f.severity == "ERROR" for f in findings)
     warnings = sum(f.severity == "WARN" for f in findings)
     infos = sum(f.severity == "INFO" for f in findings)
     ok = not errors and not (a.strict and warnings)
     if json_out:
-        print(json.dumps(dict(ok=ok, mode=a.mode, errors=errors, warnings=warnings, infos=infos,
-                              findings=[asdict(f) for f in findings])))
+        payload = dict(ok=ok, mode=a.mode, errors=errors, warnings=warnings, infos=infos,
+                       findings=[asdict(f) for f in findings])
+        if a.mode == "package":
+            payload["zip_path"] = zip_path
+        print(json.dumps(payload))
     else:
         for finding in findings:
             print(finding.format())
@@ -1300,18 +1342,21 @@ def _add_mod_parsers(sub) -> None:
     p = msub.add_parser("agents", help="print the AGENTS.md block that tells your agent how to use the engine")
     p.set_defaults(fn=cmd_mod_agents)
 
-    p = msub.add_parser("audit", help="audit runtime Lua, changelogs, prototypes, engine diagnostics, and live GUI")
+    p = msub.add_parser("audit", help="best-practices audit (all|static|proto|engine|live) and clean Mod Portal packaging")
     common_args(p)
-    p.add_argument("mode", choices=["static", "proto", "engine", "live"])
+    p.add_argument("mode", nargs="?", default="all", choices=["all", "static", "proto", "engine", "live", "package"],
+                   help="audit mode (default: all = static + proto + engine + live)")
     p.add_argument("--prefix", help="prototype name prefix to audit (fast path; omit for baseline-diff ownership)")
     p.add_argument("--verify-prefix", action="store_true",
-                   help="with --prefix in proto mode, also diff against baseline to flag unprefixed additions")
+                   help="with --prefix in proto/all mode, also diff against baseline to flag unprefixed additions")
     p.add_argument("--all-mods", action="store_true",
-                   help="engine mode: include vanilla/dependency tile, mipmap, and locale warnings")
+                   help="engine/all mode: include vanilla/dependency tile, mipmap, and locale warnings")
     p.add_argument("--prefix-only", action="store_true",
-                   help="engine mode: only report unused prototype properties matching --prefix / owned prototypes")
+                   help="engine/all mode: only report unused prototype properties matching --prefix / owned prototypes")
     p.add_argument("--ticks", type=int, default=None,
-                   help="live mode: simulation ticks for consistency benchmark and player GUI probe (default: 130)")
+                   help="live/all mode: simulation ticks for consistency benchmark and player GUI probe (default: 130)")
+    p.add_argument("--out", metavar="DIR",
+                   help="package mode: output directory for <name>_<version>.zip (default: <mod-parent>/dist)")
     p.add_argument("--strict", action="store_true", help="treat warnings as errors")
     p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_mod_audit)

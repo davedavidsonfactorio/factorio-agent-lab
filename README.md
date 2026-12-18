@@ -15,6 +15,7 @@ export PATH="$HOME/factorio-agent-lab/bin:$PATH"
 lab doctor                        # which Factorio, luac and Blender it found
 lab mod new my-mod                # or point it at your existing mod folder
 lab mod check my-mod --strict --locale # lints Lua, loads headless, checks sprites, unused fields, locale
+lab mod audit my-mod                   # best-practices audit (static, proto, engine, live GUI) + Mod Portal zip
 lab mod inspect my-mod                 # diff your data.raw prototypes against vanilla (or inspect one type/name)
 lab mod test my-mod                    # runs in-game test scenarios and migration/upgrade/save tests
 lab mod bench my-mod --budget-ms 1.0   # UPS cost over vanilla (+ subsystem breakdown on --verbose or budget fail)
@@ -41,6 +42,10 @@ set `FACTORIO_BIN`. Blender 4.2+ only for custom art. Same checks in GitHub Acti
 - **`lab mod check`**: info.json, Lua 5.2 and 2.x API traps in every file, locale syntax, then a headless
   data-stage load with `--check-unused-prototype-data` (catches misspelled or removed 1.1/2.0 prototype keys)
   and a sprite spec check against every PNG (missing files, frame counts, sheet sizes).
+- **`lab mod audit`**: deep Factorio 2.1 best-practices audit (`all|static|proto|engine|live`) covering
+  desync/lifecycle checks, `changelog.txt`, resolved prototypes (locale, shared tile layers, icons, recipes,
+  fluid boxes, spoilage, tech reachability), engine-native diagnostics, live headless player GUI +
+  `on_configuration_changed` + `request_translations()`, plus clean Mod Portal zip packaging (`package`).
 - **`lab mod inspect`**: dumps resolved `data.raw` after all data stages; lists every prototype your mod added,
   modified or removed vs vanilla, inspects any `type/name`, or diffs one prototype against another (`--diff`).
 - **`lab mod test`**: runs test scenarios (`--test-scenario`) and migration/upgrade/save tests (`--test-save`,
@@ -59,7 +64,7 @@ set `FACTORIO_BIN`. Blender 4.2+ only for custom art. Same checks in GitHub Acti
 - **`lab api`**: queries the 2.1 API reference that ships with the game, so agents stop guessing.
 - **GitHub Action (`action.yml`)**: drop-in CI for any base-game mod (caches headless Factorio, runs check,
   test, optional migration check and UPS budget, posts `$GITHUB_STEP_SUMMARY`).
-- **[skills/](skills/)**: agent skills for the 2.1 API, headless testing and Blender sprites.
+- **[skills/](skills/)**: agent skills for the 2.1 API, headless testing, mod auditing, and Blender sprites.
 
 ## The showcase: playable scenarios
 
