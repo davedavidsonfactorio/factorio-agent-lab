@@ -706,11 +706,14 @@ def test_engine_end_to_end_folder_to_zip_deps_check_audit_and_test(tmp_path: Pat
         },
     )
 
-    # 1. lab mod check --strict --locale --mods-dir (verifies zipped locale recognition too!)
-    rc = lab.main(["mod", "check", str(main), "--strict", "--locale", "--mods-dir", str(mdir)])
+    # 1. lab mod check --locale --mods-dir (verifies zipped locale recognition too; allow only
+    #    toolchain [luac-version] warning in CI environments where luac5.2 is not installed).
+    rc = lab.main(["mod", "check", str(main), "--locale", "--mods-dir", str(mdir)])
     out = capsys.readouterr().out
     assert rc == 0, out
     assert "dep-b 1.0.0 (zip)" in out
+    warn_lines = [ln for ln in out.splitlines() if ln.startswith(("WARN ", "ERROR "))]
+    assert all(ln.startswith("WARN [luac-version] ") for ln in warn_lines), out
 
     # 2. lab mod audit all --strict --ticks 60 --mods-dir (JSON stdout clean!)
     rc = lab.main(["mod", "audit", str(main), "all", "--strict", "--ticks", "60", "--mods-dir", str(mdir), "--json"])
@@ -735,9 +738,12 @@ def test_engine_mixed_tilde_cycle_loads_cleanly(tmp_path: Path, capsys):
     main = _make_mod_dir(tmp_path, "tilde-a", "1.0.0", dependencies=["base >= 2.1.0", "tilde-b >= 1.0.0"])
     _make_mod_dir(mdir, "tilde-b", "1.0.0", dependencies=["base >= 2.1.0", "~ tilde-a >= 1.0.0"])
 
-    rc = lab.main(["mod", "check", str(main), "--strict", "--mods-dir", str(mdir)])
+    rc = lab.main(["mod", "check", str(main), "--mods-dir", str(mdir), "--json"])
     out = capsys.readouterr().out
     assert rc == 0, out
+    chk = json.loads(out)
+    assert chk["ok"] is True and chk["data_stage_ok"] is True and chk["errors"] == 0
+    assert all(it["rule"] == "luac-version" for it in chk["issues"]), chk["issues"]
 
 
 @pytest.mark.engine
