@@ -68,9 +68,11 @@ be green before a maintainer reviews it.
 
 ## Repo map
 
-- `workbench/`: the engine. `lab.py` CLI, `test_runner.py`, `validator.py`, `audit.py`, `own_mod.py`, `api.py`, `art/`,
-  `harness/` (the in-game test kit, its own mod). Details in ARCHITECTURE.md.
-- `bin/lab`: runs `workbench/lab.py` from anywhere.
+- `src/factorio_agent_lab/`: the installable engine package (`lab.py` + `cli/`, `audit/`, `test_runner.py`,
+  `validator.py`, `own_mod.py`, `api.py`, `art/`, `harness/`, `baseline/`). Details in ARCHITECTURE.md.
+- `workbench/`: thin compatibility shims forwarding to `src/factorio_agent_lab/` for sibling-clone callers.
+- `pyproject.toml`: Hatchling package metadata (`lab` console script, bundles `skills/`).
+- `bin/lab`: runs the engine CLI from a repo checkout.
 - `examples/hello-mod/`: the smallest mod built on the engine.
 - `sandbox/mod/`: anthology host mod (`data.lua`, `lib/guard.lua`). Changes here affect every scenario.
 - `sandbox/scenarios/`: one folder per scenario; `_template` is the starter.

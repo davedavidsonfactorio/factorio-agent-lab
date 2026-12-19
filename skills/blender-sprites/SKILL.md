@@ -17,6 +17,7 @@ lab mod render my-mod art/<thing>.py --footprint 2x2 --quick --validate --emit-l
 lab mod art pack <render_dir> <gfx_dir> <preview_dir> --name <thing> --footprint 3x3 --sharpen 0.6 --validate
 lab mod art validate <gfx_dir> <thing>
 lab mod art compare <gfx_dir> <thing> --out <preview_dir>/<thing>-compare.png --footprint 3x3
+lab mod art diff <before> <after> --out <diff_dir> --max-rmse 0.5   # pixel-level visual regression gate (also: lab mod art-compare)
 # a sandbox scenario: sheets into sandbox/scenarios/<slug>/graphics/, previews into .../preview/
 lab render <slug> art/<thing>.py --name <slug>-<thing> --footprint 2x2 --quick --validate --emit-lua
 # look at contact.png in the preview folder, iterate, then the full render without --quick
@@ -44,7 +45,9 @@ and `--emit-lua` to print a `graphics_set` snippet.
 - Fill the footprint and stand tall (vanilla machines are 1.3 to 2.2 tiles high). Flat models look tiny.
 - One asymmetric feature (chimney, pipe, arm) so the silhouette is recognisable.
 - Working animation: 16 frames, seamless loop over `t in [0, 1)`; visible motion or a pulsing glow.
-- Materials: `workbench/art/materials.py` (ceramic, alloy, steel, stone, rust, glass, glow).
+- Materials: `art/materials.py` (ceramic, alloy, steel, stone, rust, glass, glow), optional procedural wear/grime
+  via `art/wear.py` (`WearProfile`, `apply_wear`, `M.alloy(..., wear=WearProfile(...))`), and reusable mechanical
+  primitives in `art/parts.py` (`beveled_housing`, `flanged_pipe`, `pipe_stub`, `vent_grille`, `bolted_plate`, `footing_pad`).
 
 ## GPU
 

@@ -14,14 +14,17 @@ import pytest
 
 import audit
 import common
+import compare as art_compare
 import lab
 import mod_builder
 import own_mod
 import pack
+import parts as art_parts
 import render
 import test_runner
 import validate
 import validator
+import wear as art_wear
 
 
 def _sig_shape(obj) -> list[tuple[str, inspect._ParameterKind, object]]:
@@ -35,6 +38,8 @@ def _sig_shape(obj) -> list[tuple[str, inspect._ParameterKind, object]]:
 
 def test_documented_engine_exports_exist():
     assert common.ENGINE_API_VERSION >= 4
+    for name in ("ENGINE_VERSION", "PKG_DIR", "ART_DIR", "is_repo_checkout", "skills_dir", "install_mode", "get_engine_info"):
+        assert hasattr(common, name), f"missing common.{name}"
 
     for name in (
         "Instance",
@@ -104,6 +109,13 @@ def test_documented_engine_exports_exist():
         assert hasattr(validate, name), f"missing art.validate.{name}"
 
     assert hasattr(render, "render_machine")
+
+    for name in ("CompareResult", "compare_images", "compare_dirs", "evaluate_regression_gates"):
+        assert hasattr(art_compare, name), f"missing art.compare.{name}"
+    for name in ("WearProfile", "apply_wear"):
+        assert hasattr(art_wear, name), f"missing art.wear.{name}"
+    for name in ("beveled_housing", "flanged_pipe", "pipe_stub", "pipe_stub_transform", "vent_grille", "bolted_plate", "footing_pad"):
+        assert hasattr(art_parts, name), f"missing art.parts.{name}"
 
     for name in (
         "main",

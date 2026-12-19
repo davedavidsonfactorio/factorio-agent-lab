@@ -255,6 +255,88 @@ def cmd_mod_art_compare(a) -> int:
     return 0
 
 
+def cmd_mod_art_diff(a) -> int:
+    from ..art import compare as art_compare
+
+    json_out = getattr(a, "json_out", False)
+    before = a.before
+    after = a.after
+    if not os.path.exists(before):
+        return _cli_err(f"art diff: path not found: {before}", json_out, code=2)
+    if not os.path.exists(after):
+        return _cli_err(f"art diff: path not found: {after}", json_out, code=2)
+    if os.path.isdir(before) != os.path.isdir(after):
+        return _cli_err("art diff: before and after must both be files or both be directories", json_out, code=2)
+    if a.pixel_tolerance < 0:
+        return _cli_err("art diff: --pixel-tolerance must be >= 0", json_out, code=2)
+
+    try:
+        if os.path.isdir(before):
+            results = art_compare.compare_dirs(
+                before,
+                after,
+                out_dir=a.out,
+                pixel_tolerance=a.pixel_tolerance,
+                tile_grid=a.tile_grid,
+            )
+        else:
+            diff_out = a.out
+            if diff_out and os.path.isdir(diff_out):
+                diff_out = os.path.join(diff_out, os.path.basename(after))
+            results = [
+                art_compare.compare_images(
+                    before,
+                    after,
+                    diff_out=diff_out,
+                    pixel_tolerance=a.pixel_tolerance,
+                    tile_grid=a.tile_grid,
+                )
+            ]
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        return _cli_err(f"art diff: {exc}", json_out, code=2)
+
+    ok, failures = art_compare.evaluate_regression_gates(
+        results,
+        fail_on_diff=a.fail_on_diff,
+        max_rmse=a.max_rmse,
+        max_changed_pct=a.max_changed_pct,
+        min_alpha_iou=a.min_alpha_iou,
+    )
+    if json_out:
+        print(json.dumps({
+            "ok": ok,
+            "failures": failures,
+            "results": [r.to_dict() for r in results],
+        }, indent=2))
+        return 0 if ok else 1
+
+    for r in results:
+        if r.status in ("identical", "changed"):
+            shift = f" shift={r.bbox_shift}" if r.bbox_shift is not None else ""
+            print(
+                f"  {r.status:13s} {r.path}: max_diff={r.max_diff} rmse={r.rmse:.4f} "
+                f"changed={r.changed_pixel_pct:.3f}% iou={r.alpha_iou:.4f}{shift}"
+            )
+        else:
+            print(f"  {r.status:13s} {r.path}")
+    for msg in failures:
+        print(f"FAIL: {msg}")
+    return 0 if ok else 1
+
+
+def _add_diff_args(p) -> None:
+    p.add_argument("before", help="baseline PNG file or sprite directory")
+    p.add_argument("after", help="candidate PNG file or sprite directory")
+    p.add_argument("--out", help="output PNG path (for files) or directory (for dirs) for 3-panel diff heatmaps")
+    p.add_argument("--fail-on-diff", action="store_true", help="exit 1 on any pixel or structural difference")
+    p.add_argument("--max-rmse", type=float, default=None, help="fail when RGBA RMSE exceeds this threshold")
+    p.add_argument("--max-changed-pct", type=float, default=None, help="fail when changed pixel %% exceeds this threshold")
+    p.add_argument("--min-alpha-iou", type=float, default=None, help="fail when silhouette alpha IoU drops below this")
+    p.add_argument("--pixel-tolerance", type=int, default=2, help="per-channel tolerance for changed_pixel_pct (default: 2)")
+    p.add_argument("--tile-grid", action="store_true", help="draw 64 px/tile grid on visual diff heatmaps")
+    p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
+
+
 def register_mod_art(msub, parser_class=None) -> None:
     p = msub.add_parser("render", help="run a Blender art script, pack sprites into <dir>/graphics")
     p.add_argument("dir")
@@ -309,3 +391,11 @@ def register_mod_art(msub, parser_class=None) -> None:
     ap_cmp.add_argument("--no-half-scale", action="store_true", help="omit the 32 px/tile row")
     ap_cmp.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     ap_cmp.set_defaults(fn=cmd_mod_art_compare)
+
+    ap_diff = asub.add_parser("diff", help="pixel-level visual diff and regression gate for PNGs or sprite dirs")
+    _add_diff_args(ap_diff)
+    ap_diff.set_defaults(fn=cmd_mod_art_diff)
+
+    ap_alias = msub.add_parser("art-compare", help="alias for `lab mod art diff`: compare two PNGs or sprite dirs")
+    _add_diff_args(ap_alias)
+    ap_alias.set_defaults(fn=cmd_mod_art_diff)

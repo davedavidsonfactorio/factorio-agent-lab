@@ -54,7 +54,17 @@ def _ao_noise_color(nt, bsdf, c0, c1, scale=6.0, detail=8.0, ao_dist=0.25, ao_fa
     return n
 
 
-def ceramic(name="lab_ceramic"):
+def _maybe_wear(mat, wear):
+    if wear is None:
+        return mat
+    if __package__:
+        from .wear import apply_wear
+    else:
+        from wear import apply_wear  # type: ignore[no-redef]
+    return apply_wear(mat, wear)
+
+
+def ceramic(name="lab_ceramic", *, wear=None):
     m, nt, b = _principled(name)
     c = PALETTE["ceramic"]
     dark = (c[0] * 0.78, c[1] * 0.78, c[2] * 0.75, 1.0)
@@ -65,10 +75,10 @@ def ceramic(name="lab_ceramic"):
     bump.inputs["Strength"].default_value = 0.08
     nt.links.new(n.outputs["Fac"], bump.inputs["Height"])
     nt.links.new(bump.outputs["Normal"], b.inputs["Normal"])
-    return m
+    return _maybe_wear(m, wear)
 
 
-def alloy(name="lab_alloy"):
+def alloy(name="lab_alloy", *, wear=None):
     m, nt, b = _principled(name)
     c = PALETTE["alloy"]
     dark = (c[0] * 0.65, c[1] * 0.65, c[2] * 0.68, 1.0)
@@ -79,20 +89,20 @@ def alloy(name="lab_alloy"):
     bump.inputs["Strength"].default_value = 0.15
     nt.links.new(n.outputs["Fac"], bump.inputs["Height"])
     nt.links.new(bump.outputs["Normal"], b.inputs["Normal"])
-    return m
+    return _maybe_wear(m, wear)
 
 
-def steel(name="lab_steel"):
+def steel(name="lab_steel", *, wear=None):
     m, nt, b = _principled(name)
     c = PALETTE["steel"]
     dark = (c[0] * 0.75, c[1] * 0.75, c[2] * 0.78, 1.0)
     _ao_noise_color(nt, b, dark, c, scale=14.0, detail=6.0, ao_dist=0.25, ao_fac=0.75)
     _set_in(b, "Metallic", 0.9)
     _set_in(b, "Roughness", 0.3)
-    return m
+    return _maybe_wear(m, wear)
 
 
-def stone(name="lab_stone"):
+def stone(name="lab_stone", *, wear=None):
     m, nt, b = _principled(name)
     c = PALETTE["stone"]
     dark = (c[0] * 0.5, c[1] * 0.5, c[2] * 0.55, 1.0)
@@ -102,10 +112,10 @@ def stone(name="lab_stone"):
     bump.inputs["Strength"].default_value = 0.5
     nt.links.new(n.outputs["Fac"], bump.inputs["Height"])
     nt.links.new(bump.outputs["Normal"], b.inputs["Normal"])
-    return m
+    return _maybe_wear(m, wear)
 
 
-def rust(name="lab_rust"):
+def rust(name="lab_rust", *, wear=None):
     m, nt, b = _principled(name)
     c = PALETTE["rust"]
     dark = (c[0] * 0.45, c[1] * 0.4, c[2] * 0.4, 1.0)
@@ -115,7 +125,7 @@ def rust(name="lab_rust"):
     bump.inputs["Strength"].default_value = 0.45
     nt.links.new(n.outputs["Fac"], bump.inputs["Height"])
     nt.links.new(bump.outputs["Normal"], b.inputs["Normal"])
-    return m
+    return _maybe_wear(m, wear)
 
 
 def glass(name="lab_glass", tint=None):

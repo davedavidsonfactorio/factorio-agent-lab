@@ -8,14 +8,14 @@ checks it: the mod loads, its in-game tests pass, its UPS cost stays in budget, 
 sheets. Plus the 2.1 API reference and agent skills, so the agent stops writing 1.1 code.
 
 ```bash
-git clone https://github.com/davedavidsonfactorio/factorio-agent-lab ~/factorio-agent-lab
-python3 -m pip install -r ~/factorio-agent-lab/requirements.txt
-export PATH="$HOME/factorio-agent-lab/bin:$PATH"
+# Install via pipx / uv / pip (or clone + add bin/ to PATH)
+pipx install git+https://github.com/davedavidsonfactorio/factorio-agent-lab.git
+lab skills install                     # installs bundled 2.1 agent skills (~/.agents/skills)
 
-lab doctor                        # which Factorio, luac and Blender it found
-lab mod new my-mod                # or point it at your existing mod folder
+lab doctor                             # which Factorio, luac, skills, and Blender it found
+lab mod new my-mod                     # or point it at your existing mod folder
 lab mod check my-mod --strict --locale # lints Lua, loads headless, checks sprites, unused fields, locale
-lab mod audit my-mod                   # best-practices audit (static, proto, engine, live GUI)
+lab mod audit my-mod                   # best-practices audit (static, proto, engine, live GUI; --summary/--sarif)
 lab mod audit my-mod package           # validates release metadata and builds a clean Mod Portal zip
 lab mod inspect my-mod                 # diff your data.raw prototypes against vanilla (or inspect one type/name)
 lab mod test my-mod                    # runs in-game test scenarios and migration/upgrade/save tests
@@ -59,9 +59,11 @@ set `FACTORIO_BIN`. Blender 4.2+ only for custom art. Same checks in GitHub Acti
 - **`lab mod preview`**: renders a deterministic headless mapgen PNG (`--generate-map-preview`, data-stage
   `autoplace` only; `control.lua` `on_init` terrain/map edits are not run) and reports entity/resource
   quantities (`--quantities`). `lab doctor` and `lab mod check|audit|inspect|test|bench|preview` support `--json`.
-- **`lab mod render`**: runs your Blender script with a camera calibrated against vanilla sprites (45 degree
-  ortho, sun from the left) on Cycles with the best GPU backend it finds, then packs sprite sheets, shadow,
-  icon and previews.
+- **`lab mod render` & `lab mod art`**: runs your Blender script with a camera calibrated against vanilla
+  sprites (45 degree ortho, sun from the left) on Cycles with the best GPU backend it finds, then packs
+  sprite sheets, shadow, icon and previews; `lab mod art validate|compare|diff` validates sprite hygiene,
+  composites vanilla comparisons, and gates pixel-level visual regressions.
+- **`lab skills`**: discovers, inspects, and crash-safely installs bundled agent skills (`lab skills path|list|install`).
 - **`lab api`**: queries the 2.1 API reference that ships with the game, so agents stop guessing.
 - **GitHub Action (`action.yml`)**: drop-in CI for any base-game mod (caches headless Factorio, runs check,
   optional audit, test, optional migration check and UPS budget, posts `$GITHUB_STEP_SUMMARY`).

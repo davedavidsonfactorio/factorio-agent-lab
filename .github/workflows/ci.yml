@@ -35,7 +35,103 @@ jobs:
       - name: Guard unit tests (pure Lua)
         run: lua5.2 tests/lua/test_guard.lua
       - name: Python unit tests (no engine)
-        run: python3 -m pytest -q -m "not engine" --ignore=tests/test_engine.py
+        run: python3 -m pytest -q -m "not engine and not blender" --ignore=tests/test_engine.py
+
+  packaging:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install build & test dependencies
+        run: pip install -r requirements.txt build
+      - name: Verify clone-only mode & workbench shims
+        run: |
+          PYTHONPATH=workbench python3 -c "import common, test_runner, validator, audit; assert common.ENGINE_API_VERSION >= 4 and common.is_repo_checkout()"
+          python3 workbench/lab.py doctor --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['install_mode']=='checkout' and 'ok' in d and 'ready' in d"
+      - name: Build wheel and sdist
+        run: python3 -m build
+      - name: Verify wheel install outside repo cwd
+        run: |
+          python3 -m venv /tmp/venv-whl
+          /tmp/venv-whl/bin/pip install dist/*.whl
+          (cd /tmp && unset PYTHONPATH && \
+            /tmp/venv-whl/bin/python -c "import importlib.util; assert importlib.util.find_spec('common') is None" && \
+            /tmp/venv-whl/bin/lab doctor --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['install_mode']=='wheel'" && \
+            test -f "$(/tmp/venv-whl/bin/lab skills path)/mod-audit/SKILL.md" && \
+            /tmp/venv-whl/bin/lab skills install --dest /tmp/wheel-skills --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and all(r['mode']=='copy' for r in d['results'])" && \
+            /tmp/venv-whl/bin/lab mod new /tmp/whl-mod --json >/dev/null && \
+            /tmp/venv-whl/bin/lab mod audit /tmp/whl-mod static --json >/dev/null && \
+            set +e && /tmp/venv-whl/bin/lab build; rc=$?; set -e; test "$rc" -eq 2)
+      - name: Verify sdist round-trip & editable install
+        run: |
+          python3 -m venv /tmp/venv-sdist
+          /tmp/venv-sdist/bin/pip install dist/*.tar.gz
+          (cd /tmp && unset PYTHONPATH && \
+            /tmp/venv-sdist/bin/lab doctor --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['install_mode']=='wheel'" && \
+            test -f "$(/tmp/venv-sdist/bin/lab skills path)/mod-audit/SKILL.md")
+          python3 -m venv /tmp/venv-edit
+          /tmp/venv-edit/bin/pip install -e ".[dev]"
+          (cd /tmp && unset PYTHONPATH && \
+            /tmp/venv-edit/bin/lab doctor --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['install_mode']=='editable'")
+
+  art-smoke:
+    runs-on: ubuntu-latest
+    env:
+      BLENDER_VERSION: "4.2.9"
+      BLENDER_SHA256: "dfbc127a7d28f9c2175b23bf9d6701b2855f31eedfb391f9a6e60adb24572846"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check whether art/CLI/packaging files changed (on PRs)
+        id: filter
+        if: github.event_name == 'pull_request'
+        run: |
+          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" | grep -qE '^(src/factorio_agent_lab/(art|cli)/|workbench/art/|tests/test_art|tests/fixtures/art/|pyproject\.toml|\.github/workflows/ci\.yml)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v7
+        if: github.event_name != 'pull_request' || steps.filter.outputs.run == 'true'
+        with:
+          python-version: "3.12"
+      - name: Install Python deps & headless Blender system libs
+        if: github.event_name != 'pull_request' || steps.filter.outputs.run == 'true'
+        run: |
+          pip install -r requirements.txt
+          sudo apt-get update -q && sudo apt-get install -y -q \
+            libx11-6 libxi6 libxxf86vm1 libxfixes3 libxrender1 libgl1 libsm6 libice6 libxkbcommon0
+      - name: Cache Blender ${{ env.BLENDER_VERSION }} LTS
+        if: github.event_name != 'pull_request' || steps.filter.outputs.run == 'true'
+        id: blender-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/blender-${{ env.BLENDER_VERSION }}
+          key: blender-lts-v1-${{ env.BLENDER_VERSION }}
+      - name: Download & SHA-256 verify Blender ${{ env.BLENDER_VERSION }} LTS
+        if: (github.event_name != 'pull_request' || steps.filter.outputs.run == 'true') && steps.blender-cache.outputs.cache-hit != 'true'
+        run: |
+          tarball="blender-${BLENDER_VERSION}-linux-x64.tar.xz"
+          curl -fsSL --retry 3 -o "/tmp/${tarball}" \
+            "https://download.blender.org/release/Blender4.2/${tarball}"
+          echo "${BLENDER_SHA256}  /tmp/${tarball}" | sha256sum -c -
+          mkdir -p "$HOME/blender-${BLENDER_VERSION}"
+          tar -xJf "/tmp/${tarball}" --strip-components=1 -C "$HOME/blender-${BLENDER_VERSION}"
+          rm -f "/tmp/${tarball}"
+      - name: Run fail-closed headless Blender CPU Cycles smoke test
+        if: github.event_name != 'pull_request' || steps.filter.outputs.run == 'true'
+        run: |
+          BLENDER_BIN="$HOME/blender-${BLENDER_VERSION}/blender"
+          "$BLENDER_BIN" --version | grep -q "Blender ${BLENDER_VERSION}"
+          LAB_REQUIRE_BLENDER=1 LAB_CYCLES_DEVICE=CPU BLENDER_BIN="$BLENDER_BIN" \
+            python3 -m pytest -q -rs -m blender
 
   engine:
     needs: lint
