@@ -13,6 +13,7 @@ from . import common
 import re
 import shutil
 import subprocess
+import zipfile
 from dataclasses import dataclass
 
 from .common import HOST_MOD, MOD_NAME, ROOT, SCENARIOS, SLUG_RE, TEMPLATE, list_scenarios
@@ -600,18 +601,88 @@ VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 MOD_SKIP_DIRS = {"__pycache__", "node_modules"}
 
 
-def read_info(mod_dir: str) -> dict:
-    """info.json of a mod folder; raises FileNotFoundError / ValueError with a readable message."""
-    path = os.path.join(mod_dir, "info.json")
+def _is_zip_mod(path: str) -> bool:
+    return os.path.isfile(path) and path.lower().endswith(".zip")
+
+
+def _validate_zip_member(raw: str, zip_path: str) -> list[str]:
+    """Validate a zip member path against zip-slip (.., backslashes, leading /, drive letters, NUL)."""
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise ValueError(f"{zip_path}: unsafe zip member path {raw!r}")
+    if "\\" in raw or raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        raise ValueError(f"{zip_path}: unsafe zip member path {raw!r}")
+    trimmed = raw.rstrip("/")
+    if not trimmed:
+        raise ValueError(f"{zip_path}: unsafe zip member path {raw!r}")
+    parts = trimmed.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"{zip_path}: unsafe zip member path {raw!r}")
+    return parts
+
+
+def _inspect_mod_zip(zf: zipfile.ZipFile, zip_path: str) -> tuple[str, str]:
+    """Validate all zip members and return (top_dir, '<top_dir>/info.json')."""
+    top_dirs: set[str] = set()
+    info_members: list[str] = []
+    root_files: list[str] = []
+    for zi in zf.infolist():
+        parts = _validate_zip_member(zi.filename, zip_path)
+        is_dir = zi.is_dir() or zi.filename.endswith("/")
+        if len(parts) == 1 and not is_dir:
+            root_files.append(zi.filename)
+        else:
+            top_dirs.add(parts[0])
+        if len(parts) == 2 and parts[1] == "info.json" and not is_dir:
+            info_members.append(zi.filename)
+    if root_files:
+        raise ValueError(
+            f"{zip_path}: mod zip must contain a single top-level directory (found root file {root_files[0]!r})"
+        )
+    if not info_members:
+        raise ValueError(f"{zip_path}: mod zip has no <top>/info.json")
+    if len(info_members) > 1:
+        raise ValueError(f"{zip_path}: ambiguous info.json in zip ({', '.join(info_members)})")
+    if len(top_dirs) != 1:
+        raise ValueError(
+            f"{zip_path}: mod zip must contain a single top-level directory, found {', '.join(sorted(top_dirs))}"
+        )
+    return next(iter(top_dirs)), info_members[0]
+
+
+def _validate_info_dict(info: object, label: str) -> dict:
+    if not isinstance(info, dict) or not isinstance(info.get("name"), str):
+        raise ValueError(f"{label}: needs a string 'name'")
+    name = info["name"]
+    if not name.strip() or name in (".", "..") or any(ch in name for ch in ("\x00", "/", "\\", ":")):
+        raise ValueError(f"{label}: invalid mod name {name!r}")
+    return info
+
+
+def read_info(mod_path: str) -> dict:
+    """info.json of a mod folder or .zip archive; raises FileNotFoundError / ValueError with a readable message."""
+    if _is_zip_mod(mod_path):
+        try:
+            with zipfile.ZipFile(mod_path, "r") as zf:
+                _, info_member = _inspect_mod_zip(zf, mod_path)
+                raw_bytes = zf.read(info_member)
+        except (zipfile.BadZipFile, OSError) as e:
+            raise ValueError(f"{mod_path}: unreadable zip archive: {e}") from e
+        try:
+            text = raw_bytes.decode("utf-8-sig")
+            info = json.loads(text)
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise ValueError(f"{mod_path}!{info_member}: invalid JSON: {e}") from e
+        return _validate_info_dict(info, f"{mod_path}!{info_member}")
+
+    path = os.path.join(mod_path, "info.json")
     if not os.path.isfile(path):
-        raise FileNotFoundError(f"{mod_dir} has no info.json: point lab at the folder that holds it")
+        raise FileNotFoundError(f"{mod_path} has no info.json: point lab at the folder that holds it")
     try:
-        info = json.load(open(path, encoding="utf-8-sig"))
+        with open(path, encoding="utf-8-sig") as fh:
+            info = json.load(fh)
     except json.JSONDecodeError as e:
         raise ValueError(f"{path}: invalid JSON: {e}") from e
-    if not isinstance(info, dict) or not isinstance(info.get("name"), str):
-        raise ValueError(f"{path}: needs a string 'name'")
-    return info
+    return _validate_info_dict(info, path)
 
 
 def _mod_assets(path: str, rel: str, mod_name: str, mod_dir: str, issues: list[Issue]) -> None:
@@ -728,26 +799,50 @@ def derive_proto_categories() -> tuple[tuple[str, ...], tuple[str, ...]]:
     return items, entities
 
 
-def parse_locale_dir(mod_dir: str, lang: str = "en") -> dict[str, set[str]]:
-    """Read `locale/<lang>/*.cfg` files under mod_dir into `{section: {keys}}`."""
-    locale_dir = os.path.join(mod_dir, "locale", lang)
+def _parse_locale_lines(lines, sections: dict[str, set[str]]) -> None:
+    section: str | None = None
+    for raw in lines:
+        s = raw.strip()
+        if not s or s.startswith(("#", ";")):
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            section = s[1:-1].strip()
+            sections.setdefault(section, set())
+            continue
+        if "=" in s and section is not None:
+            sections[section].add(s.split("=", 1)[0].strip())
+
+
+def parse_locale_dir(mod_path: str, lang: str = "en") -> dict[str, set[str]]:
+    """Read `locale/<lang>/*.cfg` files under a mod folder or .zip archive into `{section: {keys}}`."""
     sections: dict[str, set[str]] = {}
+    if _is_zip_mod(mod_path):
+        try:
+            with zipfile.ZipFile(mod_path, "r") as zf:
+                top_dir, _ = _inspect_mod_zip(zf, mod_path)
+                cfg_members: list[tuple[str, zipfile.ZipInfo]] = []
+                for zi in zf.infolist():
+                    if zi.is_dir() or zi.filename.endswith("/"):
+                        continue
+                    parts = zi.filename.rstrip("/").split("/")
+                    if len(parts) == 4 and parts[0] == top_dir and parts[1] == "locale" and parts[2] == lang and parts[3].endswith(".cfg"):
+                        cfg_members.append((parts[3], zi))
+                cfg_members.sort(key=lambda item: item[0])
+                for _, zi in cfg_members:
+                    text = zf.read(zi).decode("utf-8-sig", errors="replace")
+                    _parse_locale_lines(text.splitlines(), sections)
+        except (zipfile.BadZipFile, OSError) as e:
+            raise ValueError(f"{mod_path}: unreadable zip archive: {e}") from e
+        return sections
+
+    locale_dir = os.path.join(mod_path, "locale", lang)
     if not os.path.isdir(locale_dir):
         return sections
     for fn in sorted(os.listdir(locale_dir)):
         if not fn.endswith(".cfg"):
             continue
-        section: str | None = None
-        for raw in open(os.path.join(locale_dir, fn), encoding="utf-8-sig", errors="replace"):
-            s = raw.strip()
-            if not s or s.startswith(("#", ";")):
-                continue
-            if s.startswith("[") and s.endswith("]"):
-                section = s[1:-1].strip()
-                sections.setdefault(section, set())
-                continue
-            if "=" in s and section is not None:
-                sections[section].add(s.split("=", 1)[0].strip())
+        with open(os.path.join(locale_dir, fn), encoding="utf-8-sig", errors="replace") as fh:
+            _parse_locale_lines(fh, sections)
     return sections
 
 

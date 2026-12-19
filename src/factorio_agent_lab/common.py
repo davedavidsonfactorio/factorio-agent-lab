@@ -296,6 +296,28 @@ def scenario_dir(slug: str) -> str:
     return os.path.join(SCENARIOS, slug)
 
 
+def user_mods_dir() -> str:
+    """Locate the user's Factorio mods directory across macOS, Windows, and Linux (standard, Snap, Flatpak)."""
+    system = platform.system()
+    if system == "Darwin":
+        return os.path.expanduser("~/Library/Application Support/factorio/mods")
+    if system == "Windows":
+        appdata = os.environ.get("APPDATA") or os.path.expanduser("~/AppData/Roaming")
+        return os.path.join(appdata, "Factorio", "mods")
+    candidates = [
+        os.path.expanduser("~/.factorio/mods"),
+        os.path.expanduser("~/snap/steam/common/.factorio/mods"),
+        os.path.expanduser("~/.var/app/com.valvesoftware.Steam/.factorio/mods"),
+    ]
+    for path in candidates:
+        if os.path.isfile(os.path.join(path, "mod-list.json")):
+            return path
+    for path in candidates:
+        if os.path.isdir(path):
+            return path
+    return candidates[0]
+
+
 def list_scenarios(include_template: bool = False) -> list[str]:
     out = []
     for name in sorted(os.listdir(SCENARIOS)):

@@ -24,14 +24,15 @@ arguments, not the other way round.
 | `workbench/*.py` | thin 6-line `sys.modules` alias shims preserving sibling-clone imports (`PYTHONPATH=workbench`, `python3 workbench/lab.py`) | both |
 | `action.yml` | composite GitHub Action: caches Factorio headless and runs `lab mod check/audit/test/bench` | own mod |
 | `src/factorio_agent_lab/lab.py` + `cli/` | modular CLI facade (`doctor`, `skills`, `sandbox`, `mod_core`, `mod_audit`, `mod_test`, `mod_art`) | both |
-| `src/factorio_agent_lab/test_runner.py` | throwaway instances (`Instance`), `test_scenario`, `test_save`, `benchmark_mod`, `benchmark_paired`, `benchmark_configs`, `generate_map_preview`, `load_data_stage`, `run_mod`, verbose timing & log parsing | both |
-| `src/factorio_agent_lab/validator.py` | static checks: `lint_lua`, `lint_mod`, `check_sprite_specs`, `check_unused_prototype_data`; sandbox contract `lint_scenario`, `check_scope` | both / sandbox |
-| `src/factorio_agent_lab/audit/` | modular 5-pass best-practices audit & Mod Portal packager (`core`, `ownership`, `changelog`, `static`, `proto`, `proto_helpers`, `engine`, `live`, `package`) | own mod |
+| `src/factorio_agent_lab/test_runner.py` | throwaway instances (`Instance`, folder & `.zip` staging with rollback-safe `swap_mod`), `test_scenario`, `test_save`, `benchmark_mod`, `benchmark_paired`, `benchmark_configs`, `generate_map_preview`, `load_data_stage`, `run_mod`, verbose timing & log parsing | both |
+| `src/factorio_agent_lab/deps.py` | `info.json` dependency parser (`parse_dependency`), local folder/`.zip` indexer (`index_mods_dir`), built-in version reader (`read_builtin_mod_versions`), and deterministic backtracking resolver (`resolve_mod_dependencies`) for `--mods-dir` / `--resolve-deps` | own mod |
+| `src/factorio_agent_lab/validator.py` | static checks: `read_info` & `parse_locale_dir` (folder & `.zip`), `lint_lua`, `lint_mod`, `check_sprite_specs`, `check_unused_prototype_data`; sandbox contract `lint_scenario`, `check_scope` | both / sandbox |
+| `src/factorio_agent_lab/audit/` | modular 5-pass best-practices audit & Mod Portal packager (`core`, `ownership`, `changelog`, `static` with `control.lua` `require()` graph discovery, `proto`, `proto_helpers`, `engine`, `live`, `package`) | own mod |
 | `src/factorio_agent_lab/own_mod.py` | your-mod helpers: test discovery (`test.json`), generated `agent-lab-tests` & `agent-lab-settings` mods, prototype inspection/diffing, `lab mod new` scaffold | own mod |
 | `src/factorio_agent_lab/harness/` | the in-game test kit, as its own mod `agent-lab-harness`; enabled in every test instance | both |
 | `src/factorio_agent_lab/api.py` | `lab api`: queries the API reference (`doc-html/`, JSON) and vanilla Lua that ship with the game | both |
 | `src/factorio_agent_lab/art/` | Blender pipeline: `camera`, `materials`, `cycles_gpu`, `render` (multi-pass), `pack` (sheets, auxiliary glow/tint passes, shadow, icon, `info.lua`, previews), `validate` (sprite checks, vanilla discovery, 64+32 px/tile comparison sheets), `compare` (pixel-level regression diff & heatmaps), `wear` (procedural wear/grime hooks), `parts` (reusable industrial primitives) | both |
-| `src/factorio_agent_lab/common.py` | paths, ownership-verified `is_repo_checkout()`, `skills_dir()`, `install_mode()`, `get_engine_info()`, Factorio/Blender discovery | both |
+| `src/factorio_agent_lab/common.py` | paths, `user_mods_dir()`, ownership-verified `is_repo_checkout()`, `skills_dir()`, `install_mode()`, `get_engine_info()`, Factorio/Blender discovery | both |
 | `src/factorio_agent_lab/mod_builder.py` | stages `sandbox/` into the anthology mod, packages the release zip | sandbox |
 | `src/factorio_agent_lab/baseline/` | the empty `lab-baseline` scenario, the anthology's UPS reference | sandbox |
 | `sandbox/mod/` | the anthology host mod: `data.lua`, `lib/guard.lua` (isolation guard), `lib/harness.lua` (re-export) | sandbox |

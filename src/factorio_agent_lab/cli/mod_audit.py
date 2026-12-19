@@ -18,6 +18,8 @@ _AUDIT_FLAG_SPECS = (
     ("ticks", "--ticks", lambda a: getattr(a, "ticks", None) is not None),
     ("out", "--out", lambda a: getattr(a, "out", None) is not None),
     ("with_mods", "--with", lambda a: bool(getattr(a, "with_mods", None))),
+    ("mods_dirs", "--mods-dir", lambda a: bool(getattr(a, "mods_dirs", None))),
+    ("resolve_deps", "--resolve-deps", lambda a: bool(getattr(a, "resolve_deps", False))),
     ("space_age", "--space-age", lambda a: bool(getattr(a, "space_age", False))),
     ("settings", "--settings", lambda a: bool(getattr(a, "settings", None))),
     ("setting", "--setting", lambda a: bool(getattr(a, "setting", None))),
@@ -26,10 +28,10 @@ _AUDIT_FLAG_SPECS = (
 _AUDIT_MODE_ALLOWED = {
     "static": frozenset(),
     "package": frozenset({"out"}),
-    "proto": frozenset({"prefix", "verify_prefix", "with_mods", "space_age", "settings", "setting"}),
-    "engine": frozenset({"prefix", "all_mods", "prefix_only", "with_mods", "space_age", "settings", "setting"}),
-    "live": frozenset({"prefix", "ticks", "with_mods", "space_age", "settings", "setting"}),
-    "all": frozenset({"prefix", "verify_prefix", "all_mods", "prefix_only", "ticks", "with_mods", "space_age", "settings", "setting"}),
+    "proto": frozenset({"prefix", "verify_prefix", "with_mods", "mods_dirs", "resolve_deps", "space_age", "settings", "setting"}),
+    "engine": frozenset({"prefix", "all_mods", "prefix_only", "with_mods", "mods_dirs", "resolve_deps", "space_age", "settings", "setting"}),
+    "live": frozenset({"prefix", "ticks", "with_mods", "mods_dirs", "resolve_deps", "space_age", "settings", "setting"}),
+    "all": frozenset({"prefix", "verify_prefix", "all_mods", "prefix_only", "ticks", "with_mods", "mods_dirs", "resolve_deps", "space_age", "settings", "setting"}),
 }
 
 

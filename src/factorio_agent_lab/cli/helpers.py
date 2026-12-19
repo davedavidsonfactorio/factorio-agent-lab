@@ -78,7 +78,14 @@ def _cli_err(msg: str, json_out: bool = False, code: int = 2) -> int:
 
 
 def _mods_from(a, json_out: bool = False) -> dict[str, str] | None:
-    """{name: dir} for the mod under test (first) and every --with mod, from their info.json."""
+    """{name: path} for the mod under test (first), every --with mod, and optionally resolved deps."""
+    if os.path.isfile(a.dir) and a.dir.lower().endswith(".zip"):
+        _cli_err(
+            f"mod: {a.dir}: primary target must be a mod folder, not a .zip archive "
+            "(.zip archives are supported for --with and resolved dependencies)",
+            json_out,
+        )
+        return None
     mods = {}
     for d in [a.dir, *(a.with_mods or [])]:
         try:
@@ -96,6 +103,36 @@ def _mods_from(a, json_out: bool = False) -> dict[str, str] | None:
             _cli_err(f"mod: {mods[name]} and {path} are both named '{name}'; Factorio can load only one", json_out)
             return None
         mods[name] = path
+
+    mods_dirs = list(getattr(a, "mods_dirs", None) or [])
+    resolve_deps = bool(getattr(a, "resolve_deps", False))
+    if mods_dirs or resolve_deps:
+        from .. import deps
+
+        search_dirs = mods_dirs or [common.user_mods_dir()]
+        for sdir in search_dirs:
+            if not os.path.isdir(sdir):
+                _cli_err(f"mod: --mods-dir not found: {sdir}", json_out, code=2)
+                return None
+        fv, builtins = deps.read_builtin_mod_versions(getattr(a, "factorio", None))
+        main_name = next(iter(mods))
+        explicit_with = {k: v for k, v in mods.items() if k != main_name}
+        try:
+            resolved = deps.resolve_mod_dependencies(
+                mods[main_name],
+                explicit_with,
+                search_dirs,
+                space_age=bool(getattr(a, "space_age", False)),
+                factorio_version=fv,
+                builtin_versions=builtins or None,
+            )
+        except deps.DependencyResolutionError as e:
+            _cli_err(f"mod: {e}", json_out, code=2)
+            return None
+        if not json_out:
+            for note in resolved.notes:
+                print(f"deps: {note}")
+        return resolved.mods
     return mods
 
 
@@ -149,8 +186,13 @@ def _render_args(p) -> None:
 
 def common_mod_args(p) -> None:
     p.add_argument("dir", help="mod folder (holds info.json)")
-    p.add_argument("--with", dest="with_mods", action="append", metavar="DIR",
-                   help="another mod folder to enable alongside (a dependency, a companion mod); repeatable")
+    p.add_argument("--with", dest="with_mods", action="append", metavar="PATH",
+                   help="another mod folder or .zip to enable alongside (a dependency, a companion mod); repeatable")
+    p.add_argument("--mods-dir", dest="mods_dirs", action="append", metavar="DIR",
+                   help="local directory to search for mod folders and .zip dependencies declared in info.json; "
+                   "repeatable (enables dependency auto-resolution)")
+    p.add_argument("--resolve-deps", action="store_true",
+                   help="auto-resolve info.json dependencies from --mods-dir (or your Factorio mods directory when omitted)")
     p.add_argument("--space-age", action="store_true", help="load the DLC mods too (local only: the free "
                    "headless server is base game only)")
     p.add_argument("--settings", metavar="FILE",

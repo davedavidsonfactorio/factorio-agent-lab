@@ -116,7 +116,15 @@ build a clean `<name>_<version>.zip` automatically without `lab-tests/`, `lab-pr
   stamp starting zones at runtime).
 - **Machine-readable output (`--json`)**: supported on `lab doctor`, `lab mod check`, `lab mod audit`, `lab mod inspect`,
   `lab mod test`, `lab mod bench`, `lab mod preview`, and `lab mod art pack|validate|compare` for automated agent loops and workflows.
-- `--with ../other-mod`: enable another mod alongside (a dependency, or a companion test mod); repeatable.
+- `--with ../other-mod` (or `--with path/to/dep_1.0.0.zip`): enable another mod folder or `.zip` alongside (a
+  dependency, or a companion test mod); repeatable.
+- **Local dependency auto-resolution (`--mods-dir DIR`, `--resolve-deps`)**: works on `check`, `audit`
+  (`proto`/`engine`/`live`/`all`), `inspect`, `test`, `bench`, and `preview`. Walks `info.json` dependencies
+  transitively using a deterministic backtracking solver (supporting folders and `.zip` archives, all Factorio
+  prefixes `""`/`~`/`?`/`(?)`/`!`, `factorio_version` and built-in version checks, and separate presence vs
+  load-order cycle detection). Pass `--mods-dir DIR` (repeatable) to search specific local directories, or
+  `--resolve-deps` alone to search your local Factorio mods directory (`common.user_mods_dir()`). Explicit
+  `--with` entries remain pinned.
 - `--space-age`: load the DLC mods too. Local only: the free headless server CI uses is base game only.
 - `lab mod test my-mod --only smoke --keep`: one test, and keep the throwaway instance for its log.
 - `--summary "$GITHUB_STEP_SUMMARY"` on `mod test` and `mod bench`: a markdown table for CI.
@@ -184,9 +192,12 @@ Ideas and friction reports are welcome: open an issue with the "Tried it on my m
 Run `lab mod audit path/to/mod` (defaults to `all`, running `static` + `proto` + `engine` + `live` with a shared data-stage dump) or select an individual pass:
 
 - `lab mod audit path/to/mod static` runs without a Factorio install. It checks
-  `changelog.txt` when present and scans `control.lua` and `scripts/**/*.lua` for
-  unsafe load handlers, duplicate event registrations and mutable state outside
-  storage. It also warns about missing migration and build event handlers.
+  `changelog.txt` when present and discovers control-stage Lua files by walking
+  static `require()` calls starting from `control.lua` (so layouts using `script/`,
+  `backend/`, `ui/`, or root-level helpers are audited alongside `scripts/`),
+  checking for unsafe load handlers, duplicate event registrations and mutable
+  state outside storage. It also warns about missing migration and build event
+  handlers.
 - `lab mod audit path/to/mod proto` loads the data stage in headless Factorio and
   checks owned prototypes for English locale coverage, shared tile layers, missing
   icons, recipe crafter/fluid-box/spoilage/reachability issues, entity collision

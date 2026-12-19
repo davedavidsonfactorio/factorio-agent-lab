@@ -23,7 +23,11 @@ lab mod audit my-mod package [--out dist]    # validate info.json/changelog/thum
 ```
 
 Common options for `all`, `proto`, `engine`, and `live`:
-- `--with DIR` (repeatable): enable companion/dependency mods alongside the target mod.
+- `--with PATH` (repeatable): enable companion/dependency mod folders or `.zip` archives alongside the target mod.
+- `--mods-dir DIR` (repeatable): search local directories for folder and `.zip` dependencies declared in `info.json`
+  and resolve them transitively (enables auto-resolution).
+- `--resolve-deps`: auto-resolve `info.json` dependencies from `--mods-dir` (or the local Factorio mods directory
+  when `--mods-dir` is omitted). Not supported in `static` or `package` modes.
 - `--space-age`: enable Space Age DLC mods locally (free Linux headless CI is base game only).
 - `--settings FILE` / `--setting KEY=VALUE`: apply mod setting overrides identically to target and baseline dumps.
 - `--prefix P`: fast single-dump ownership path selecting prototypes starting with `P`. Omit `--prefix` to diff
@@ -35,6 +39,9 @@ Common options for `all`, `proto`, `engine`, and `live`:
 ## What each pass catches
 
 1. **`static`** (no Factorio install)
+   - Discovers control-stage files by walking static `require()` calls from `control.lua` (supporting arbitrary
+     folder layouts such as `script/`, `backend/`, `ui/`, and self-prefixed `__<mod>__/` requires while excluding
+     data/settings/unreferenced files and escaping symlinks).
    - Duplicate top-level `script.on_event` / `script.on_nth_tick` registrations (later calls silently overwrite).
    - Unsafe `script.on_load` handlers (`game.`, `rendering.`, `storage` writes, `table.insert/remove/sort` on
      `storage` or local aliases of `storage`).

@@ -34,8 +34,10 @@ import signal
 import statistics
 import subprocess
 import tempfile
+import uuid
 from dataclasses import dataclass, field
 
+from . import validator
 from .common import factorio_root, BASELINE, DLC_MODS, HARNESS_MOD, HARNESS_NAME, MOD_NAME, SETTINGS_MOD_NAME, find_factorio
 
 _RESULT = re.compile(r"LAB-TEST (PASS|FAIL) (\S+) ?(.*)")
@@ -149,12 +151,54 @@ def _remove_mod_entry(path: str) -> None:
         shutil.rmtree(path)
 
 
+def _validate_mod_spec(name: str, src: str, files: dict[str, str] | None = None) -> tuple[str, bool]:
+    """Validate mod name, source path, and zip info.json BEFORE any filesystem mutation.
+
+    Returns `(dest_entry_name, is_zip)` where `dest_entry_name` is a single validated filename inside mods/."""
+    _validate_mod_name(name)
+    if os.path.isfile(src):
+        if not src.lower().endswith(".zip"):
+            raise ValueError(f"mod source for '{name}' must be a directory or .zip archive, got file: {src}")
+        if files:
+            raise ValueError(f"mod_files: cannot inject files into zipped mod '{name}' ({src})")
+        info = validator.read_info(src)
+        info_name = info.get("name")
+        if not isinstance(info_name, str) or info_name != name:
+            raise ValueError(
+                f"zipped mod {src}: info.json name {info_name!r} does not match expected mod name {name!r}"
+            )
+        if not validator.MOD_NAME_RE.match(info_name):
+            raise ValueError(
+                f"zipped mod {src}: invalid mod name {info_name!r} (must match {validator.MOD_NAME_RE.pattern})"
+            )
+        _validate_mod_name(info_name)
+        version = info.get("version")
+        if not isinstance(version, str) or not validator.VERSION_RE.match(version):
+            raise ValueError(f"zipped mod {src}: invalid version {version!r} (expected X.Y.Z)")
+        dest_name = f"{info_name}_{version}.zip"
+        _validate_mod_name(dest_name)
+        return dest_name, True
+    if os.path.isdir(src):
+        return name, False
+    raise FileNotFoundError(f"mod source for '{name}' not found: {src}")
+
+
 def _install_mod_entry(src: str, dst: str, files: dict[str, str] | None = None,
-                       allow_replace: bool = False) -> None:
+                       allow_replace: bool = False, *, is_zip: bool | None = None) -> None:
+    zip_mode = (os.path.isfile(src) and src.lower().endswith(".zip")) if is_zip is None else bool(is_zip)
+    if zip_mode and files:
+        raise ValueError(f"mod_files: cannot inject files into zipped mod ({src})")
     if os.path.lexists(dst):
         if not allow_replace:
             raise FileExistsError(f"refusing to overwrite existing mod entry: {dst}")
         _remove_mod_entry(dst)
+    if zip_mode:
+        abs_src = os.path.abspath(src)
+        try:
+            os.symlink(abs_src, dst, target_is_directory=False)
+        except OSError:  # Windows without Developer Mode: no symlink rights
+            shutil.copy2(abs_src, dst)
+        return
     if files:
         _copy_mod_safe(src, dst)
         _write_mod_files(dst, files)
@@ -180,6 +224,10 @@ class Instance:
             unknown = sorted(set(mod_files) - set(mods))
             if unknown:
                 raise ValueError(f"mod_files references unknown mod(s): {', '.join(unknown)}")
+        prepared: list[tuple[str, str, str, bool]] = []
+        for name, src in mods.items():
+            dest_name, is_zip = _validate_mod_spec(name, src, (mod_files or {}).get(name))
+            prepared.append((name, src, dest_name, is_zip))
         self.factorio = find_factorio(factorio)
         self.keep = keep
         self.work = tempfile.mkdtemp(prefix="lab-")
@@ -188,10 +236,12 @@ class Instance:
         os.makedirs(self.data)
         os.makedirs(self.mods)
         self._mod_names = list(mods)
+        self._staged_paths: dict[str, str] = {}
         try:
-            for name, src in mods.items():
-                dst = _mod_dest(self.mods, name)
-                _install_mod_entry(src, dst, (mod_files or {}).get(name), allow_replace=False)
+            for name, src, dest_name, is_zip in prepared:
+                dst = _mod_dest(self.mods, dest_name)
+                _install_mod_entry(src, dst, (mod_files or {}).get(name), allow_replace=False, is_zip=is_zip)
+                self._staged_paths[name] = dst
         except Exception:
             if not self.keep:
                 shutil.rmtree(self.work, ignore_errors=True)
@@ -204,11 +254,44 @@ class Instance:
             f.write(f"[path]\nread-data={os.path.join(factorio_root(self.factorio), 'data')}\nwrite-data={self.data}\n")
 
     def swap_mod(self, name: str, src: str, files: dict[str, str] | None = None) -> None:
-        """Replace or add `name` inside this throwaway mods/ directory without modifying any source checkout."""
-        dst = _mod_dest(self.mods, name)
-        _install_mod_entry(src, dst, files, allow_replace=True)
+        """Replace or add `name` inside this throwaway mods/ directory without modifying any source checkout.
+
+        Validates replacement metadata before mutating any existing entry and stages via a sibling path
+        so failures preserve any previously working staged mod."""
+        dest_name, is_zip = _validate_mod_spec(name, src, files)
+        dst = _mod_dest(self.mods, dest_name)
+        old_dst = self._staged_paths.get(name)
+        mods_real = os.path.realpath(self.mods)
+        stage_path = os.path.join(mods_real, f".lab-stage-{uuid.uuid4().hex}")
+        try:
+            _install_mod_entry(src, stage_path, files, allow_replace=False, is_zip=is_zip)
+        except Exception:
+            if os.path.lexists(stage_path):
+                _remove_mod_entry(stage_path)
+            raise
+        backup_path: str | None = None
+        if os.path.lexists(dst):
+            backup_path = os.path.join(mods_real, f".lab-backup-{uuid.uuid4().hex}")
+            try:
+                os.rename(dst, backup_path)
+            except Exception:
+                _remove_mod_entry(stage_path)
+                raise
+        try:
+            os.rename(stage_path, dst)
+        except Exception:
+            if os.path.lexists(stage_path):
+                _remove_mod_entry(stage_path)
+            if backup_path and os.path.lexists(backup_path):
+                os.rename(backup_path, dst)
+            raise
+        self._staged_paths[name] = dst
         if name not in self._mod_names:
             self._mod_names.append(name)
+        if backup_path and os.path.lexists(backup_path):
+            _remove_mod_entry(backup_path)
+        if old_dst and os.path.abspath(old_dst) != os.path.abspath(dst) and os.path.lexists(old_dst):
+            _remove_mod_entry(old_dst)
 
     def set_enabled(self, enabled: dict[str, bool], disabled: list[str] | None = None) -> None:
         entries = [{"name": "base", "enabled": True}]
