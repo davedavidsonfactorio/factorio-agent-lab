@@ -7,8 +7,8 @@ import re
 import shutil
 import tempfile
 
-import common
-import validator
+from .. import common
+from .. import validator
 
 from .helpers import (
     _apply_settings,
@@ -24,7 +24,7 @@ from .helpers import (
 
 
 def cmd_mod_new(a) -> int:
-    import own_mod
+    from .. import own_mod
 
     json_out = getattr(a, "json_out", False)
     name = a.name or os.path.basename(os.path.normpath(a.dir))
@@ -51,14 +51,14 @@ def cmd_mod_new(a) -> int:
 
 
 def cmd_mod_agents(a) -> int:
-    import own_mod
+    from .. import own_mod
 
     print(own_mod.AGENTS_BLOCK, end="")
     return 0
 
 
 def cmd_mod_check(a) -> int:
-    import test_runner
+    from .. import test_runner
 
     prefix = getattr(a, "prefix", None)
     locale = getattr(a, "locale", False)
@@ -163,8 +163,8 @@ def _fmt_val(v, limit: int = 120) -> str:
 
 
 def cmd_mod_inspect(a) -> int:
-    import own_mod
-    import test_runner
+    from .. import own_mod
+    from .. import test_runner
 
     json_out = getattr(a, "json_out", False)
     mods = _mods_from(a, json_out)
@@ -287,7 +287,7 @@ def _parse_offset(raw: str | None) -> tuple[int, int] | None:
 
 
 def cmd_mod_preview(a) -> int:
-    import test_runner
+    from .. import test_runner
 
     json_out = getattr(a, "json_out", False)
     mods = _mods_from(a, json_out)

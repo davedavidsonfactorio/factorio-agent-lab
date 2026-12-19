@@ -5,7 +5,7 @@ import json
 import os
 from dataclasses import asdict
 
-import common
+from .. import common
 from .helpers import _cli_err, _disabled, _md_row, _mods_from, _settings_from, common_mod_args, make_factorio_parent
 
 _AUDIT_FLAG_SPECS = (
@@ -117,7 +117,7 @@ def _write_audit_sarif(path: str, mode: str, findings: list) -> None:
 
 
 def cmd_mod_audit(a) -> int:
-    import audit
+    from .. import audit
 
     prefix = getattr(a, "prefix", None)
     verify_prefix = getattr(a, "verify_prefix", False)

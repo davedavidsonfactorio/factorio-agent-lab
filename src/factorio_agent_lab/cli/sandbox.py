@@ -7,9 +7,9 @@ import platform
 import shutil
 import subprocess
 
-import common
-import mod_builder
-import validator
+from .. import common
+from .. import mod_builder
+from .. import validator
 
 from .helpers import (
     _md_row,
@@ -23,7 +23,28 @@ from .helpers import (
 )
 from .mod_art import _render
 
-CORE_TRIGGERS = ("workbench/", "sandbox/mod/", ".github/workflows/", "tests/", "examples/", "bin/", "action.yml")
+CORE_TRIGGERS = (
+    "src/",
+    "workbench/",
+    "pyproject.toml",
+    "sandbox/mod/",
+    ".github/workflows/",
+    "tests/",
+    "examples/",
+    "bin/",
+    "action.yml",
+)
+
+
+def _require_checkout(cmd: str) -> bool:
+    """Print checkout-only guidance and return False when invoked from a wheel install."""
+    if common.is_repo_checkout():
+        return True
+    print(
+        f"lab {cmd} operates on the factorio-agent-lab sandbox anthology checkout "
+        f"(not present in wheel installs). For your own mod, use 'lab mod {cmd} <dir>'."
+    )
+    return False
 
 
 def changed_files(ref: str) -> list[str]:
@@ -41,6 +62,8 @@ def scenarios_for_changes(files: list[str]) -> list[str]:
 
 
 def cmd_new(a) -> int:
+    if not _require_checkout("new-scenario"):
+        return 2
     slug = a.slug
     if not common.SLUG_RE.match(slug):
         print(f"slug must match {common.SLUG_RE.pattern}")
@@ -71,6 +94,8 @@ def cmd_new(a) -> int:
 
 
 def cmd_lint(a) -> int:
+    if not _require_checkout("lint"):
+        return 2
     issues = []
     slugs = a.slugs or None
     if a.changed_since:
@@ -84,6 +109,8 @@ def cmd_lint(a) -> int:
 
 
 def cmd_build(a) -> int:
+    if not _require_checkout("build"):
+        return 2
     mod = lab_attr("mod_builder", mod_builder).build(slugs=a.slugs or None, include_test_assets=not a.release)
     print(mod)
     return 0
@@ -99,7 +126,9 @@ def _unknown_slugs(slugs) -> bool:
 
 
 def cmd_test(a) -> int:
-    import test_runner
+    if not _require_checkout("test"):
+        return 2
+    from .. import test_runner
 
     if a.ticks < 1 or a.runs < 1:
         print("test: --ticks and --runs must be >= 1")
@@ -172,7 +201,9 @@ def cmd_test(a) -> int:
 
 
 def cmd_bench(a) -> int:
-    import test_runner
+    if not _require_checkout("bench"):
+        return 2
+    from .. import test_runner
 
     if a.ticks < 1 or a.runs < 1:
         print("bench: --ticks and --runs must be >= 1")
@@ -190,6 +221,8 @@ def cmd_bench(a) -> int:
 
 
 def cmd_render(a) -> int:
+    if not _require_checkout("render"):
+        return 2
     if _unknown_slugs([a.slug]):
         return 2
     sdir = common.scenario_dir(a.slug)
@@ -213,6 +246,8 @@ def user_mods_dir() -> str:
 
 
 def cmd_install(a) -> int:
+    if not _require_checkout("install"):
+        return 2
     mods = a.mods_dir or user_mods_dir()
     if not os.path.isdir(mods):
         print(f"mods dir not found: {mods} (start Factorio once, or pass --mods-dir)")
@@ -228,6 +263,8 @@ def cmd_install(a) -> int:
 
 
 def cmd_package(a) -> int:
+    if not _require_checkout("package"):
+        return 2
     staged = lab_attr("mod_builder", mod_builder).build(out_root=os.path.join(common.BUILD, "release"), include_test_assets=False)
     print(lab_attr("mod_builder", mod_builder).package(staged, a.out, a.version))
     return 0

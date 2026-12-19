@@ -1,7 +1,7 @@
 """Prototype ownership resolution (baseline diff, prefix, and companion-mod inference)."""
 from dataclasses import dataclass, field
 
-import own_mod
+from .. import own_mod
 
 @dataclass
 class PrototypeOwnership:

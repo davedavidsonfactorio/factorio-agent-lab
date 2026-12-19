@@ -7,8 +7,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-import test_runner
-import validator
+from .. import test_runner
+from .. import validator
 
 from .core import (
     Finding,

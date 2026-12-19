@@ -6,10 +6,10 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-import common
-import own_mod
-import test_runner
-import validator
+from .. import common
+from .. import own_mod
+from .. import test_runner
+from .. import validator
 
 _STRAY_NAMES = {".DS_Store", "Thumbs.db", "__pycache__"}
 _STRAY_SUFFIXES = (".swp", ".swo", ".bak", "~", ".orig", ".pyc")

@@ -6,8 +6,8 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-import common
-import validator
+from .. import common
+from .. import validator
 
 from .changelog import audit_changelog_text
 from .core import Finding, _SEMVER_RE, _STRAY_NAMES, _STRAY_SUFFIXES

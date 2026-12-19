@@ -1,7 +1,7 @@
 """Static, prototype, engine-diagnostic, live-GUI, and Mod Portal packaging checks for standalone Factorio mods."""
 from pathlib import Path
 
-import validator
+from .. import validator
 
 from .changelog import _CHANGELOG_SEP, audit_changelog_text
 from .core import (

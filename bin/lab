@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""lab: run the Factorio Agent Lab engine CLI (workbench/lab.py) from anywhere.
+"""lab: run the Factorio Agent Lab engine CLI from anywhere.
 
 Put this repo's bin/ on PATH, or symlink this file into a PATH dir: symlinks are resolved.
 """
 import os
-import runpy
 import sys
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+src = os.path.join(root, "src")
+if src not in sys.path:
+    sys.path.insert(0, src)
 sys.argv[0] = "lab"
-runpy.run_path(os.path.join(root, "workbench", "lab.py"), run_name="__main__")
+
+from factorio_agent_lab.lab import main  # noqa: E402
+
+raise SystemExit(main())

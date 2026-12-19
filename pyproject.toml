@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "factorio-agent-lab"
+version = "0.4.0"
+description = "Headless Factorio 2.1 testing, auditing, benchmarking, and Blender art engine for coding agents."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "Pillow>=10",
+]
+keywords = ["factorio", "modding", "testing", "blender", "agents"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+
+[project.urls]
+Homepage = "https://github.com/davedavidsonfactorio/factorio-agent-lab"
+Repository = "https://github.com/davedavidsonfactorio/factorio-agent-lab"
+Issues = "https://github.com/davedavidsonfactorio/factorio-agent-lab/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+]
+
+[project.scripts]
+lab = "factorio_agent_lab.lab:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/factorio_agent_lab"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills" = "factorio_agent_lab/_skills"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/**",
+    "/workbench/**",
+    "/skills/**",
+    "/bin/lab",
+    "/pyproject.toml",
+    "/README.md",
+    "/LICENSE",
+]
+exclude = [
+    "**/__pycache__",
+    "**/*.pyc",
+    "/sandbox/**",
+    "/build/**",
+    "/dist/**",
+]

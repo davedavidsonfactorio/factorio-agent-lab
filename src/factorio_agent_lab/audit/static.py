@@ -3,7 +3,7 @@ import os
 import re
 from pathlib import Path
 
-import validator
+from .. import validator
 
 from .changelog import audit_changelog_text
 from .core import Finding, _STRAY_NAMES, _STRAY_SUFFIXES, _allowed

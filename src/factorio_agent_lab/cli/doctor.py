@@ -8,18 +8,23 @@ import re
 import subprocess
 import sys
 
-import common
-import validator
+from .. import common
+from .. import validator
 
 from .helpers import lab_attr, make_factorio_parent
+from .skills import summarize_default_skills_status
 
 
 def cmd_doctor(a) -> int:
     """Report each tool the workbench uses; exit 1 when a required one (Factorio, Pillow) is missing."""
     ok = True
     json_out = getattr(a, "json_out", False)
+    skills_info = summarize_default_skills_status()
     info: dict = {
         "engine_api_version": common.ENGINE_API_VERSION,
+        "version": common.ENGINE_VERSION,
+        "install_mode": common.install_mode(),
+        "skills": skills_info,
         "python": {"version": platform.python_version(), "executable": sys.executable},
     }
     try:
@@ -67,6 +72,10 @@ def cmd_doctor(a) -> int:
         info["blender"] = {"ok": False, "path": None}
         if not json_out:
             print("blender  not found (only needed for lab render; set BLENDER_BIN)")
+    if not json_out:
+        s_path = skills_info.get("path") or "missing"
+        print(f"engine   v{common.ENGINE_VERSION} (api={common.ENGINE_API_VERSION}, mode={common.install_mode()})")
+        print(f"skills   {s_path}")
     info["ok"] = ok
     info["ready"] = ok
     if json_out:

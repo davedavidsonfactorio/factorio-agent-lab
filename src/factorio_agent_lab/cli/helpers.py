@@ -6,8 +6,8 @@ import json
 import os
 import sys
 
-import common
-import validator
+from .. import common
+from .. import validator
 
 
 def prog_name() -> str:
@@ -104,7 +104,7 @@ def _disabled(a) -> list[str] | None:
 
 
 def _settings_from(a, json_out: bool = False) -> dict | None:
-    import own_mod
+    from .. import own_mod
 
     try:
         return own_mod.parse_settings(getattr(a, "settings", None), getattr(a, "setting", None))
@@ -115,7 +115,7 @@ def _settings_from(a, json_out: bool = False) -> dict | None:
 
 def _apply_settings(mods: dict[str, str], overrides: dict, work_dir: str,
                     ignore_unknown: bool = False) -> dict[str, str]:
-    import own_mod
+    from .. import own_mod
 
     if not overrides:
         return mods

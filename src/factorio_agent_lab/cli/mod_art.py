@@ -7,8 +7,8 @@ import re
 import shutil
 import tempfile
 
-import common
-import validator
+from .. import common
+from .. import validator
 
 from .helpers import _cli_err, _render_args, _resolve_script
 
@@ -26,8 +26,8 @@ def _render(
 ) -> int:
     """Run a Blender art script, then pack sheets into gfx_dir and previews into preview_dir."""
     import time
-    import pack
-    import test_runner
+    from ..art import pack
+    from .. import test_runner
 
     json_out = getattr(a, "json_out", False)
     try:
@@ -39,7 +39,7 @@ def _render(
 
     blender_bin = common.find_blender(a.blender)
     out = tempfile.mkdtemp(prefix=f"lab-render-{name}-")
-    art_dir = os.path.join(common.WORKBENCH, "art")
+    art_dir = common.ART_DIR
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(
         p for p in (art_dir, os.environ.get("PYTHONPATH")) if p))
     # Blender ignores PYTHONPATH without --python-use-system-env; inject workbench/art explicitly before -P.
@@ -144,7 +144,7 @@ def cmd_mod_render(a) -> int:
 
 
 def cmd_mod_art_pack(a) -> int:
-    import pack
+    from ..art import pack
 
     json_out = getattr(a, "json_out", False)
     try:
@@ -198,7 +198,7 @@ def cmd_mod_art_pack(a) -> int:
 
 
 def cmd_mod_art_validate(a) -> int:
-    import validate as art_validate
+    from ..art import validate as art_validate
 
     json_out = getattr(a, "json_out", False)
     errs = art_validate.validate_sprite_dir(a.gfx_dir, a.name)
@@ -220,8 +220,8 @@ def cmd_mod_art_validate(a) -> int:
 
 
 def cmd_mod_art_compare(a) -> int:
-    import pack
-    import validate as art_validate
+    from ..art import pack
+    from ..art import validate as art_validate
 
     json_out = getattr(a, "json_out", False)
     try:

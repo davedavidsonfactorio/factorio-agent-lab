@@ -7,8 +7,8 @@ import re
 import shutil
 import tempfile
 
-import common
-import validator
+from .. import common
+from .. import validator
 
 from .helpers import (
     _apply_settings,
@@ -60,8 +60,8 @@ def _validate_upgrade_from(from_dir: str, main_name: str, new_version: str,
 
 
 def cmd_mod_test(a) -> int:
-    import own_mod
-    import test_runner
+    from .. import own_mod
+    from .. import test_runner
 
     json_out = getattr(a, "json_out", False)
     if a.ticks is not None and a.ticks < 1:
@@ -293,7 +293,7 @@ def _bench_noise_warning(iqr_ms: float | None, budget_ms: float | None) -> str |
 
 
 def cmd_mod_bench(a) -> int:
-    import test_runner
+    from .. import test_runner
 
     json_out = getattr(a, "json_out", False)
     if a.ticks < 1 or a.runs < 1:

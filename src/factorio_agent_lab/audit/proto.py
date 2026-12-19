@@ -3,7 +3,7 @@ import os
 import re
 from pathlib import Path
 
-import validator
+from .. import validator
 
 from .core import Finding, _qualify_inferred_findings
 from .ownership import PrototypeOwnership, _matches_prefix, resolve_prototype_ownership

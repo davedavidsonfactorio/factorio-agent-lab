@@ -7,10 +7,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-import common
-import own_mod
-import test_runner
-import validator
+from .. import common
+from .. import own_mod
+from .. import test_runner
+from .. import validator
 
 from .core import Finding, _apply_settings_mods, _qualify_inferred_findings, load_audit_dumps
 from .ownership import PrototypeOwnership, resolve_prototype_ownership
