@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import math
 import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -65,6 +66,38 @@ def _paths_overlap(path_a: str, path_b: str) -> bool:
     return ra == rb or ra.is_relative_to(rb) or rb.is_relative_to(ra)
 
 
+def _file_aliases(out_path: str, input_path: str) -> bool:
+    """Return True if `out_path` and `input_path` resolve to the same path or same inode (hard link)."""
+    if os.path.realpath(out_path) == os.path.realpath(input_path):
+        return True
+    if os.path.exists(out_path) and os.path.exists(input_path):
+        try:
+            return os.path.samefile(out_path, input_path)
+        except OSError:
+            return False
+    return False
+
+
+def _validate_diff_output(
+    out_path: str,
+    before_path: str,
+    after_path: str,
+    input_roots: tuple[str, ...] = (),
+) -> None:
+    if _file_aliases(out_path, before_path) or _file_aliases(out_path, after_path):
+        raise ValueError(f"diff output path must not overwrite an input file: {out_path}")
+    real_out = Path(os.path.realpath(out_path))
+    for root in input_roots:
+        real_root = Path(os.path.realpath(root))
+        if real_out == real_root or real_out.is_relative_to(real_root):
+            raise ValueError(f"diff output path escapes into an input directory: {out_path}")
+    if os.path.exists(out_path):
+        for root in input_roots:
+            for existing in _walk_pngs(root).values():
+                if _file_aliases(out_path, existing):
+                    raise ValueError(f"diff output path aliases an input file via hard link: {out_path}")
+
+
 def _write_diff_panel(
     before_im: Image.Image,
     after_im: Image.Image,
@@ -91,7 +124,16 @@ def _write_diff_panel(
     parent = os.path.dirname(os.path.abspath(out_path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    canvas.save(out_path, pnginfo=PngInfo())
+    # Write to a temp sibling and atomically replace so existing hard links or partial writes cannot corrupt inputs.
+    fd, tmp_path = tempfile.mkstemp(prefix=".lab-diff-", suffix=".png", dir=parent or None)
+    os.close(fd)
+    try:
+        canvas.save(tmp_path, format="PNG", pnginfo=PngInfo())
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
     return out_path
 
 
@@ -111,14 +153,13 @@ def compare_images(
     pixel_tolerance: int = 2,
     tile_grid: bool = False,
     rel_label: str | None = None,
+    _input_roots: tuple[str, ...] = (),
 ) -> CompareResult:
     """Compare two PNGs with transparent-pixel normalization and exact max_diff==0 identity."""
     if pixel_tolerance < 0 or pixel_tolerance > 255:
         raise ValueError(f"pixel_tolerance must be in [0, 255], got {pixel_tolerance}")
     if diff_out is not None:
-        r_out = os.path.realpath(diff_out)
-        if r_out == os.path.realpath(before_path) or r_out == os.path.realpath(after_path):
-            raise ValueError(f"diff output path must not overwrite an input file: {diff_out}")
+        _validate_diff_output(diff_out, before_path, after_path, input_roots=_input_roots)
     label = rel_label or os.path.basename(after_path)
     with Image.open(before_path) as im1_raw:
         im1 = im1_raw.convert("RGBA")
@@ -295,6 +336,7 @@ def compare_dirs(
                     pixel_tolerance=pixel_tolerance,
                     tile_grid=tile_grid,
                     rel_label=rel,
+                    _input_roots=(before_dir, after_dir),
                 )
             )
     return results

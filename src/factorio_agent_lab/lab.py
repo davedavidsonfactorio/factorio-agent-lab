@@ -135,20 +135,37 @@ def main(argv: list[str] | None = None) -> int:
     prog = prog_name()
     if argv[:1] and argv[0].startswith("--factorio="):
         argv = ["--factorio", argv[0].split("=", 1)[1]] + argv[1:]
+    delegated_factorio: str | None = None
     if argv[:1] == ["--factorio"] and len(argv) >= 3 and argv[2] in ("api", "pack"):
-        os.environ["FACTORIO_BIN"] = argv[1]
-        os.environ.pop("FACTORIO_ROOT", None)  # an explicit binary wins over an inherited root
+        delegated_factorio = argv[1]
         argv = argv[2:]
-    if argv[:1] == ["api"]:
-        from . import api
-        return api.main(argv[1:], prog=f"{prog} api") or 0
-    if argv[:1] == ["pack"]:
-        from .art import pack
+    if argv[:1] in (["api"], ["pack"]):
+        saved_bin = os.environ.get("FACTORIO_BIN")
+        saved_root = os.environ.get("FACTORIO_ROOT")
+        if delegated_factorio is not None:
+            os.environ["FACTORIO_BIN"] = delegated_factorio
+            os.environ.pop("FACTORIO_ROOT", None)  # an explicit binary wins over an inherited root
         try:
-            return pack.main(argv[1:], prog=f"{prog} pack")
-        except (FileNotFoundError, ValueError, OSError) as exc:
-            print(f"pack: {exc}")
-            return 2
+            if argv[:1] == ["api"]:
+                from . import api
+                api.load_api.cache_clear()
+                return api.main(argv[1:], prog=f"{prog} api") or 0
+            from .art import pack
+            try:
+                return pack.main(argv[1:], prog=f"{prog} pack")
+            except (FileNotFoundError, ValueError, OSError) as exc:
+                print(f"pack: {exc}")
+                return 2
+        finally:
+            if delegated_factorio is not None:
+                if saved_bin is None:
+                    os.environ.pop("FACTORIO_BIN", None)
+                else:
+                    os.environ["FACTORIO_BIN"] = saved_bin
+                if saved_root is None:
+                    os.environ.pop("FACTORIO_ROOT", None)
+                else:
+                    os.environ["FACTORIO_ROOT"] = saved_root
 
     json_requested = _has_json_flag_before_separator(argv)
 
@@ -180,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
     json_out = bool(getattr(a, "json_out", False))
     try:
         return a.fn(a)
-    except (FileNotFoundError, ValueError, re.error) as exc:
+    except (OSError, ValueError, re.error) as exc:
         return _cli_err(str(exc), json_out, code=2)
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or exc.stdout or str(exc)).strip()

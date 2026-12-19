@@ -48,7 +48,7 @@ def cmd_doctor(a) -> int:
             if proc.returncode != 0:
                 probe_err = f"--version exited {proc.returncode}"
             else:
-                m = re.search(r"Version:\s*(\S+)", proc.stdout or "")
+                m = re.search(r"Version:\s*(\d+\.\d+(?:\.\d+)*)\b", proc.stdout or "")
                 if m:
                     ver = m.group(1)
                 else:

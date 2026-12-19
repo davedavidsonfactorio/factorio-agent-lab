@@ -106,7 +106,8 @@ def test_lab_forwards_global_factorio_flag(monkeypatch, tmp_path, capsys):
     assert rc != 0
     err = capsys.readouterr().err
     assert str(tmp_path / "fx") in err and "stale-root" not in err, err
-    assert os.environ["FACTORIO_BIN"] == str(fake)
+    assert os.environ["FACTORIO_BIN"] == "placeholder"
+    assert os.environ["FACTORIO_ROOT"] == "/stale-root-must-be-ignored"
 
 
 def test_instance_keeps_dlc_when_asked(tmp_path):

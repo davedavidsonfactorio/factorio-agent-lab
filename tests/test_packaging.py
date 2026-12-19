@@ -196,3 +196,56 @@ def test_skills_atomic_swap_rollback_for_dir_and_symlink(tmp_path, monkeypatch):
     assert orig_link.is_symlink()
     assert os.readlink(orig_link) == str(target_a)
     assert not os.path.lexists(stage_link)
+
+
+def test_skills_blocks_source_overlap_recovers_interrupted_swap_and_guards_symlinks(tmp_path, monkeypatch, capsys):
+    # 1. Installing into bundled skills dir (even with --force) must fail without modifying source bytes
+    src_root = Path(common.skills_dir())
+    mod_audit_md = src_root / "mod-audit" / "SKILL.md"
+    orig_bytes = mod_audit_md.read_bytes()
+    assert lab.main(["skills", "install", "--dest", str(src_root), "--force", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    assert mod_audit_md.read_bytes() == orig_bytes
+
+    # 2. Interrupted swap recovery: dst missing while .lab-bak-mod-audit-* remains -> recovers automatically
+    dest = tmp_path / "recover-dest"
+    dest.mkdir()
+    bak = dest / ".lab-bak-mod-audit-deadbeef"
+    bak.mkdir()
+    (bak / "SKILL.md").write_text("user edited before crash", encoding="utf-8")
+    (bak / skills_cli.META_FILENAME).write_text(json.dumps({
+        "managed_by": "factorio-agent-lab",
+        "skill": "mod-audit",
+        "sha256": "0" * 64,
+    }), encoding="utf-8")
+    # Recovery restores backup -> inspect sees modified-locally -> install refuses without --force!
+    assert lab.main(["skills", "install", "--dest", str(dest), "--mode", "copy", "--only", "mod-audit", "--json"]) == 1
+    rec_doc = json.loads(capsys.readouterr().out)
+    assert rec_doc["results"][0]["status"] == "modified-locally"
+    assert (dest / "mod-audit" / "SKILL.md").read_text(encoding="utf-8") == "user edited before crash"
+    assert not bak.exists()
+
+    # 3. Decoy path containing 'factorio-agent-lab' substring is NOT treated as our managed symlink
+    decoy_target = tmp_path / "factorio-agent-lab-experiments" / "skills" / "mod-audit"
+    decoy_target.mkdir(parents=True)
+    (decoy_target / "SKILL.md").write_text("user custom", encoding="utf-8")
+    dest2 = tmp_path / "decoy-dest"
+    dest2.mkdir()
+    os.symlink(str(decoy_target), str(dest2 / "mod-audit"))
+    status, _ = skills_cli.inspect_installed_skill(dest2 / "mod-audit", src_root / "mod-audit")
+    assert status == "symlink-unmanaged"
+
+    # 4. Symlink inside skill tree rejected by _tree_sha256
+    bad_tree = tmp_path / "bad-skill"
+    bad_tree.mkdir()
+    ext_file = tmp_path / "ext.txt"
+    ext_file.write_text("secret", encoding="utf-8")
+    os.symlink(str(ext_file), str(bad_tree / "leak.md"))
+    with pytest.raises(ValueError, match="symlinked file"):
+        skills_cli._tree_sha256(bad_tree)
+
+    # 5. PermissionError at CLI boundary returns clean JSON exit 2
+    monkeypatch.setattr(skills_cli, "install_skills", lambda **kw: (_ for _ in ()).throw(PermissionError("read-only fs")))
+    assert lab.main(["skills", "install", "--dest", str(tmp_path / "ro"), "--json"]) == 2
+    err_doc = json.loads(capsys.readouterr().out)
+    assert err_doc["ok"] is False and "read-only fs" in err_doc["error"]

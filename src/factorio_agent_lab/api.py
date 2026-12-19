@@ -567,18 +567,31 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     args = build_parser(prog).parse_args(argv)
     explicit_factorio = getattr(args, "factorio", None)
+    saved_bin = os.environ.get("FACTORIO_BIN")
+    saved_root = os.environ.get("FACTORIO_ROOT")
     if explicit_factorio:
         os.environ["FACTORIO_BIN"] = explicit_factorio
         os.environ.pop("FACTORIO_ROOT", None)
         load_api.cache_clear()
     try:
         return args.fn(args)
-    except (FileNotFoundError, OSError, json.JSONDecodeError) as e:
+    except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
     except re.error as e:
         print(f"ERROR: invalid regex: {e}", file=sys.stderr)
         return 2
+    finally:
+        if explicit_factorio:
+            if saved_bin is None:
+                os.environ.pop("FACTORIO_BIN", None)
+            else:
+                os.environ["FACTORIO_BIN"] = saved_bin
+            if saved_root is None:
+                os.environ.pop("FACTORIO_ROOT", None)
+            else:
+                os.environ["FACTORIO_ROOT"] = saved_root
+            load_api.cache_clear()
 
 
 if __name__ == "__main__":

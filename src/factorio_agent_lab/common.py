@@ -9,6 +9,8 @@ import platform
 import re
 import shutil
 import subprocess
+import urllib.parse
+import urllib.request
 
 PKG_DIR = os.path.dirname(os.path.abspath(__file__))
 # Backwards-compatible alias for sibling-clone callers expecting common.WORKBENCH.
@@ -70,12 +72,22 @@ def is_repo_checkout() -> bool:
 
 
 def _is_editable_install() -> bool:
+    cand = _candidate_repo_root()
+    if not cand:
+        return False
     try:
         dist = importlib.metadata.distribution("factorio-agent-lab")
         raw = dist.read_text("direct_url.json")
         if raw:
             data = json.loads(raw)
-            return bool((data.get("dir_info") or {}).get("editable"))
+            if not (data.get("dir_info") or {}).get("editable"):
+                return False
+            url = data.get("url") or ""
+            if url.startswith("file://"):
+                parsed = urllib.parse.urlparse(url)
+                url_path = urllib.request.url2pathname(parsed.path)
+                return os.path.realpath(url_path) == os.path.realpath(cand)
+            return False
     except (importlib.metadata.PackageNotFoundError, OSError, json.JSONDecodeError):
         pass
     return False
@@ -109,6 +121,15 @@ def _git_head_sha() -> str | None:
     if not is_repo_checkout():
         return None
     try:
+        top = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if top.returncode != 0 or os.path.realpath(top.stdout.strip()) != os.path.realpath(ROOT):
+            return None
         res = subprocess.run(
             ["git", "rev-parse", "HEAD"],
             cwd=ROOT,

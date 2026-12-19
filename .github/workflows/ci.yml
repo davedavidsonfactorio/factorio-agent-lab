@@ -58,16 +58,27 @@ jobs:
         run: python3 -m build
       - name: Verify wheel install outside repo cwd
         run: |
+          set -euo pipefail
           python3 -m venv /tmp/venv-whl
           /tmp/venv-whl/bin/pip install dist/*.whl
-          (cd /tmp && unset PYTHONPATH && \
-            /tmp/venv-whl/bin/python -c "import importlib.util; assert importlib.util.find_spec('common') is None" && \
-            /tmp/venv-whl/bin/lab doctor --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['install_mode']=='wheel'" && \
-            test -f "$(/tmp/venv-whl/bin/lab skills path)/mod-audit/SKILL.md" && \
-            /tmp/venv-whl/bin/lab skills install --dest /tmp/wheel-skills --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and all(r['mode']=='copy' for r in d['results'])" && \
-            /tmp/venv-whl/bin/lab mod new /tmp/whl-mod --json >/dev/null && \
-            /tmp/venv-whl/bin/lab mod audit /tmp/whl-mod static --json >/dev/null && \
-            set +e && /tmp/venv-whl/bin/lab build; rc=$?; set -e; test "$rc" -eq 2)
+          (
+            cd /tmp
+            unset PYTHONPATH
+            /tmp/venv-whl/bin/python -c "import importlib.util; assert importlib.util.find_spec('common') is None"
+            /tmp/venv-whl/bin/lab doctor --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['install_mode']=='wheel'"
+            test -f "$(/tmp/venv-whl/bin/lab skills path)/mod-audit/SKILL.md"
+            /tmp/venv-whl/bin/lab skills install --dest /tmp/wheel-skills --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and all(r['mode']=='copy' for r in d['results'])"
+            /tmp/venv-whl/bin/lab mod new /tmp/whl-mod --json >/dev/null
+            /tmp/venv-whl/bin/lab mod audit /tmp/whl-mod static --json >/dev/null
+            rc=0
+            out=$(/tmp/venv-whl/bin/lab build 2>&1) || rc=$?
+            test "$rc" -eq 2
+            echo "$out" | grep -q "not present in wheel installs"
+            rc=0
+            out=$(/tmp/venv-whl/bin/lab new-scenario wheel-probe 2>&1) || rc=$?
+            test "$rc" -eq 2
+            echo "$out" | grep -q "not present in wheel installs"
+          )
       - name: Verify sdist round-trip & editable install
         run: |
           python3 -m venv /tmp/venv-sdist
@@ -93,7 +104,9 @@ jobs:
         id: filter
         if: github.event_name == 'pull_request'
         run: |
-          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" | grep -qE '^(src/factorio_agent_lab/(art|cli)/|workbench/art/|tests/test_art|tests/fixtures/art/|pyproject\.toml|\.github/workflows/ci\.yml)'; then
+          set -euo pipefail
+          changed=$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD")
+          if printf '%s\n' "$changed" | grep -qE '^(src/factorio_agent_lab/(art|cli)/|src/factorio_agent_lab/(common|lab)\.py|workbench/|tests/test_art|tests/fixtures/art/|pyproject\.toml|requirements\.txt|\.github/workflows/ci\.yml)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"

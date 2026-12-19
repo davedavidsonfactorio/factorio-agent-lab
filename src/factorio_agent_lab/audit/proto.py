@@ -23,20 +23,48 @@ from .proto_helpers import (
     _uses_builtin_placeholder_art,
 )
 
-_DYNAMIC_RECIPE_ENABLE_RE = re.compile(r"\brecipes\s*\[\s*[^\"'\]\n]+\]\s*\.enabled\s*=\s*true\b")
+_LUA_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
 
 
-def _collect_runtime_lua_files(mod_dir: str | Path | None) -> list[str]:
-    """Collect comment-stripped runtime Lua texts (control.lua + scripts/script), enforcing containment & regular files."""
+def _extract_direct_recipe_enables(cleaned_lua: str) -> set[str]:
+    """Return recipe names directly enabled in real Lua code (ignoring string literal contents).
+
+    Matches `recipes["name"].enabled = true`, `recipes['name'].enabled = true`, and
+    `recipes.<ident>.enabled = true`. Conservative: unresolved dynamic loops retain WARN.
+    """
+    placeholders: dict[str, str] = {}
+
+    def _stash(m: re.Match) -> str:
+        tok = f"__LABSTR_{len(placeholders)}__"
+        raw = m.group(0)
+        placeholders[tok] = raw[1:-1]
+        return tok
+
+    # Replace every string literal with an opaque placeholder token so text inside log("...")
+    # can never accidentally match a recipe-enabling statement.
+    masked = _LUA_STR_RE.sub(_stash, cleaned_lua)
+
+    enabled: set[str] = set()
+    for m in re.finditer(r"\brecipes\s*\[\s*(__LABSTR_\d+__)\s*\]\s*\.enabled\s*=\s*true\b", masked):
+        name = placeholders.get(m.group(1))
+        if name:
+            enabled.add(name)
+    for m in re.finditer(r"\brecipes\.([A-Za-z_][A-Za-z0-9_]*)\.enabled\s*=\s*true\b", masked):
+        enabled.add(m.group(1))
+    return enabled
+
+
+def _collect_script_enabled_recipes(mod_dir: str | Path | None) -> set[str]:
+    """Collect recipe names directly enabled in runtime Lua, enforcing containment & regular files."""
     if not mod_dir:
-        return []
+        return set()
     root = Path(mod_dir)
     if not root.is_dir():
-        return []
+        return set()
     try:
         mod_real = root.resolve(strict=True)
     except (OSError, RuntimeError):
-        return []
+        return set()
 
     candidates: list[Path] = []
     ctrl = root / "control.lua"
@@ -51,7 +79,7 @@ def _collect_runtime_lua_files(mod_dir: str | Path | None) -> list[str]:
                     if fn.endswith(".lua"):
                         candidates.append(Path(dp) / fn)
 
-    chunks: list[str] = []
+    enabled: set[str] = set()
     for path in candidates:
         try:
             if path.is_symlink():
@@ -63,35 +91,11 @@ def _collect_runtime_lua_files(mod_dir: str | Path | None) -> list[str]:
             if not resolved.is_relative_to(mod_real):
                 continue
             raw = resolved.read_text(encoding="utf-8-sig", errors="replace")
-            chunks.append(validator.strip_lua(raw, keep_strings=True))
+            cleaned = validator.strip_lua(raw, keep_strings=True)
+            enabled.update(_extract_direct_recipe_enables(cleaned))
         except (OSError, RuntimeError):
             continue
-    return chunks
-
-
-def _is_recipe_script_enabled(rname: str, runtime_chunks: list[str]) -> bool:
-    """Return True iff runtime Lua shows concrete evidence of enabling `rname` (never `.enabled = false`)."""
-    if not runtime_chunks:
-        return False
-    q = re.escape(rname)
-    direct_enable = re.compile(rf"\brecipes\s*\[\s*(['\"]){q}\1\s*\]\s*\.enabled\s*=\s*true\b")
-    direct_disable = re.compile(rf"\brecipes\s*\[\s*(['\"]){q}\1\s*\]\s*\.enabled\s*=\s*false\b")
-    ident_enable = (
-        re.compile(rf"\brecipes\.{q}\.enabled\s*=\s*true\b")
-        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", rname)
-        else None
-    )
-    quoted_double = f'"{rname}"'
-    quoted_single = f"'{rname}'"
-
-    for chunk in runtime_chunks:
-        if direct_enable.search(chunk) or (ident_enable is not None and ident_enable.search(chunk)):
-            return True
-        if direct_disable.search(chunk):
-            continue
-        if (quoted_double in chunk or quoted_single in chunk) and _DYNAMIC_RECIPE_ENABLE_RE.search(chunk):
-            return True
-    return False
+    return enabled
 
 
 def audit_prototypes(
@@ -303,7 +307,7 @@ def audit_prototypes(
                         visible_recipe_unlockers.setdefault(r, []).append(tname)
 
     has_control = bool(mod_dir and os.path.isfile(os.path.join(str(mod_dir), "control.lua")))
-    runtime_chunks = _collect_runtime_lua_files(mod_dir) if has_control else []
+    script_enabled_recipes = _collect_script_enabled_recipes(mod_dir) if has_control else set()
     reachable_techs, blocked_techs = _tech_reachability(all_techs, allow_script_disabled=has_control)
 
     # 3. Recipes: crafters, fluid-box capacity, icons, reachability, spoilage, subgroups & UI order
@@ -358,7 +362,7 @@ def audit_prototypes(
         if r.get("enabled", True) is False:
             unlockers = all_recipe_unlockers.get(rname, [])
             if not unlockers:
-                if _is_recipe_script_enabled(rname, runtime_chunks):
+                if rname in script_enabled_recipes:
                     findings.append(
                         Finding(
                             "INFO",

@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import shutil
+import stat
 from pathlib import Path
 
 from .. import common
@@ -16,16 +17,38 @@ _MANAGED_BY = "factorio-agent-lab"
 _IGNORE_NAMES = frozenset({META_FILENAME, "__pycache__", ".DS_Store"})
 
 
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _paths_overlap(path_a: Path, path_b: Path) -> bool:
+    ra = Path(os.path.realpath(path_a))
+    rb = Path(os.path.realpath(path_b))
+    return ra == rb or ra.is_relative_to(rb) or rb.is_relative_to(ra)
+
+
 def _tree_sha256(root: Path) -> str:
-    """Deterministic SHA-256 of sorted relative POSIX paths and file bytes (excluding metadata)."""
+    """Deterministic SHA-256 of sorted relative POSIX paths and file bytes (rejecting symlinks/non-regular files)."""
     h = hashlib.sha256()
     entries: list[tuple[str, Path]] = []
-    for dp, dns, fns in os.walk(root):
-        dns[:] = sorted(d for d in dns if d not in _IGNORE_NAMES)
+    for dp, dns, fns in os.walk(root, followlinks=False, onerror=_raise_walk_error):
+        for d in list(dns):
+            if d in _IGNORE_NAMES:
+                dns.remove(d)
+                continue
+            dpath = Path(dp) / d
+            if os.path.islink(dpath):
+                raise ValueError(f"refusing symlinked directory in skill tree: {dpath}")
+        dns.sort()
         for fn in sorted(fns):
             if fn in _IGNORE_NAMES or fn.endswith(".pyc"):
                 continue
             full = Path(dp) / fn
+            if os.path.islink(full):
+                raise ValueError(f"refusing symlinked file in skill tree: {full}")
+            st = os.lstat(full)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"refusing non-regular file in skill tree: {full}")
             rel = full.relative_to(root).as_posix()
             entries.append((rel, full))
     entries.sort(key=lambda x: x[0])
@@ -57,27 +80,41 @@ def target_dirs(agent: str = "agents", scope: str = "user", dest: str | None = N
     return [base / ".agents" / "skills", base / ".claude" / "skills"]
 
 
+def _is_verified_lab_skill_dir(target_path: Path, skill_name: str) -> bool:
+    """True only when `target_path` is a verified factorio-agent-lab checkout or installed wheel skill dir."""
+    if target_path.name != skill_name:
+        return False
+    parent = target_path.parent
+    # Installed wheel layout: <site-packages>/factorio_agent_lab/_skills/<skill>
+    if parent.name == "_skills" and parent.parent.name == "factorio_agent_lab":
+        pkg_init = parent.parent / "__init__.py"
+        if pkg_init.is_file():
+            return True
+    # Verified git checkout layout: <repo>/skills/<skill>
+    if parent.name == "skills":
+        repo_root = parent.parent
+        host_info = repo_root / "sandbox" / "mod" / "info.json"
+        if (repo_root / "bin" / "lab").is_file() and host_info.is_file():
+            try:
+                info = json.loads(host_info.read_text(encoding="utf-8-sig"))
+                return isinstance(info, dict) and info.get("name") == "factorio-agent-lab"
+            except (OSError, json.JSONDecodeError):
+                return False
+    return False
+
+
 def _is_our_symlink(dst: Path, src: Path) -> tuple[bool, bool]:
-    """Return (is_ours, is_current) for an existing symlink `dst`."""
+    """Return (is_ours, is_current) for an existing symlink `dst` without loose substring matching."""
     try:
-        raw_target = os.readlink(dst)
+        os.readlink(dst)
     except OSError:
         return False, False
-    resolved = os.path.realpath(dst)
-    src_real = os.path.realpath(src)
+    resolved = Path(os.path.realpath(dst))
+    src_real = Path(os.path.realpath(src))
     if resolved == src_real:
         return True, True
-    # Check if symlink points into a factorio-agent-lab skills tree (e.g. moved checkout or old wheel)
-    norm_raw = raw_target.replace("\\", "/")
-    norm_res = resolved.replace("\\", "/")
-    skill_name = src.name
-    for p in (norm_raw, norm_res):
-        if (
-            p.endswith(f"/factorio-agent-lab/skills/{skill_name}")
-            or p.endswith(f"/factorio_agent_lab/_skills/{skill_name}")
-            or p.endswith(f"/skills/{skill_name}") and "factorio-agent-lab" in p
-        ):
-            return True, False
+    if _is_verified_lab_skill_dir(resolved, src.name):
+        return True, False
     return False, False
 
 
@@ -140,17 +177,51 @@ def _atomic_swap(stage: Path, dst: Path) -> None:
         _remove_entry(backup)
 
 
+def _recover_interrupted_swap(target_dir: Path, skill: str) -> bool:
+    """Recover an interrupted `_atomic_swap` if `dst` is missing while a `.lab-bak-<skill>-*` backup remains."""
+    if not target_dir.is_dir():
+        return False
+    dst = target_dir / skill
+    bak_prefix = f".lab-bak-{skill}-"
+    stage_prefix = f".lab-stage-{skill}-"
+    backups: list[Path] = []
+    stages: list[Path] = []
+    for entry in target_dir.iterdir():
+        if entry.name.startswith(bak_prefix):
+            backups.append(entry)
+        elif entry.name.startswith(stage_prefix):
+            stages.append(entry)
+
+    recovered = False
+    if not os.path.lexists(dst) and backups:
+        backups.sort(key=lambda p: os.lstat(p).st_mtime_ns, reverse=True)
+        os.rename(backups[0], dst)
+        recovered = True
+        for extra_bak in backups[1:]:
+            _remove_entry(extra_bak)
+    for stg in stages:
+        _remove_entry(stg)
+    return recovered
+
+
 def _stage_copy(src: Path, target_dir: Path, skill: str, src_hash: str) -> Path:
     stage = target_dir / f".lab-stage-{skill}-{secrets.token_hex(6)}"
-    shutil.copytree(src, stage, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"))
-    meta = {
-        "managed_by": _MANAGED_BY,
-        "skill": skill,
-        "engine_version": common.ENGINE_VERSION,
-        "engine_api_version": common.ENGINE_API_VERSION,
-        "sha256": src_hash,
-    }
-    (stage / META_FILENAME).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    shutil.copytree(src, stage, symlinks=False, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"))
+    try:
+        staged_hash = _tree_sha256(stage)
+        if staged_hash != src_hash:
+            raise OSError(f"staged skill '{skill}' failed integrity verification (hash mismatch)")
+        meta = {
+            "managed_by": _MANAGED_BY,
+            "skill": skill,
+            "engine_version": common.ENGINE_VERSION,
+            "engine_api_version": common.ENGINE_API_VERSION,
+            "sha256": src_hash,
+        }
+        (stage / META_FILENAME).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        _remove_entry(stage)
+        raise
     return stage
 
 
@@ -189,11 +260,29 @@ def install_skills(
     all_ok = True
 
     for tdir in targets:
+        if _paths_overlap(tdir, src_root):
+            raise ValueError(
+                f"refusing to install skills into destination overlapping bundled source tree: {tdir}"
+            )
         if not dry_run:
             tdir.mkdir(parents=True, exist_ok=True)
+        real_src_root = Path(os.path.realpath(src_root))
+        real_tdir = Path(os.path.realpath(tdir))
         for skill in selected:
             src = src_root / skill
             dst = tdir / skill
+            # Check the entry path inside resolved `tdir` without dereferencing an existing symlink leaf at `dst`.
+            dst_entry_loc = real_tdir / skill
+            if (
+                dst_entry_loc == real_src_root
+                or dst_entry_loc.is_relative_to(real_src_root)
+                or real_src_root.is_relative_to(dst_entry_loc)
+            ):
+                raise ValueError(
+                    f"refusing to install skill '{skill}' into destination overlapping source tree: {dst}"
+                )
+            if not dry_run:
+                _recover_interrupted_swap(tdir, skill)
             src_hash = _tree_sha256(src)
             cur_status, detail = inspect_installed_skill(dst, src, src_hash=src_hash)
 

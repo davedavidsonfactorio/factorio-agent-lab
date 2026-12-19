@@ -136,7 +136,7 @@ def test_subcommand_factorio_flag_reaches_runner(tmp_path, monkeypatch, capsys):
     assert seen == ["/custom/factorio"]
 
 
-def test_api_define_filter_concept_limit_search_stderr_and_regex_error(monkeypatch, capsys):
+def test_api_define_filter_concept_limit_search_stderr_and_regex_error(tmp_path, monkeypatch, capsys):
     fake_rt = {
         "classes": [],
         "events": [],
@@ -182,6 +182,20 @@ def test_api_define_filter_concept_limit_search_stderr_and_regex_error(monkeypat
     # empty defines. path -> exit 2 cleanly (no AssertionError)
     assert api_mod.main(["define", "defines."]) == 2
     assert "must name a key" in capsys.readouterr().err
+
+    # malformed UTF-8 API doc -> exit 2 cleanly and restores FACTORIO_BIN / FACTORIO_ROOT
+    bad_root = tmp_path / "bad-factorio"
+    (bad_root / "doc-html").mkdir(parents=True)
+    (bad_root / "doc-html" / "runtime-api.json").write_bytes(b"\xff\xfe\xfd")
+    fake_bin = bad_root / "bin" / "x64" / "factorio"
+    fake_bin.parent.mkdir(parents=True)
+    fake_bin.write_text("", encoding="utf-8")
+    monkeypatch.undo()  # use real load_api for this check
+    monkeypatch.setenv("FACTORIO_BIN", "/orig/factorio")
+    monkeypatch.setenv("FACTORIO_ROOT", "/orig/root")
+    assert lab.main(["--factorio", str(fake_bin), "api", "class", "LuaEntity"]) == 2
+    assert os.environ.get("FACTORIO_BIN") == "/orig/factorio"
+    assert os.environ.get("FACTORIO_ROOT") == "/orig/root"
 
 
 def test_mod_audit_summary_and_sarif(tmp_path, capsys):
@@ -231,6 +245,16 @@ def test_doctor_marks_broken_factorio_probe_unready(monkeypatch, capsys):
     assert doc["ok"] is False and doc["ready"] is False
     assert doc["factorio"]["ok"] is False
 
+    # Non-numeric version string (e.g. 'Version: unknown') must also fail readiness
+    monkeypatch.setattr(
+        lab.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="Version: unknown\n", stderr=""),
+    )
+    assert lab.main(["doctor", "--json"]) == 1
+    doc2 = json.loads(capsys.readouterr().out)
+    assert doc2["ok"] is False and doc2["ready"] is False and doc2["factorio"]["ok"] is False
+
 
 def test_recipe_script_gated_info_vs_unreachable_warn(tmp_path):
     base = {
@@ -272,6 +296,22 @@ def test_recipe_script_gated_info_vs_unreachable_warn(tmp_path):
         "results": [{"type": "item", "name": "hm-out", "amount": 1}],
         "icon": "__hm__/out.png",
     }
+    mod_dump["recipe"]["hm-unrelated-dyn"] = {
+        "name": "hm-unrelated-dyn",
+        "enabled": False,
+        "category": "crafting",
+        "ingredients": [],
+        "results": [{"type": "item", "name": "hm-out", "amount": 1}],
+        "icon": "__hm__/out.png",
+    }
+    mod_dump["recipe"]["hm-in-string"] = {
+        "name": "hm-in-string",
+        "enabled": False,
+        "category": "crafting",
+        "ingredients": [],
+        "results": [{"type": "item", "name": "hm-out", "amount": 1}],
+        "icon": "__hm__/out.png",
+    }
     outside = tmp_path / "outside.lua"
     outside.write_text('game.forces.player.recipes["hm-symlink-escape"].enabled = true\n', encoding="utf-8")
     d = _make_mod(tmp_path, name="hm", extra={
@@ -279,11 +319,16 @@ def test_recipe_script_gated_info_vs_unreachable_warn(tmp_path):
             'script.on_init(function()\n'
             '  game.forces.player.recipes["hm-gated"].enabled = true\n'
             '  game.forces.player.recipes["hm-explicit-false"].enabled = false\n'
+            '  log("hm-unrelated-dyn")\n'
+            '  local other = "hm-gated"\n'
+            '  game.forces.player.recipes[other].enabled = true\n'
+            '  log(\'recipes["hm-in-string"].enabled = true\')\n'
             'end)\n'
         ),
         "locale/en/hm.cfg": (
             "[item-name]\nhm-out=Out\n[recipe-name]\nhm-gated=Gated\n"
             "hm-orphan=Orphan\nhm-explicit-false=False\nhm-symlink-escape=Esc\n"
+            "hm-unrelated-dyn=Dyn\nhm-in-string=Str\n"
         ),
     })
     (d / "scripts").mkdir()
@@ -295,6 +340,8 @@ def test_recipe_script_gated_info_vs_unreachable_warn(tmp_path):
     assert by_rule.get(("recipe-unreachable", "recipe/hm-orphan")) == "WARN"
     assert by_rule.get(("recipe-unreachable", "recipe/hm-explicit-false")) == "WARN"
     assert by_rule.get(("recipe-unreachable", "recipe/hm-symlink-escape")) == "WARN"
+    assert by_rule.get(("recipe-unreachable", "recipe/hm-unrelated-dyn")) == "WARN"
+    assert by_rule.get(("recipe-unreachable", "recipe/hm-in-string")) == "WARN"
 
 
 def test_cross_platform_helpers(tmp_path, monkeypatch):

@@ -114,12 +114,23 @@ def test_compare_rejects_output_alias_empty_dirs_and_invalid_thresholds(tmp_path
     orig_a = a.read_bytes()
     orig_b = b.read_bytes()
 
-    # File alias (direct and symlink) rejected without modifying source bytes
+    # File alias (direct, symlink, and hard link) rejected without modifying source bytes
     alias_link = tmp_path / "link-to-a.png"
     os.symlink(str(a), str(alias_link))
+    hard_link = tmp_path / "hard-to-a.png"
+    os.link(str(a), str(hard_link))
     assert lab.main(["mod", "art", "diff", str(a), str(b), "--out", str(a), "--json"]) == 2
     capsys.readouterr()
     assert lab.main(["mod", "art", "diff", str(a), str(b), "--out", str(alias_link), "--json"]) == 2
+    capsys.readouterr()
+    assert lab.main(["mod", "art", "diff", str(a), str(b), "--out", str(hard_link), "--json"]) == 2
+    capsys.readouterr()
+
+    # Nested output directory symlink redirecting into before_dir rejected without modifying source bytes
+    sneaky_out = tmp_path / "sneaky-out"
+    sneaky_out.mkdir()
+    os.symlink(str(a), str(sneaky_out / "s.png"))
+    assert lab.main(["mod", "art", "diff", str(before), str(after), "--out", str(sneaky_out), "--json"]) == 2
     capsys.readouterr()
 
     # Directory overlap rejected without modifying source bytes
