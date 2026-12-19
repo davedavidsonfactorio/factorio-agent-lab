@@ -1,12 +1,416 @@
 """Static runtime, lifecycle, desync, changelog, and hygiene checks."""
+import json
 import os
 import re
+import stat
 from pathlib import Path
 
 from .. import validator
 
 from .changelog import audit_changelog_text
 from .core import Finding, _STRAY_NAMES, _STRAY_SUFFIXES, _allowed
+
+_LUA_SIMPLE_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    '"': '"',
+    "'": "'",
+}
+
+_MOD_PREFIX_RE = re.compile(r"^__([^/\\]+?)__(?:(/|\.)(.*)|)$")
+
+
+def _match_lua_long_open(src: str, pos: int) -> tuple[int, int] | None:
+    """If src[pos:] starts with `[=[...=[` (0 or more `=`), return (eq_count, content_start)."""
+    n = len(src)
+    if pos >= n or src[pos] != "[":
+        return None
+    j = pos + 1
+    while j < n and src[j] == "=":
+        j += 1
+    if j < n and src[j] == "[":
+        return j - pos - 1, j + 1
+    return None
+
+
+def _read_lua_long_string(src: str, eqs: int, content_start: int) -> tuple[str | None, int]:
+    """Read a Lua long-bracket string; returns (decoded_text_or_None, next_pos)."""
+    close = "]" + ("=" * eqs) + "]"
+    end = src.find(close, content_start)
+    if end < 0:
+        return None, len(src)
+    body = src[content_start:end]
+    if body.startswith("\r\n") or body.startswith("\n\r"):
+        body = body[2:]
+    elif body.startswith(("\n", "\r")):
+        body = body[1:]
+    body = body.replace("\r\n", "\n").replace("\n\r", "\n").replace("\r", "\n")
+    return body, end + len(close)
+
+
+def _read_lua_short_string(src: str, pos: int) -> tuple[str | None, int]:
+    """Read a Lua 5.2 single- or double-quoted string literal with escape unescaping."""
+    quote = src[pos]
+    i = pos + 1
+    n = len(src)
+    chars: list[str] = []
+    while i < n:
+        ch = src[i]
+        if ch == quote:
+            return "".join(chars), i + 1
+        if ch in ("\n", "\r"):
+            return None, i
+        if ch == "\\":
+            i += 1
+            if i >= n:
+                return None, n
+            esc = src[i]
+            if esc in _LUA_SIMPLE_ESCAPES:
+                chars.append(_LUA_SIMPLE_ESCAPES[esc])
+                i += 1
+            elif esc in ("\n", "\r"):
+                chars.append("\n")
+                i += 1
+                if i < n and src[i] in ("\n", "\r") and src[i] != esc:
+                    i += 1
+            elif esc == "z":
+                i += 1
+                while i < n and src[i] in " \t\n\r\f\v":
+                    i += 1
+            elif esc == "x" and i + 2 < n:
+                hx = src[i + 1 : i + 3]
+                if all(c in "0123456789abcdefABCDEF" for c in hx):
+                    chars.append(chr(int(hx, 16)))
+                    i += 3
+                else:
+                    chars.append("x")
+                    i += 1
+            elif esc.isdigit():
+                j = i + 1
+                while j < n and j < i + 3 and src[j].isdigit():
+                    j += 1
+                val = int(src[i:j])
+                if val <= 255:
+                    chars.append(chr(val))
+                i = j
+            else:
+                chars.append(esc)
+                i += 1
+        else:
+            chars.append(ch)
+            i += 1
+    return None, n
+
+
+def _tokenize_lua_for_requires(raw_lua: str) -> list[tuple[str, str]]:
+    """Lex raw Lua 5.2 into (kind, value) tokens, skipping comments and separating string literals."""
+    toks: list[tuple[str, str]] = []
+    i, n = 0, len(raw_lua)
+    while i < n:
+        ch = raw_lua[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if raw_lua.startswith("--", i):
+            long_open = _match_lua_long_open(raw_lua, i + 2)
+            if long_open is not None:
+                eqs, content_start = long_open
+                close = "]" + ("=" * eqs) + "]"
+                end = raw_lua.find(close, content_start)
+                i = n if end < 0 else end + len(close)
+            else:
+                nl = raw_lua.find("\n", i + 2)
+                i = n if nl < 0 else nl + 1
+            continue
+        if ch == "[":
+            long_open = _match_lua_long_open(raw_lua, i)
+            if long_open is not None:
+                eqs, content_start = long_open
+                val, next_i = _read_lua_long_string(raw_lua, eqs, content_start)
+                if val is not None:
+                    toks.append(("STRING", val))
+                i = next_i
+                continue
+        if ch in ("'", '"'):
+            val, next_i = _read_lua_short_string(raw_lua, i)
+            if val is not None:
+                toks.append(("STRING", val))
+            i = next_i
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (raw_lua[j].isalnum() or raw_lua[j] == "_"):
+                j += 1
+            toks.append(("IDENT", raw_lua[i:j]))
+            i = j
+            continue
+        if ch.isdigit() or (ch == "." and i + 1 < n and raw_lua[i + 1].isdigit()):
+            j = i
+            is_hex = ch == "0" and i + 1 < n and raw_lua[i + 1] in ("x", "X")
+            if is_hex:
+                j += 2
+                while j < n and raw_lua[j] in "0123456789abcdefABCDEF":
+                    j += 1
+                if j < n and raw_lua[j] == "." and not raw_lua.startswith("..", j):
+                    j += 1
+                    while j < n and raw_lua[j] in "0123456789abcdefABCDEF":
+                        j += 1
+                if j < n and raw_lua[j] in ("p", "P"):
+                    j += 1
+                    if j < n and raw_lua[j] in ("+", "-"):
+                        j += 1
+                    while j < n and raw_lua[j].isdigit():
+                        j += 1
+            else:
+                if raw_lua[j] == ".":
+                    j += 1
+                    while j < n and raw_lua[j].isdigit():
+                        j += 1
+                else:
+                    while j < n and raw_lua[j].isdigit():
+                        j += 1
+                    if j < n and raw_lua[j] == "." and not raw_lua.startswith("..", j):
+                        j += 1
+                        while j < n and raw_lua[j].isdigit():
+                            j += 1
+                if j < n and raw_lua[j] in ("e", "E"):
+                    j += 1
+                    if j < n and raw_lua[j] in ("+", "-"):
+                        j += 1
+                    while j < n and raw_lua[j].isdigit():
+                        j += 1
+            toks.append(("NUMBER", raw_lua[i:j]))
+            i = j
+            continue
+        if raw_lua.startswith("...", i):
+            toks.append(("PUNCT", "..."))
+            i += 3
+            continue
+        if raw_lua.startswith("..", i):
+            toks.append(("PUNCT", ".."))
+            i += 2
+            continue
+        if raw_lua[i : i + 2] in ("==", "~=", "<=", ">=", "::"):
+            toks.append(("PUNCT", raw_lua[i : i + 2]))
+            i += 2
+            continue
+        toks.append(("PUNCT", ch))
+        i += 1
+    return toks
+
+
+def _extract_static_requires(raw_lua: str) -> list[str]:
+    """Extract statically known module specs from require(...), require '...', and pcall(require, ...)."""
+    toks = _tokenize_lua_for_requires(raw_lua)
+    specs: list[str] = []
+    i, n = 0, len(toks)
+    while i < n:
+        kind, val = toks[i]
+        prev = toks[i - 1] if i > 0 else None
+        is_member = prev in (("PUNCT", "."), ("PUNCT", ":"))
+        if kind == "IDENT" and not is_member:
+            if (
+                val == "pcall"
+                and i + 5 < n
+                and toks[i + 1] == ("PUNCT", "(")
+                and toks[i + 2] == ("IDENT", "require")
+                and toks[i + 3] == ("PUNCT", ",")
+                and toks[i + 4][0] == "STRING"
+                and toks[i + 5] == ("PUNCT", ")")
+            ):
+                specs.append(toks[i + 4][1])
+                i += 6
+                continue
+            if val == "require":
+                if (
+                    i + 3 < n
+                    and toks[i + 1] == ("PUNCT", "(")
+                    and toks[i + 2][0] == "STRING"
+                    and toks[i + 3] == ("PUNCT", ")")
+                ):
+                    specs.append(toks[i + 2][1])
+                    i += 4
+                    continue
+                if i + 1 < n and toks[i + 1][0] == "STRING":
+                    specs.append(toks[i + 1][1])
+                    i += 2
+                    continue
+        i += 1
+    return specs
+
+
+def _safe_mod_file(candidate: Path, mod_real: Path) -> Path | None:
+    """Return canonical path if candidate is a regular file under mod_real with zero symlink components."""
+    try:
+        rel = candidate.relative_to(mod_real)
+    except ValueError:
+        return None
+    if not rel.parts:
+        return None
+    cur = mod_real
+    last_idx = len(rel.parts) - 1
+    for idx, part in enumerate(rel.parts):
+        if part in ("", ".", ".."):
+            return None
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            return None
+        if idx == last_idx:
+            if not stat.S_ISREG(st.st_mode):
+                return None
+        elif not stat.S_ISDIR(st.st_mode):
+            return None
+    try:
+        resolved = cur.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not resolved.is_relative_to(mod_real):
+        return None
+    return resolved
+
+
+def _resolve_require_target(
+    spec: str,
+    current_file: Path,
+    mod_real: Path,
+    mod_name: str | None,
+) -> Path | None:
+    """Resolve a static Factorio 2.1 require() spec to a canonical file inside mod_real, or None."""
+    if not spec or "\x00" in spec or "%" in spec:
+        return None
+    try:
+        mod_real = mod_real.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+
+    norm = spec.replace("\\", "/")
+    if norm.startswith(("/", ".")):
+        return None
+
+    self_prefixed = False
+    rel_spec = norm
+    m = _MOD_PREFIX_RE.match(norm)
+    if m:
+        target_mod, sep, rest = m.group(1), m.group(2), m.group(3) or ""
+        if not mod_name or target_mod != mod_name or not sep or not rest:
+            return None
+        self_prefixed = True
+        rel_spec = rest
+
+    if not rel_spec or rel_spec.startswith(("/", ".")):
+        return None
+    raw_parts = rel_spec.split("/")
+    if any(p in ("", ".", "..") for p in raw_parts):
+        return None
+
+    stem = rel_spec[:-4] if rel_spec.endswith(".lua") else rel_spec
+    if not stem or stem.startswith(".") or stem.endswith("/"):
+        return None
+
+    def _valid_rel_parts(s: str) -> list[str] | None:
+        parts = s.split("/")
+        if not parts or any(p in ("", ".", "..") for p in parts):
+            return None
+        return parts
+
+    candidates_parts: list[list[str]] = []
+    raw_cand = _valid_rel_parts(stem)
+    dotted_cand = _valid_rel_parts(stem.replace(".", "/"))
+    ordered = (raw_cand, dotted_cand) if "/" in stem else (dotted_cand, raw_cand)
+    for parts in ordered:
+        if parts is not None:
+            file_parts = [*parts[:-1], parts[-1] + ".lua"]
+            if file_parts not in candidates_parts:
+                candidates_parts.append(file_parts)
+
+    if not candidates_parts:
+        return None
+
+    if self_prefixed:
+        search_roots = [mod_real]
+    else:
+        caller_dir: Path | None = current_file.parent
+        try:
+            caller_dir.relative_to(mod_real)
+        except ValueError:
+            try:
+                caller_dir = caller_dir.resolve(strict=True)
+                caller_dir.relative_to(mod_real)
+            except (OSError, RuntimeError, ValueError):
+                caller_dir = None
+        search_roots = []
+        if caller_dir is not None:
+            search_roots.append(caller_dir)
+        if mod_real not in search_roots:
+            search_roots.append(mod_real)
+
+    for base_root in search_roots:
+        for file_parts in candidates_parts:
+            found = _safe_mod_file(base_root.joinpath(*file_parts), mod_real)
+            if found is not None:
+                return found
+    return None
+
+
+def discover_control_lua_files(mod_dir: str | Path) -> list[Path]:
+    """Discover control-stage Lua files by walking static require() edges from control.lua."""
+    root = Path(mod_dir)
+    if not root.is_dir():
+        return []
+    try:
+        mod_real = root.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return []
+
+    mod_name: str | None = None
+    info_file = _safe_mod_file(mod_real / "info.json", mod_real)
+    if info_file is not None:
+        try:
+            info_data = json.loads(info_file.read_text(encoding="utf-8-sig"))
+            if isinstance(info_data, dict):
+                raw_name = info_data.get("name")
+                if isinstance(raw_name, str) and raw_name.strip():
+                    mod_name = raw_name
+        except (OSError, ValueError):
+            pass
+
+    entry = _safe_mod_file(mod_real / "control.lua", mod_real)
+    if entry is None:
+        return []
+
+    discovered: list[Path] = []
+    visited: set[Path] = set()
+    stack: list[Path] = [entry]
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        discovered.append(cur)
+        try:
+            raw = cur.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        children: list[Path] = []
+        seen_children: set[Path] = set()
+        for spec in _extract_static_requires(raw):
+            target = _resolve_require_target(spec, cur, mod_real, mod_name)
+            if target is not None and target not in visited and target not in seen_children:
+                seen_children.add(target)
+                children.append(target)
+        for child in reversed(children):
+            stack.append(child)
+    return discovered
 
 def _lua_token_stream(cleaned: str) -> list[tuple[str, int]]:
     """Tokenize comment/string-stripped Lua into (word_or_sym, line_no)."""
@@ -688,9 +1092,11 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
         findings.append(Finding("ERROR", "mod-dir", str(mod_dir), "mod directory does not exist"))
         return findings
 
+    mod_real = Path(mod_dir).resolve(strict=True)
+
     def read_source(path):
         source = Path(path)
-        if not source.resolve().is_relative_to(Path(mod_dir).resolve()) or not source.is_file():
+        if not source.resolve().is_relative_to(mod_real) or not source.is_file():
             raise OSError(f"expected a regular file inside the mod: {path}")
         return source.read_text(encoding="utf-8-sig", errors="replace")
 
@@ -715,18 +1121,8 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
         rel = os.path.relpath(cl_path, mod_dir).replace(os.sep, "/")
         findings.extend(audit_changelog_text(read_source(cl_path), rel))
 
-    # 3. Runtime Lua checks across control.lua and scripts/**/*.lua
-    runtime_files: list[str] = []
-    ctrl = os.path.join(mod_dir, "control.lua")
-    if os.path.exists(ctrl):
-        runtime_files.append(ctrl)
-    scripts_dir = os.path.join(mod_dir, "scripts")
-    if os.path.isdir(scripts_dir):
-        for dp, dirs, fns in os.walk(scripts_dir):
-            dirs.sort()
-            for fn in sorted(fns):
-                if fn.endswith(".lua"):
-                    runtime_files.append(os.path.join(dp, fn))
+    # 3. Runtime Lua checks across control.lua and its static require() graph
+    runtime_files = discover_control_lua_files(mod_real)
 
     event_regs: dict[str, list[tuple[str, int]]] = {}
     all_event_regs: dict[str, list[tuple[str, int]]] = {}
@@ -736,7 +1132,7 @@ def audit_static(mod_dir: str | Path) -> list[Finding]:
     has_on_config_changed = False
 
     for path in runtime_files:
-        rel = os.path.relpath(path, mod_dir).replace(os.sep, "/")
+        rel = path.relative_to(mod_real).as_posix()
         raw = read_source(path)
         directive_lines = validator.strip_lua(raw, keep_line_comments=True).split("\n")
         cleaned = validator.strip_lua(raw)

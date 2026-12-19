@@ -22,6 +22,7 @@ from .proto_helpers import (
     _tech_reachability,
     _uses_builtin_placeholder_art,
 )
+from .static import discover_control_lua_files
 
 _LUA_STR_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
 
@@ -66,7 +67,7 @@ def _collect_script_enabled_recipes(mod_dir: str | Path | None) -> set[str]:
     except (OSError, RuntimeError):
         return set()
 
-    candidates: list[Path] = []
+    candidates: list[Path] = list(discover_control_lua_files(mod_real))
     ctrl = root / "control.lua"
     if os.path.lexists(ctrl):
         candidates.append(ctrl)
@@ -80,6 +81,7 @@ def _collect_script_enabled_recipes(mod_dir: str | Path | None) -> set[str]:
                         candidates.append(Path(dp) / fn)
 
     enabled: set[str] = set()
+    seen: set[Path] = set()
     for path in candidates:
         try:
             if path.is_symlink():
@@ -88,8 +90,9 @@ def _collect_script_enabled_recipes(mod_dir: str | Path | None) -> set[str]:
             if not stat.S_ISREG(st.st_mode):
                 continue
             resolved = path.resolve(strict=True)
-            if not resolved.is_relative_to(mod_real):
+            if not resolved.is_relative_to(mod_real) or resolved in seen:
                 continue
+            seen.add(resolved)
             raw = resolved.read_text(encoding="utf-8-sig", errors="replace")
             cleaned = validator.strip_lua(raw, keep_strings=True)
             enabled.update(_extract_direct_recipe_enables(cleaned))
