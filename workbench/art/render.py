@@ -20,6 +20,14 @@ def _clear_stale_raw_outputs(out_dir: str) -> None:
                 os.remove(path)
 
 
+def _light_data_key(light_data) -> int:
+    """Identify underlying Blender datablock stably across distinct Python wrappers."""
+    ptr = getattr(light_data, "as_pointer", None)
+    if callable(ptr):
+        return int(ptr())
+    return id(light_data)
+
+
 def _mute_scene_lights(scene):
     """Zero out lights, world background, and indirect bounces so emission-only masks render cleanly."""
     import bpy
@@ -28,7 +36,7 @@ def _mute_scene_lights(scene):
     seen_data: set[int] = set()
     for obj in bpy.data.objects:
         if obj.type == "LIGHT" and obj.data is not None:
-            key = id(obj.data)
+            key = _light_data_key(obj.data)
             if key in seen_data:
                 continue
             seen_data.add(key)
@@ -128,19 +136,21 @@ def render_machine(
     if set_tint_pass is not None:
         saved = _mute_scene_lights(scene)
         try:
-            set_tint_pass(True)
-            if count > 0:
-                for f in range(count):
+            try:
+                set_tint_pass(True)
+                if count > 0:
+                    for f in range(count):
+                        if set_frame:
+                            set_frame(f / count, working=True)
+                        _render(f"tint_{f:02d}.png")
+                else:
                     if set_frame:
-                        set_frame(f / count, working=True)
-                    _render(f"tint_{f:02d}.png")
-            else:
-                if set_frame:
-                    set_frame(0.25, working=True)
-                _render("tint.png")
-            meta["recipe_tint"] = True
+                        set_frame(0.25, working=True)
+                    _render("tint.png")
+                meta["recipe_tint"] = True
+            finally:
+                set_tint_pass(False)
         finally:
-            set_tint_pass(False)
             _restore_scene_lights(scene, *saved)
 
     if meta:

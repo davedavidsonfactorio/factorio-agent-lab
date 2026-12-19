@@ -355,22 +355,7 @@ def _render(
     print(f"packed {info['frames']} frames of {info['frame'][0]}x{info['frame'][1]} into {gfx_dir}; "
           f"previews in {preview_dir}")
     if a.emit_lua:
-        print(
-            pack.lua_snippet(
-                name,
-                info["frame"][0],
-                info["frame"][1],
-                info["frames"],
-                info["line_length"],
-                asset_dir,
-                glow=info["glow"],
-                glow_frames=info["glow_frames"],
-                glow_always=info["glow_always"],
-                glow_working_frames=info["glow_working_frames"],
-                recipe_tint=info["recipe_tint"],
-                tint_frames=info["tint_frames"],
-            )
-        )
+        print(pack.lua_snippet_from_info(info, asset_dir))
     if not a.keep:
         shutil.rmtree(out, ignore_errors=True)
     return 0
@@ -1445,23 +1430,7 @@ def cmd_mod_art_pack(a) -> int:
     except (FileNotFoundError, OSError, ValueError) as exc:
         return _cli_err(f"mod art pack: {exc}", json_out, code=1)
 
-    snippet = (
-        pack.lua_snippet(
-            info["name"],
-            info["frame"][0],
-            info["frame"][1],
-            info["frames"],
-            info["line_length"],
-            a.gfx_path,
-            glow=info["glow"],
-            glow_frames=info["glow_frames"],
-            glow_always=info["glow_always"],
-            glow_working_frames=info["glow_working_frames"],
-            recipe_tint=info["recipe_tint"],
-            tint_frames=info["tint_frames"],
-        )
-        if a.emit_lua else None
-    )
+    snippet = pack.lua_snippet_from_info(info, a.gfx_path) if a.emit_lua else None
     if json_out:
         payload = {
             "ok": True,

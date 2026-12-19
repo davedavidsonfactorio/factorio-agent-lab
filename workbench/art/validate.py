@@ -115,24 +115,26 @@ def _clips_edge(bb: tuple[int, int, int, int], width: int, height: int) -> bool:
     return bb[0] == 0 or bb[1] == 0 or bb[2] == width or bb[3] == height
 
 
-def _read_info_lua_frames(gfx_dir: str, name: str, idle_size: tuple[int, int]) -> int | None:
-    """Read frame count from `<name>-info.lua` or `info.lua` when present and matching `idle_size`."""
+def _read_info_lua_frames(gfx_dir: str, name: str, idle_size: tuple[int, int]) -> tuple[int | None, str | None]:
+    """Read frame count from `<name>-info.lua` or `info.lua` when present and matching `idle_size`.
+
+    Returns `(frames_or_none, error_or_none)`.
+    """
     for fn in (f"{name}-info.lua", "info.lua"):
         p = os.path.join(gfx_dir, fn)
         if not os.path.isfile(p):
             continue
         try:
-            text = open(p, encoding="utf-8").read()
-        except OSError:
-            continue
+            with open(p, encoding="utf-8") as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            return None, f"unreadable metadata file {fn}: {exc}"
         mw = re.search(r"\bwidth\s*=\s*(\d+)", text)
         mh = re.search(r"\bheight\s*=\s*(\d+)", text)
         mf = re.search(r"\bframes\s*=\s*(\d+)", text)
         if mw and mh and mf and (int(mw.group(1)), int(mh.group(1))) == idle_size:
-            val = int(mf.group(1))
-            if val > 0:
-                return val
-    return None
+            return int(mf.group(1)), None
+    return None, None
 
 
 def validate_sprite_dir(
@@ -206,6 +208,12 @@ def validate_sprite_dir(
     elif _alpha_bbox(icon) is None:
         errs.append(f"{name}-icon.png is completely transparent")
 
+    expected_frames = frame_count
+    if expected_frames is None:
+        expected_frames, meta_err = _read_info_lua_frames(gfx_dir, name, idle.size)
+        if meta_err:
+            errs.append(meta_err)
+
     wk_size: tuple[int, int] | None = None
     if os.path.isfile(working_p):
         wk = _open(working_p)
@@ -220,9 +228,6 @@ def validate_sprite_dir(
                     errs.append(f"{name}-working.png is completely transparent")
                 else:
                     cols, rows = wk.width // idle.width, wk.height // idle.height
-                    expected_frames = frame_count
-                    if expected_frames is None:
-                        expected_frames = _read_info_lua_frames(gfx_dir, name, idle.size)
                     cell_bbs: list[tuple[int, int, tuple[int, int, int, int] | None]] = []
                     for r in range(rows):
                         for c in range(cols):
@@ -235,14 +240,21 @@ def validate_sprite_dir(
                                     "increase canvas size"
                                 )
                     last_occupied = max((idx for idx, (_, _, bb) in enumerate(cell_bbs) if bb is not None), default=-1)
-                    if expected_frames is not None and expected_frames <= len(cell_bbs):
-                        check_limit = expected_frames
+                    if expected_frames is not None and expected_frames > 0:
+                        if len(cell_bbs) < expected_frames:
+                            errs.append(
+                                f"{name}-working.png grid has capacity for {len(cell_bbs)} frames, "
+                                f"expected {expected_frames}"
+                            )
+                        check_limit = min(expected_frames, len(cell_bbs))
                     else:
                         check_limit = last_occupied + 1
                     for idx in range(check_limit):
                         c, r, bb = cell_bbs[idx]
                         if bb is None:
                             errs.append(f"{name}-working.png frame ({c},{r}) is completely transparent")
+    elif expected_frames is not None and expected_frames > 0:
+        errs.append(f"missing required working sheet: {name}-working.png (metadata declares {expected_frames} frames)")
 
     for opt_suffix in aux_suffixes:
         opt_p = os.path.join(gfx_dir, f"{name}-{opt_suffix}.png")
