@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import sys
 from PIL import Image, ImageDraw
 
@@ -114,11 +115,32 @@ def _clips_edge(bb: tuple[int, int, int, int], width: int, height: int) -> bool:
     return bb[0] == 0 or bb[1] == 0 or bb[2] == width or bb[3] == height
 
 
+def _read_info_lua_frames(gfx_dir: str, name: str, idle_size: tuple[int, int]) -> int | None:
+    """Read frame count from `<name>-info.lua` or `info.lua` when present and matching `idle_size`."""
+    for fn in (f"{name}-info.lua", "info.lua"):
+        p = os.path.join(gfx_dir, fn)
+        if not os.path.isfile(p):
+            continue
+        try:
+            text = open(p, encoding="utf-8").read()
+        except OSError:
+            continue
+        mw = re.search(r"\bwidth\s*=\s*(\d+)", text)
+        mh = re.search(r"\bheight\s*=\s*(\d+)", text)
+        mf = re.search(r"\bframes\s*=\s*(\d+)", text)
+        if mw and mh and mf and (int(mw.group(1)), int(mh.group(1))) == idle_size:
+            val = int(mf.group(1))
+            if val > 0:
+                return val
+    return None
+
+
 def validate_sprite_dir(
     gfx_dir: str,
     name: str,
     *,
     aux_suffixes: tuple[str, ...] = AUX_SUFFIXES,
+    frame_count: int | None = None,
 ) -> list[str]:
     """Validate packed entity sprites in `gfx_dir` for `<name>`. Returns a list of error strings (empty = valid).
 
@@ -127,6 +149,8 @@ def validate_sprite_dir(
     - RGBA color mode across all sheets.
     - Even frame dimensions on idle (required for `scale = 0.5`).
     - Non-empty alpha channel and zero canvas-edge clipping on idle, shadow, working, and auxiliary frames.
+    - Every occupied working frame is non-empty (flags transparent middle/missing frames while allowing
+      trailing grid padding cells).
     - Exact 64x64 RGBA non-empty icon.
     - Exact grid alignment of `<name>-working.png` and auxiliary passes (`glow`, `glow-working`, `tint`).
     """
@@ -196,15 +220,29 @@ def validate_sprite_dir(
                     errs.append(f"{name}-working.png is completely transparent")
                 else:
                     cols, rows = wk.width // idle.width, wk.height // idle.height
+                    expected_frames = frame_count
+                    if expected_frames is None:
+                        expected_frames = _read_info_lua_frames(gfx_dir, name, idle.size)
+                    cell_bbs: list[tuple[int, int, tuple[int, int, int, int] | None]] = []
                     for r in range(rows):
                         for c in range(cols):
                             cell = wk.crop((c * idle.width, r * idle.height, (c + 1) * idle.width, (r + 1) * idle.height))
                             bb = _alpha_bbox(cell)
+                            cell_bbs.append((c, r, bb))
                             if bb and _clips_edge(bb, idle.width, idle.height):
                                 errs.append(
                                     f"{name}-working.png frame ({c},{r}) clips canvas edge {bb} on {idle.size}; "
                                     "increase canvas size"
                                 )
+                    last_occupied = max((idx for idx, (_, _, bb) in enumerate(cell_bbs) if bb is not None), default=-1)
+                    if expected_frames is not None and expected_frames <= len(cell_bbs):
+                        check_limit = expected_frames
+                    else:
+                        check_limit = last_occupied + 1
+                    for idx in range(check_limit):
+                        c, r, bb = cell_bbs[idx]
+                        if bb is None:
+                            errs.append(f"{name}-working.png frame ({c},{r}) is completely transparent")
 
     for opt_suffix in aux_suffixes:
         opt_p = os.path.join(gfx_dir, f"{name}-{opt_suffix}.png")

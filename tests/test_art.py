@@ -463,3 +463,155 @@ def test_lab_mod_art_cli(tmp_path, capsys):
     assert rc == 0
     cout = json.loads(capsys.readouterr().out)
     assert cout["ok"] is True and cout["half_scale"] is True and cmp_out.is_file()
+
+
+def test_pack_review_regressions(tmp_path, capsys):
+    import json
+    import lab
+    import validate
+
+    # 1. Shared graphics dir: two entities with per-entity info_lua_name do not clobber each other,
+    #    and non-generated Lua files are never overwritten.
+    r1, r2, g, p = tmp_path / "r1", tmp_path / "r2", tmp_path / "shared_g", tmp_path / "p"
+    _fake_renders(r1, frames=2)
+    _fake_renders(r2, frames=4)
+    pack.pack(str(r1), str(g), str(p), name="alpha", info_lua_name="alpha-info.lua")
+    pack.pack(str(r2), str(g), str(p), name="beta", info_lua_name="beta-info.lua")
+    assert "frames = 2" in (g / "alpha-info.lua").read_text(encoding="utf-8")
+    assert "frames = 4" in (g / "beta-info.lua").read_text(encoding="utf-8")
+
+    (g / "info.lua").write_text("-- handwritten\nreturn { custom = true }\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-generated"):
+        pack.pack(str(r1), str(g), str(p), name="alpha", info_lua_name="info.lua")
+    assert "handwritten" in (g / "info.lua").read_text(encoding="utf-8")
+
+    # 2. Failed validation preserves previously valid art byte-for-byte.
+    g_val, p_val = tmp_path / "g_val", tmp_path / "p_val"
+    pack.pack(str(r1), str(g_val), str(p_val), name="unit", validate=True)
+    before_idle = (g_val / "unit-idle.png").read_bytes()
+    before_info = (g_val / "info.lua").read_bytes()
+
+    r_bad = tmp_path / "r_bad"
+    _fake_renders(r_bad, frames=2)
+    # Clip canvas edge on idle
+    _draw_box(box=(0, 96, 160, 160)).save(r_bad / "idle.png")
+    with pytest.raises(ValueError, match="validation failed"):
+        pack.pack(str(r_bad), str(g_val), str(p_val), name="unit", validate=True)
+    assert (g_val / "unit-idle.png").read_bytes() == before_idle
+    assert (g_val / "info.lua").read_bytes() == before_info
+
+    # 3. Numbered auxiliary sequences without working frames and ambiguous static+numbered inputs raise ValueError.
+    r_static = tmp_path / "r_static"
+    _fake_renders(r_static, frames=0)
+    _draw_box(color=(40, 200, 180, 255)).save(r_static / "glow_00.png")
+    with pytest.raises(ValueError, match="without working frames"):
+        pack.pack(str(r_static), str(g_val), str(p_val), name="unit")
+
+    r_ambig = tmp_path / "r_ambig"
+    _fake_renders(r_ambig, frames=2)
+    _draw_box(color=(40, 200, 180, 255)).save(r_ambig / "glow.png")
+    _draw_box(color=(40, 200, 180, 255)).save(r_ambig / "glow_00.png")
+    _draw_box(color=(40, 200, 180, 255)).save(r_ambig / "glow_01.png")
+    with pytest.raises(ValueError, match="ambiguous glow"):
+        pack.pack(str(r_ambig), str(g_val), str(p_val), name="unit")
+
+    # 4. Huge sparse gap index fails fast without O(max_index) memory allocation.
+    r_sparse = tmp_path / "r_sparse"
+    _fake_renders(r_sparse, frames=1)
+    _draw_box().save(r_sparse / "working_999999999.png")
+    with pytest.raises(ValueError, match="gap"):
+        pack.pack(str(r_sparse), str(g_val), str(p_val), name="unit")
+
+    # 5. NaN/Inf numeric inputs and corrupt PNGs return clean JSON errors and preserve existing outputs.
+    for bad_kw in (
+        {"shadow_boost": float("nan")},
+        {"shadow_boost": float("inf")},
+        {"sharpen": float("nan")},
+        {"footprint": (float("nan"), 3.0)},
+    ):
+        with pytest.raises(ValueError):
+            pack.pack(str(r1), str(g_val), str(p_val), name="unit", **bad_kw)
+
+    r_corrupt = tmp_path / "r_corrupt"
+    _fake_renders(r_corrupt, frames=0)
+    (r_corrupt / "idle.png").write_bytes(b"not a png")
+    rc = lab.main([
+        "mod", "art", "pack", str(r_corrupt), str(g_val), str(p_val),
+        "--name", "unit", "--json",
+    ])
+    assert rc == 1
+    err_payload = json.loads(capsys.readouterr().out)
+    assert err_payload["ok"] is False and "error" in err_payload
+    assert (g_val / "unit-idle.png").read_bytes() == before_idle
+
+    # 6. Transparent middle working frame fails validate_sprite_dir (trailing padding still allowed).
+    r_mid, g_mid, p_mid = tmp_path / "r_mid", tmp_path / "g_mid", tmp_path / "p_mid"
+    _fake_renders(r_mid, frames=3)  # 3 frames in 2x2 sheet (line_length=2) -> cell (1,1) is trailing padding
+    pack.pack(str(r_mid), str(g_mid), str(p_mid), name="mid", line_length=2)
+    assert validate.validate_sprite_dir(str(g_mid), "mid") == []
+    # Blank out middle frame (1,0)
+    wk = Image.open(g_mid / "mid-working.png")
+    wk.paste((0, 0, 0, 0), (128, 0, 256, 128))
+    wk.save(g_mid / "mid-working.png")
+    errs = validate.validate_sprite_dir(str(g_mid), "mid")
+    assert any("mid-working.png frame (1,0) is completely transparent" in e for e in errs), errs
+
+    # 7. lua_snippet emits auxiliary working_visualisations when glow / glow_working / tint are set.
+    snippet = pack.lua_snippet(
+        "demo", 128, 128, 4, 4, "__my-mod__/graphics",
+        glow=True, glow_frames=1, glow_always=True, glow_working_frames=4, recipe_tint=True, tint_frames=4,
+    )
+    assert "demo-glow.png" in snippet and "demo-glow-working.png" in snippet and "demo-tint.png" in snippet
+    assert "working_visualisations" in snippet and 'apply_recipe_tint = "primary"' in snippet
+
+
+def test_render_clears_stale_outputs_and_restores_linked_lights(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import render as art_render
+
+    shared_light = SimpleNamespace(energy=5.0)
+    light_obj_1 = SimpleNamespace(type="LIGHT", data=shared_light)
+    light_obj_2 = SimpleNamespace(type="LIGHT", data=shared_light)
+    rendered_paths: list[str] = []
+
+    scene = SimpleNamespace(
+        render=SimpleNamespace(filepath=""),
+        world="orig_world",
+        cycles=SimpleNamespace(diffuse_bounces=2, glossy_bounces=2),
+    )
+
+    def _fake_render(write_still=True):
+        rendered_paths.append(os.path.basename(scene.render.filepath))
+        _draw_box(size=64).save(scene.render.filepath)
+
+    fake_bpy = SimpleNamespace(
+        data=SimpleNamespace(objects=[light_obj_1, light_obj_2]),
+        ops=SimpleNamespace(render=SimpleNamespace(render=_fake_render)),
+    )
+    monkeypatch.setitem(sys.modules, "bpy", fake_bpy)
+
+    out_dir = tmp_path / "raw"
+    out_dir.mkdir()
+    # Pre-seed stale outputs from an earlier animated glow render
+    (out_dir / "working_05.png").write_bytes(b"stale")
+    (out_dir / "glow_00.png").write_bytes(b"stale")
+    (out_dir / "render_meta.json").write_text('{"glow": true}', encoding="utf-8")
+
+    ground = SimpleNamespace(hide_render=False)
+    model = [SimpleNamespace(visible_camera=True)]
+
+    art_render.render_machine(
+        scene, str(out_dir), model, ground, frames=2, glow_mode="working", glow_animated=False
+    )
+    assert not (out_dir / "working_05.png").exists()
+    assert not (out_dir / "glow_00.png").exists()
+    assert (out_dir / "glow.png").is_file()
+    assert shared_light.energy == 5.0
+    assert scene.world == "orig_world"
+    assert scene.cycles.diffuse_bounces == 2 and scene.cycles.glossy_bounces == 2
+
+    # Second render disabling glow must remove stale glow.png and render_meta.json
+    art_render.render_machine(scene, str(out_dir), model, ground, frames=0, glow_mode=None)
+    assert not (out_dir / "glow.png").exists()
+    assert not (out_dir / "render_meta.json").exists()
+    assert not (out_dir / "working_00.png").exists()

@@ -310,6 +310,7 @@ def _render(
     asset_dir: str,
     *,
     emit_info_lua: bool = False,
+    info_lua_name: str = "info.lua",
 ) -> int:
     """Run a Blender art script, then pack sheets into gfx_dir and previews into preview_dir."""
     import time
@@ -345,21 +346,31 @@ def _render(
             shadow_boost=a.shadow_boost,
             sharpen=getattr(a, "sharpen", 0.0),
             emit_info_lua=emit_info_lua,
+            info_lua_name=info_lua_name,
+            validate=getattr(a, "validate", False),
         )
-    except (FileNotFoundError, ValueError) as exc:
+    except (FileNotFoundError, OSError, ValueError) as exc:
         print(f"pack failed: {exc}")
         return 1
-    if getattr(a, "validate", False):
-        import validate as art_validate
-        errs = art_validate.validate_sprite_dir(gfx_dir, name)
-        if errs:
-            for e in errs:
-                print(f"ERROR: {e}")
-            return 1
     print(f"packed {info['frames']} frames of {info['frame'][0]}x{info['frame'][1]} into {gfx_dir}; "
           f"previews in {preview_dir}")
     if a.emit_lua:
-        print(pack.lua_snippet(name, info["frame"][0], info["frame"][1], info["frames"], info["line_length"], asset_dir))
+        print(
+            pack.lua_snippet(
+                name,
+                info["frame"][0],
+                info["frame"][1],
+                info["frames"],
+                info["line_length"],
+                asset_dir,
+                glow=info["glow"],
+                glow_frames=info["glow_frames"],
+                glow_always=info["glow_always"],
+                glow_working_frames=info["glow_working_frames"],
+                recipe_tint=info["recipe_tint"],
+                tint_frames=info["tint_frames"],
+            )
+        )
     if not a.keep:
         shutil.rmtree(out, ignore_errors=True)
     return 0
@@ -1397,6 +1408,9 @@ def cmd_mod_render(a) -> int:
     preview = a.preview_dir or os.path.join(a.dir, "lab-preview")
     rel_gfx = os.path.relpath(os.path.abspath(gfx_dir), os.path.abspath(a.dir)).replace(os.sep, "/")
     asset_dir = f"__{info['name']}__/{rel_gfx}" if not rel_gfx.startswith("..") else f"__{info['name']}__/graphics"
+    # Shared <dir>/graphics holds multiple entities: scope metadata filename by entity prefix unless using a
+    # dedicated per-entity --gfx-dir (whose basename matches the entity name).
+    default_info_name = "info.lua" if (a.gfx_dir and os.path.basename(os.path.normpath(gfx_dir)) == name) else f"{name}-info.lua"
     return _render(
         a,
         script,
@@ -1405,12 +1419,12 @@ def cmd_mod_render(a) -> int:
         name,
         asset_dir,
         emit_info_lua=not getattr(a, "no_info_lua", False),
+        info_lua_name=default_info_name,
     )
 
 
 def cmd_mod_art_pack(a) -> int:
     import pack
-    import validate as art_validate
 
     json_out = getattr(a, "json_out", False)
     try:
@@ -1425,22 +1439,32 @@ def cmd_mod_art_pack(a) -> int:
             shadow_boost=a.shadow_boost,
             sharpen=a.sharpen,
             emit_info_lua=not a.no_info_lua,
+            info_lua_name=a.info_lua_name,
+            validate=a.validate,
         )
-    except (FileNotFoundError, ValueError) as exc:
+    except (FileNotFoundError, OSError, ValueError) as exc:
         return _cli_err(f"mod art pack: {exc}", json_out, code=1)
 
-    errs: list[str] = []
-    if a.validate:
-        errs = art_validate.validate_sprite_dir(a.gfx_dir, a.name)
-
-    ok = not errs
     snippet = (
-        pack.lua_snippet(info["name"], info["frame"][0], info["frame"][1], info["frames"], info["line_length"], a.gfx_path)
+        pack.lua_snippet(
+            info["name"],
+            info["frame"][0],
+            info["frame"][1],
+            info["frames"],
+            info["line_length"],
+            a.gfx_path,
+            glow=info["glow"],
+            glow_frames=info["glow_frames"],
+            glow_always=info["glow_always"],
+            glow_working_frames=info["glow_working_frames"],
+            recipe_tint=info["recipe_tint"],
+            tint_frames=info["tint_frames"],
+        )
         if a.emit_lua else None
     )
     if json_out:
         payload = {
-            "ok": ok,
+            "ok": True,
             "name": info["name"],
             "frame": list(info["frame"]),
             "frames": info["frames"],
@@ -1455,17 +1479,13 @@ def cmd_mod_art_pack(a) -> int:
             "tint_frames": info["tint_frames"],
             "info_lua": info["info_lua"],
             "outputs": info["outputs"],
-            "errors": errs,
+            "errors": [],
         }
         if snippet is not None:
             payload["lua_snippet"] = snippet
         print(json.dumps(payload, indent=2))
-        return 0 if ok else 1
+        return 0
 
-    if errs:
-        for e in errs:
-            print(f"ERROR: {e}")
-        return 1
     print(f"packed {info['name']}: frame={info['frame']} frames={info['frames']} sheet={info['sheet']}")
     if snippet is not None:
         print()
@@ -1694,7 +1714,8 @@ def _add_mod_parsers(sub) -> None:
         help="alpha-aware unsharp amount after downscale (pass without value for 0.6)",
     )
     ap_pack.add_argument("--no-info-lua", action="store_true", help="skip emitting info.lua")
-    ap_pack.add_argument("--validate", action="store_true", help="validate packed sprites after writing")
+    ap_pack.add_argument("--info-lua-name", default="info.lua", help="metadata Lua filename (default: info.lua)")
+    ap_pack.add_argument("--validate", action="store_true", help="validate staged sprites before committing outputs")
     ap_pack.add_argument("--gfx-path", default=None, help="Factorio path for --emit-lua")
     ap_pack.add_argument("--emit-lua", action="store_true", help="emit a Factorio 2.1 graphics_set Lua snippet")
     ap_pack.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")

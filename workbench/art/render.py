@@ -3,6 +3,21 @@ from __future__ import annotations
 
 import json
 import os
+import re
+
+_RAW_STATIC_FILES = ("idle.png", "shadow.png", "glow.png", "tint.png", "render_meta.json")
+_RAW_SEQ_RE = re.compile(r"^(?:working|glow|glow_working|tint)_\d+\.png$")
+
+
+def _clear_stale_raw_outputs(out_dir: str) -> None:
+    """Remove pipeline-owned raw outputs before rendering into a reused directory."""
+    if not os.path.isdir(out_dir):
+        return
+    for fn in os.listdir(out_dir):
+        if fn in _RAW_STATIC_FILES or _RAW_SEQ_RE.match(fn):
+            path = os.path.join(out_dir, fn)
+            if os.path.isfile(path):
+                os.remove(path)
 
 
 def _mute_scene_lights(scene):
@@ -10,8 +25,13 @@ def _mute_scene_lights(scene):
     import bpy
 
     saved_lights = []
+    seen_data: set[int] = set()
     for obj in bpy.data.objects:
-        if obj.type == "LIGHT":
+        if obj.type == "LIGHT" and obj.data is not None:
+            key = id(obj.data)
+            if key in seen_data:
+                continue
+            seen_data.add(key)
             saved_lights.append((obj.data, obj.data.energy))
             obj.data.energy = 0.0
 
@@ -46,6 +66,8 @@ def render_machine(
 ) -> None:
     """Render idle.png, working_00..NN.png (when frames > 0), shadow.png, and optional glow / tint passes.
 
+    Clears pipeline-owned raw files in `out_dir` before rendering so reusing a directory never mixes old
+    frames or stale `render_meta.json`.
     glow_mode: None (skip), "always" (renders idle glow.png + optional synchronized glow_working_00..NN.png
                when glow_animated=True), or "working" (renders working glow.png or glow_00..NN.png).
     set_tint_pass: optional callable(enabled: bool) to toggle a white emissive mask for recipe-tinted overlays.
@@ -56,6 +78,7 @@ def render_machine(
         raise ValueError(f"glow_mode must be None, 'always', or 'working', got {glow_mode!r}")
 
     os.makedirs(out_dir, exist_ok=True)
+    _clear_stale_raw_outputs(out_dir)
 
     def _render(filename: str) -> None:
         scene.render.filepath = os.path.join(out_dir, filename)
