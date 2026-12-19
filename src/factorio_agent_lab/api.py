@@ -373,6 +373,9 @@ def cmd_event(args) -> int:
 def cmd_define(args) -> int:
     rt = load_api("runtime")
     parts = [p for p in args.path.replace("defines.", "").split(".") if p]
+    if not parts:
+        print(f"Define path '{args.path}' must name a key under defines (e.g. 'direction', 'events').", file=sys.stderr)
+        return 2
     nodes = rt["defines"]
     cur = None
     for part in parts:
@@ -570,7 +573,7 @@ def main(argv: list[str] | None = None, prog: str | None = None) -> int:
         load_api.cache_clear()
     try:
         return args.fn(args)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, OSError, json.JSONDecodeError) as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
     except re.error as e:

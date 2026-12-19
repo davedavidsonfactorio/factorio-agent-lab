@@ -135,10 +135,14 @@ if __name__ == "__main__":
     except ImportError:
         out = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "build", "calibration", "calibration.png"))
         rdir = os.path.join(os.path.dirname(out), "calibration-renders")
-        vanilla_dir()  # fail early when Factorio is missing; also puts workbench/ on sys.path
-        from common import find_blender
+        vanilla_dir()  # fail early when Factorio is missing
+        blender_bin = _common.find_blender()
         for tilt, square in VARIANTS:
             for size in (3, 1):
-                subprocess.run([find_blender(), "-b", "-P", os.path.abspath(__file__), "--", rdir, str(tilt), str(square), str(size)],
-                               check=True, capture_output=True)
+                subprocess.run(
+                    [blender_bin, "-b", "--factory-startup", "--python-exit-code", "1",
+                     "-P", os.path.abspath(__file__), "--", rdir, str(tilt), str(square), str(size)],
+                    check=True,
+                    capture_output=True,
+                )
         composite(rdir, out)

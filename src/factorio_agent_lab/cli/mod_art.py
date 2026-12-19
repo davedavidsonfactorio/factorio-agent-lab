@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -267,8 +268,14 @@ def cmd_mod_art_diff(a) -> int:
         return _cli_err(f"art diff: path not found: {after}", json_out, code=2)
     if os.path.isdir(before) != os.path.isdir(after):
         return _cli_err("art diff: before and after must both be files or both be directories", json_out, code=2)
-    if a.pixel_tolerance < 0:
-        return _cli_err("art diff: --pixel-tolerance must be >= 0", json_out, code=2)
+    if a.pixel_tolerance < 0 or a.pixel_tolerance > 255:
+        return _cli_err("art diff: --pixel-tolerance must be in [0, 255]", json_out, code=2)
+    if a.max_rmse is not None and (not math.isfinite(a.max_rmse) or a.max_rmse < 0.0):
+        return _cli_err("art diff: --max-rmse must be a finite number >= 0", json_out, code=2)
+    if a.max_changed_pct is not None and (not math.isfinite(a.max_changed_pct) or not (0.0 <= a.max_changed_pct <= 100.0)):
+        return _cli_err("art diff: --max-changed-pct must be a finite number in [0, 100]", json_out, code=2)
+    if a.min_alpha_iou is not None and (not math.isfinite(a.min_alpha_iou) or not (0.0 <= a.min_alpha_iou <= 1.0)):
+        return _cli_err("art diff: --min-alpha-iou must be a finite number in [0, 1]", json_out, code=2)
 
     try:
         if os.path.isdir(before):

@@ -106,6 +106,50 @@ def test_compare_dirs_structural_changes_fail_under_any_gate(tmp_path, capsys):
     assert len(gated["failures"]) == 3
 
 
+def test_compare_rejects_output_alias_empty_dirs_and_invalid_thresholds(tmp_path, capsys):
+    before = tmp_path / "before"
+    after = tmp_path / "after"
+    a = _save_rgba(before / "s.png", (16, 16), rects=[(2, 2, 10, 10, (50, 60, 70, 255))])
+    b = _save_rgba(after / "s.png", (16, 16), rects=[(2, 2, 10, 10, (90, 60, 70, 255))])
+    orig_a = a.read_bytes()
+    orig_b = b.read_bytes()
+
+    # File alias (direct and symlink) rejected without modifying source bytes
+    alias_link = tmp_path / "link-to-a.png"
+    os.symlink(str(a), str(alias_link))
+    assert lab.main(["mod", "art", "diff", str(a), str(b), "--out", str(a), "--json"]) == 2
+    capsys.readouterr()
+    assert lab.main(["mod", "art", "diff", str(a), str(b), "--out", str(alias_link), "--json"]) == 2
+    capsys.readouterr()
+
+    # Directory overlap rejected without modifying source bytes
+    assert lab.main(["mod", "art", "diff", str(before), str(after), "--out", str(before), "--json"]) == 2
+    capsys.readouterr()
+    assert lab.main(["mod", "art", "diff", str(before), str(after), "--out", str(after / "nested"), "--json"]) == 2
+    capsys.readouterr()
+    assert a.read_bytes() == orig_a
+    assert b.read_bytes() == orig_b
+
+    # Empty directories fail under active regression gate
+    e1, e2 = tmp_path / "e1", tmp_path / "e2"
+    e1.mkdir()
+    e2.mkdir()
+    assert lab.main(["mod", "art", "diff", str(e1), str(e2), "--fail-on-diff", "--json"]) == 1
+    assert "no PNG files found" in json.loads(capsys.readouterr().out)["failures"][0]
+
+    # Non-finite and out-of-range thresholds rejected with exit 2
+    for bad_args in (
+        ["--max-rmse", "nan"],
+        ["--max-rmse", "inf"],
+        ["--max-rmse", "-0.1"],
+        ["--max-changed-pct", "101"],
+        ["--min-alpha-iou", "1.5"],
+        ["--pixel-tolerance", "256"],
+    ):
+        assert lab.main(["mod", "art", "diff", str(a), str(b), *bad_args, "--json"]) == 2
+        assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
 def test_wear_profile_and_parts_pure_python():
     wp = art_wear.WearProfile(edge_wear=0.3, grime=0.2, scratch_scale=20.0, roughness_var=0.1, seed=5)
     assert wp.edge_wear == 0.3

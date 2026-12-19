@@ -1,6 +1,7 @@
 """Prototype best-practices audit (from data-raw-dump.json)."""
 import os
 import re
+import stat
 from pathlib import Path
 
 from .. import validator
@@ -22,32 +23,75 @@ from .proto_helpers import (
     _uses_builtin_placeholder_art,
 )
 
-def _collect_runtime_lua(mod_dir: str | Path | None) -> str:
-    """Collect comment-stripped runtime Lua text (control.lua + scripts/script subdirs) for script-gate checks."""
+_DYNAMIC_RECIPE_ENABLE_RE = re.compile(r"\brecipes\s*\[\s*[^\"'\]\n]+\]\s*\.enabled\s*=\s*true\b")
+
+
+def _collect_runtime_lua_files(mod_dir: str | Path | None) -> list[str]:
+    """Collect comment-stripped runtime Lua texts (control.lua + scripts/script), enforcing containment & regular files."""
     if not mod_dir:
-        return ""
+        return []
     root = Path(mod_dir)
     if not root.is_dir():
-        return ""
-    chunks: list[str] = []
+        return []
+    try:
+        mod_real = root.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return []
+
     candidates: list[Path] = []
     ctrl = root / "control.lua"
-    if ctrl.is_file():
+    if os.path.lexists(ctrl):
         candidates.append(ctrl)
     for sub_name in ("scripts", "script"):
         sub_dir = root / sub_name
-        if sub_dir.is_dir():
-            for dp, _, fns in os.walk(sub_dir):
+        if sub_dir.is_dir() and not sub_dir.is_symlink():
+            for dp, dns, fns in os.walk(sub_dir, followlinks=False):
+                dns[:] = sorted(d for d in dns if not os.path.islink(os.path.join(dp, d)))
                 for fn in sorted(fns):
                     if fn.endswith(".lua"):
                         candidates.append(Path(dp) / fn)
+
+    chunks: list[str] = []
     for path in candidates:
         try:
-            raw = path.read_text(encoding="utf-8-sig", errors="replace")
+            if path.is_symlink():
+                continue
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            resolved = path.resolve(strict=True)
+            if not resolved.is_relative_to(mod_real):
+                continue
+            raw = resolved.read_text(encoding="utf-8-sig", errors="replace")
             chunks.append(validator.strip_lua(raw, keep_strings=True))
-        except OSError:
+        except (OSError, RuntimeError):
             continue
-    return "\n".join(chunks)
+    return chunks
+
+
+def _is_recipe_script_enabled(rname: str, runtime_chunks: list[str]) -> bool:
+    """Return True iff runtime Lua shows concrete evidence of enabling `rname` (never `.enabled = false`)."""
+    if not runtime_chunks:
+        return False
+    q = re.escape(rname)
+    direct_enable = re.compile(rf"\brecipes\s*\[\s*(['\"]){q}\1\s*\]\s*\.enabled\s*=\s*true\b")
+    direct_disable = re.compile(rf"\brecipes\s*\[\s*(['\"]){q}\1\s*\]\s*\.enabled\s*=\s*false\b")
+    ident_enable = (
+        re.compile(rf"\brecipes\.{q}\.enabled\s*=\s*true\b")
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", rname)
+        else None
+    )
+    quoted_double = f'"{rname}"'
+    quoted_single = f"'{rname}'"
+
+    for chunk in runtime_chunks:
+        if direct_enable.search(chunk) or (ident_enable is not None and ident_enable.search(chunk)):
+            return True
+        if direct_disable.search(chunk):
+            continue
+        if (quoted_double in chunk or quoted_single in chunk) and _DYNAMIC_RECIPE_ENABLE_RE.search(chunk):
+            return True
+    return False
 
 
 def audit_prototypes(
@@ -259,8 +303,7 @@ def audit_prototypes(
                         visible_recipe_unlockers.setdefault(r, []).append(tname)
 
     has_control = bool(mod_dir and os.path.isfile(os.path.join(str(mod_dir), "control.lua")))
-    runtime_lua = _collect_runtime_lua(mod_dir) if has_control else ""
-    runtime_has_recipe_enable = bool(runtime_lua and "recipes" in runtime_lua and "enabled" in runtime_lua)
+    runtime_chunks = _collect_runtime_lua_files(mod_dir) if has_control else []
     reachable_techs, blocked_techs = _tech_reachability(all_techs, allow_script_disabled=has_control)
 
     # 3. Recipes: crafters, fluid-box capacity, icons, reachability, spoilage, subgroups & UI order
@@ -315,10 +358,7 @@ def audit_prototypes(
         if r.get("enabled", True) is False:
             unlockers = all_recipe_unlockers.get(rname, [])
             if not unlockers:
-                if (
-                    runtime_has_recipe_enable
-                    and (f'"{rname}"' in runtime_lua or f"'{rname}'" in runtime_lua)
-                ):
+                if _is_recipe_script_enabled(rname, runtime_chunks):
                     findings.append(
                         Finding(
                             "INFO",

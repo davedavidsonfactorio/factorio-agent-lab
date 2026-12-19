@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import os
+import urllib.parse
 from dataclasses import asdict
+from pathlib import Path
 
 from .. import common
 from .helpers import _cli_err, _disabled, _md_row, _mods_from, _settings_from, common_mod_args, make_factorio_parent
@@ -60,7 +62,38 @@ def _write_audit_summary(path: str, mode: str, ok: bool, errors: int, warnings: 
         fh.write("\n".join(lines) + "\n")
 
 
-def _write_audit_sarif(path: str, mode: str, findings: list) -> None:
+def _resolve_sarif_location(subject: str, mod_dir: str | Path) -> dict | None:
+    """Resolve `subject` (file or file:line) only if it maps to a real regular file inside `mod_dir`."""
+    if not subject:
+        return None
+    line_no: int | None = None
+    rel_part = subject
+    parts = subject.rsplit(":", 1)
+    if len(parts) == 2 and parts[1].isdigit():
+        rel_part = parts[0]
+        line_no = max(1, int(parts[1]))
+
+    try:
+        mod_real = Path(mod_dir).resolve(strict=True)
+        cand = (mod_real / rel_part).resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if not cand.is_file() or not cand.is_relative_to(mod_real):
+        return None
+
+    try:
+        cwd_real = Path(os.getcwd()).resolve()
+        uri_path = cand.relative_to(cwd_real).as_posix() if cand.is_relative_to(cwd_real) else cand.relative_to(mod_real).as_posix()
+    except (OSError, ValueError):
+        uri_path = cand.relative_to(mod_real).as_posix()
+
+    phys: dict = {"artifactLocation": {"uri": urllib.parse.quote(uri_path, safe="/")}}
+    if line_no is not None:
+        phys["region"] = {"startLine": line_no}
+    return {"physicalLocation": phys}
+
+
+def _write_audit_sarif(path: str, mode: str, findings: list, mod_dir: str | Path) -> None:
     level_map = {"ERROR": "error", "WARN": "warning", "INFO": "note"}
     rules_seen: dict[str, dict] = {}
     results: list[dict] = []
@@ -73,23 +106,9 @@ def _write_audit_sarif(path: str, mode: str, findings: list) -> None:
             "level": level_map.get(f.severity, "note"),
             "message": {"text": f"{f.subject}: {msg}" if f.subject else msg},
         }
-        # Extract file:line when subject looks like a relative Lua/config path
-        subj = f.subject or ""
-        parts = subj.rsplit(":", 1)
-        if len(parts) == 2 and parts[1].isdigit() and ("." in parts[0] or "/" in parts[0]):
-            res["locations"] = [{
-                "physicalLocation": {
-                    "artifactLocation": {"uri": parts[0].replace("\\", "/")},
-                    "region": {"startLine": max(1, int(parts[1]))},
-                }
-            }]
-        elif "." in subj and "/" not in subj.split(":")[0] or subj.endswith((".lua", ".json", ".txt", ".cfg", ".png")):
-            if not subj.startswith(("recipe/", "item/", "entity/", "tech/", "tile/", "fluid/")):
-                res["locations"] = [{
-                    "physicalLocation": {
-                        "artifactLocation": {"uri": subj.replace("\\", "/")},
-                    }
-                }]
+        loc = _resolve_sarif_location(f.subject or "", mod_dir)
+        if loc is not None:
+            res["locations"] = [loc]
         results.append(res)
 
     sarif = {
@@ -236,7 +255,7 @@ def cmd_mod_audit(a) -> int:
     if getattr(a, "summary", None):
         _write_audit_summary(a.summary, a.mode, ok, errors, warnings, infos, findings, zip_path)
     if getattr(a, "sarif", None):
-        _write_audit_sarif(a.sarif, a.mode, findings)
+        _write_audit_sarif(a.sarif, a.mode, findings, a.dir)
     if json_out:
         payload = dict(ok=ok, mode=a.mode, errors=errors, warnings=warnings, infos=infos,
                        findings=[asdict(f) for f in findings])

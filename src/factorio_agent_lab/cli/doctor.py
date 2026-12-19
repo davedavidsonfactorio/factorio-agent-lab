@@ -41,18 +41,35 @@ def cmd_doctor(a) -> int:
             print("pillow   MISSING: python3 -m pip install -r requirements.txt")
     try:
         fbin = common.find_factorio(a.factorio)
+        ver: str | None = None
+        probe_err: str | None = None
         try:
-            out = lab_attr("subprocess", subprocess).run([fbin, "--version"], capture_output=True, text=True, timeout=60).stdout
-            ver = (re.search(r"Version: (\S+)", out) or [None, "unknown"])[1]
-        except (OSError, subprocess.SubprocessError):
-            ver = "unknown (could not run --version)"
+            proc = lab_attr("subprocess", subprocess).run([fbin, "--version"], capture_output=True, text=True, timeout=60)
+            if proc.returncode != 0:
+                probe_err = f"--version exited {proc.returncode}"
+            else:
+                m = re.search(r"Version:\s*(\S+)", proc.stdout or "")
+                if m:
+                    ver = m.group(1)
+                else:
+                    probe_err = "--version did not report a Factorio version"
+        except (OSError, subprocess.SubprocessError) as exc:
+            probe_err = str(exc)
         docs = os.path.join(common.factorio_root(fbin), "doc-html")
         has_docs = os.path.isdir(docs)
-        info["factorio"] = {"ok": True, "version": ver, "path": fbin}
-        info["api_docs"] = {"ok": has_docs, "path": docs}
-        if not json_out:
-            print(f"factorio {ver} ({fbin})")
-            print(f"api docs {'found' if has_docs else 'MISSING (lab api needs ' + docs + ')'}")
+        if probe_err is not None:
+            ok = False
+            info["factorio"] = {"ok": False, "path": fbin, "error": probe_err}
+            info["api_docs"] = {"ok": has_docs, "path": docs}
+            if not json_out:
+                print(f"factorio BROKEN ({fbin}): {probe_err}")
+                print(f"api docs {'found' if has_docs else 'MISSING (lab api needs ' + docs + ')'}")
+        else:
+            info["factorio"] = {"ok": True, "version": ver, "path": fbin}
+            info["api_docs"] = {"ok": has_docs, "path": docs}
+            if not json_out:
+                print(f"factorio {ver} ({fbin})")
+                print(f"api docs {'found' if has_docs else 'MISSING (lab api needs ' + docs + ')'}")
     except FileNotFoundError as e:
         ok = False
         info["factorio"] = {"ok": False, "error": str(e)}

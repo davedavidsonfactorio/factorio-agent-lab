@@ -179,6 +179,10 @@ def test_api_define_filter_concept_limit_search_stderr_and_regex_error(monkeypat
     assert api_mod.main(["search", "[unclosed"]) == 2
     assert "invalid regex" in capsys.readouterr().err
 
+    # empty defines. path -> exit 2 cleanly (no AssertionError)
+    assert api_mod.main(["define", "defines."]) == 2
+    assert "must name a key" in capsys.readouterr().err
+
 
 def test_mod_audit_summary_and_sarif(tmp_path, capsys):
     d = _make_mod(tmp_path, extra={"control.lua": "script.on_init(function() end)\n"})
@@ -207,6 +211,26 @@ def test_mod_audit_summary_and_sarif(tmp_path, capsys):
     assert loc["artifactLocation"]["uri"] == "control.lua"
     assert loc["region"]["startLine"] == 1
 
+    # Dotted non-file subjects must NOT receive fabricated locations
+    from factorio_agent_lab.cli.mod_audit import _resolve_sarif_location
+    assert _resolve_sarif_location("ROOT.recipe.foo.bar", d) is None
+
+
+def test_doctor_marks_broken_factorio_probe_unready(monkeypatch, capsys):
+    monkeypatch.setattr(common, "find_factorio", lambda f=None: "/fake/bin/x64/factorio")
+    monkeypatch.setattr(common, "factorio_root", lambda b: "/fake")
+    monkeypatch.setattr(
+        lab.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="segfault"),
+    )
+    monkeypatch.setattr(common, "find_blender", lambda b=None: (_ for _ in ()).throw(FileNotFoundError("no blender")))
+
+    assert lab.main(["doctor", "--json"]) == 1
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["ok"] is False and doc["ready"] is False
+    assert doc["factorio"]["ok"] is False
+
 
 def test_recipe_script_gated_info_vs_unreachable_warn(tmp_path):
     base = {
@@ -232,15 +256,45 @@ def test_recipe_script_gated_info_vs_unreachable_warn(tmp_path):
         "results": [{"type": "item", "name": "hm-out", "amount": 1}],
         "icon": "__hm__/out.png",
     }
+    mod_dump["recipe"]["hm-explicit-false"] = {
+        "name": "hm-explicit-false",
+        "enabled": False,
+        "category": "crafting",
+        "ingredients": [],
+        "results": [{"type": "item", "name": "hm-out", "amount": 1}],
+        "icon": "__hm__/out.png",
+    }
+    mod_dump["recipe"]["hm-symlink-escape"] = {
+        "name": "hm-symlink-escape",
+        "enabled": False,
+        "category": "crafting",
+        "ingredients": [],
+        "results": [{"type": "item", "name": "hm-out", "amount": 1}],
+        "icon": "__hm__/out.png",
+    }
+    outside = tmp_path / "outside.lua"
+    outside.write_text('game.forces.player.recipes["hm-symlink-escape"].enabled = true\n', encoding="utf-8")
     d = _make_mod(tmp_path, name="hm", extra={
-        "control.lua": 'script.on_init(function() game.forces.player.recipes["hm-gated"].enabled = true end)\n',
-        "locale/en/hm.cfg": "[item-name]\nhm-out=Out\n[recipe-name]\nhm-gated=Gated\nhm-orphan=Orphan\n",
+        "control.lua": (
+            'script.on_init(function()\n'
+            '  game.forces.player.recipes["hm-gated"].enabled = true\n'
+            '  game.forces.player.recipes["hm-explicit-false"].enabled = false\n'
+            'end)\n'
+        ),
+        "locale/en/hm.cfg": (
+            "[item-name]\nhm-out=Out\n[recipe-name]\nhm-gated=Gated\n"
+            "hm-orphan=Orphan\nhm-explicit-false=False\nhm-symlink-escape=Esc\n"
+        ),
     })
+    (d / "scripts").mkdir()
+    os.symlink(str(outside), str(d / "scripts" / "escape.lua"))
     findings = audit.audit_prototypes(mod_dump, d, baseline_dump=base, mod_name="hm")
     by_rule = {(f.rule, f.subject): f.severity for f in findings}
     assert by_rule.get(("recipe-script-gated", "recipe/hm-gated")) == "INFO"
     assert ("recipe-unreachable", "recipe/hm-gated") not in by_rule
     assert by_rule.get(("recipe-unreachable", "recipe/hm-orphan")) == "WARN"
+    assert by_rule.get(("recipe-unreachable", "recipe/hm-explicit-false")) == "WARN"
+    assert by_rule.get(("recipe-unreachable", "recipe/hm-symlink-escape")) == "WARN"
 
 
 def test_cross_platform_helpers(tmp_path, monkeypatch):

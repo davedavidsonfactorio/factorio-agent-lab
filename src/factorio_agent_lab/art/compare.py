@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from PIL import Image, ImageDraw
@@ -57,10 +58,17 @@ def _composite_over_terrain(im: Image.Image, tile_grid: bool = False) -> Image.I
     return Image.alpha_composite(bg, im)
 
 
+def _paths_overlap(path_a: str, path_b: str) -> bool:
+    """Return True if resolved paths are identical or one contains the other."""
+    ra = Path(os.path.realpath(path_a))
+    rb = Path(os.path.realpath(path_b))
+    return ra == rb or ra.is_relative_to(rb) or rb.is_relative_to(ra)
+
+
 def _write_diff_panel(
     before_im: Image.Image,
     after_im: Image.Image,
-    heat_pixels: list[tuple[int, int, int, int]],
+    heat_bytes: bytes,
     out_path: str,
     tile_grid: bool = False,
 ) -> str:
@@ -72,8 +80,7 @@ def _write_diff_panel(
 
     b_panel = _composite_over_terrain(before_im, tile_grid=tile_grid)
     a_panel = _composite_over_terrain(after_im, tile_grid=tile_grid)
-    heat = Image.new("RGBA", (w, h))
-    heat.putdata(heat_pixels)
+    heat = Image.frombytes("RGBA", (w, h), heat_bytes)
     h_panel = _composite_over_terrain(heat, tile_grid=tile_grid)
 
     for idx, (label, panel) in enumerate((("Before", b_panel), ("After", a_panel), ("4x Diff Heatmap", h_panel))):
@@ -106,8 +113,12 @@ def compare_images(
     rel_label: str | None = None,
 ) -> CompareResult:
     """Compare two PNGs with transparent-pixel normalization and exact max_diff==0 identity."""
-    if pixel_tolerance < 0:
-        raise ValueError(f"pixel_tolerance must be >= 0, got {pixel_tolerance}")
+    if pixel_tolerance < 0 or pixel_tolerance > 255:
+        raise ValueError(f"pixel_tolerance must be in [0, 255], got {pixel_tolerance}")
+    if diff_out is not None:
+        r_out = os.path.realpath(diff_out)
+        if r_out == os.path.realpath(before_path) or r_out == os.path.realpath(after_path):
+            raise ValueError(f"diff output path must not overwrite an input file: {diff_out}")
     label = rel_label or os.path.basename(after_path)
     with Image.open(before_path) as im1_raw:
         im1 = im1_raw.convert("RGBA")
@@ -134,7 +145,7 @@ def compare_images(
     union = 0
     b_min_x, b_min_y, b_max_x, b_max_y = w, h, -1, -1
     a_min_x, a_min_y, a_max_x, a_max_y = w, h, -1, -1
-    heat_pixels: list[tuple[int, int, int, int]] | None = [] if diff_out else None
+    heat_buf: bytearray | None = bytearray(n_pix * 4) if diff_out else None
 
     for idx in range(n_pix):
         off = idx * 4
@@ -183,12 +194,12 @@ def compare_images(
                 if y > a_max_y:
                     a_max_y = y
 
-        if heat_pixels is not None:
-            if pmax == 0:
-                heat_pixels.append((0, 0, 0, 0))
-            else:
-                amp = min(255, pmax * 4)
-                heat_pixels.append((255, max(0, 255 - amp), 40, min(255, 96 + amp)))
+        if heat_buf is not None and pmax != 0:
+            amp = min(255, pmax * 4)
+            heat_buf[off] = 255
+            heat_buf[off + 1] = max(0, 255 - amp)
+            heat_buf[off + 2] = 40
+            heat_buf[off + 3] = min(255, 96 + amp)
 
     rmse = math.sqrt(sq_sum / (4 * n_pix)) if n_pix else 0.0
     changed_pct = (100.0 * changed_pixels / n_pix) if n_pix else 0.0
@@ -211,8 +222,8 @@ def compare_images(
 
     status: Literal["identical", "changed"] = "identical" if max_diff == 0 else "changed"
     written_diff = None
-    if diff_out and heat_pixels is not None:
-        written_diff = _write_diff_panel(im1, im2, heat_pixels, diff_out, tile_grid=tile_grid)
+    if diff_out and heat_buf is not None:
+        written_diff = _write_diff_panel(im1, im2, bytes(heat_buf), diff_out, tile_grid=tile_grid)
 
     return CompareResult(
         path=label,
@@ -228,9 +239,13 @@ def compare_images(
     )
 
 
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
 def _walk_pngs(root: str) -> dict[str, str]:
     found: dict[str, str] = {}
-    for dp, _, fns in os.walk(root):
+    for dp, _, fns in os.walk(root, onerror=_raise_walk_error):
         for fn in sorted(fns):
             if fn.lower().endswith(".png"):
                 full = os.path.join(dp, fn)
@@ -252,6 +267,8 @@ def compare_dirs(
         raise FileNotFoundError(f"before directory not found: {before_dir}")
     if not os.path.isdir(after_dir):
         raise FileNotFoundError(f"after directory not found: {after_dir}")
+    if out_dir is not None and (_paths_overlap(out_dir, before_dir) or _paths_overlap(out_dir, after_dir)):
+        raise ValueError(f"diff output directory must not overlap before or after input directories: {out_dir}")
     before_files = _walk_pngs(before_dir)
     after_files = _walk_pngs(after_dir)
     all_keys = sorted(set(before_files) | set(after_files))
@@ -295,6 +312,8 @@ def evaluate_regression_gates(
     gated = fail_on_diff or (max_rmse is not None) or (max_changed_pct is not None) or (min_alpha_iou is not None)
     if not gated:
         return True, []
+    if not results:
+        return False, ["no PNG files found to compare"]
 
     failures: list[str] = []
     for r in results:
