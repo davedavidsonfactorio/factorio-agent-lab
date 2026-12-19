@@ -281,9 +281,14 @@ class Instance:
                 backups.append((orig, bak))
             os.rename(stage_path, dst)
         except Exception:
-            if os.path.lexists(stage_path):
-                _remove_mod_entry(stage_path)
-            _restore_backups()
+            try:
+                _restore_backups()
+            finally:
+                if os.path.lexists(stage_path):
+                    try:
+                        _remove_mod_entry(stage_path)
+                    except OSError:
+                        pass
             raise
 
         self._staged_paths[name] = dst

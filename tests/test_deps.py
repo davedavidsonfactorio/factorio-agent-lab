@@ -799,21 +799,48 @@ def test_malformed_candidate_deps_backtracks_and_skips_optional(tmp_path: Path):
     assert "broken-opt" not in res.mods
     assert any("broken-opt" in s and "invalid dependency entry" in s for s in res.skipped_optional)
 
+    # Explicit "dependencies": null is malformed (unlike omitted key): discovered backtracks, pinned fails.
+    null_lib = mdir / "null-lib_2.0.0"
+    null_lib.mkdir(parents=True)
+    (null_lib / "info.json").write_text(
+        json.dumps({"name": "null-lib", "version": "2.0.0", "factorio_version": "2.1", "dependencies": None}),
+        encoding="utf-8",
+    )
+    ok_null_lib = _make_mod_dir(mdir, "null-lib_1.0.0", "1.0.0", dependencies=["base >= 2.1"])
+    (ok_null_lib / "info.json").write_text(
+        json.dumps({"name": "null-lib", "version": "1.0.0", "factorio_version": "2.1", "dependencies": ["base >= 2.1"]}),
+        encoding="utf-8",
+    )
+    app_null = _make_mod_dir(tmp_path, "app-null", "1.0.0", dependencies=["base >= 2.1", "null-lib >= 1.0.0"])
+    res_null = deps.resolve_mod_dependencies(str(app_null), mods_dirs=[str(mdir)])
+    assert res_null.resolved == {"null-lib": "1.0.0"}
+    with pytest.raises(deps.DependencyResolutionError, match="must be a list"):
+        deps.resolve_mod_dependencies(str(app_null), explicit_with={"null-lib": str(null_lib)})
 
-def test_zip_two_part_version_rejected_by_indexer_and_pinning(tmp_path: Path):
+
+def test_two_part_version_rejected_for_both_folders_and_zips(tmp_path: Path):
     mdir = tmp_path / "mods"
     mdir.mkdir()
-    main = _make_mod_dir(tmp_path, "app", "1.0.0", dependencies=["base >= 2.1", "lib >= 1.0.0"])
-    # Zip declaring 2-part version "2.0" is invalid for Factorio zip staging; must be skipped for 1.9.0.
+    main = _make_mod_dir(tmp_path, "app", "1.0.0", dependencies=["base >= 2.1", "lib >= 1.0.0", "flib >= 1.0.0"])
+    # Zip declaring 2-part version "2.0" is invalid; must be skipped for 1.9.0.
     bad_zip = _make_mod_zip(mdir, "lib", "2.0", dependencies=["base >= 2.1"])
     _make_mod_zip(mdir, "lib", "1.9.0", dependencies=["base >= 2.1"])
+    # Folder declaring 2-part version "2.0" is also invalid; must be skipped for 1.9.0 zip.
+    bad_dir = _make_mod_dir(mdir, "flib_2.0", "2.0", dependencies=["base >= 2.1"])
+    (bad_dir / "info.json").write_text(
+        json.dumps({"name": "flib", "version": "2.0", "factorio_version": "2.1", "dependencies": ["base >= 2.1"]}),
+        encoding="utf-8",
+    )
+    _make_mod_zip(mdir, "flib", "1.9.0", dependencies=["base >= 2.1"])
 
     res = deps.resolve_mod_dependencies(str(main), mods_dirs=[str(mdir)])
-    assert res.resolved == {"lib": "1.9.0"}
+    assert res.resolved == {"flib": "1.9.0", "lib": "1.9.0"}
 
-    # Explicitly pinning a 2-part version zip fails early in resolver too.
+    # Explicitly pinning either a 2-part zip or 2-part folder fails early in resolver.
     with pytest.raises(deps.DependencyResolutionError, match="expected X.Y.Z"):
         deps.resolve_mod_dependencies(str(main), explicit_with={"lib": str(bad_zip)})
+    with pytest.raises(deps.DependencyResolutionError, match="expected X.Y.Z"):
+        deps.resolve_mod_dependencies(str(main), explicit_with={"flib": str(bad_dir)})
 
 
 def test_zip_size_limits_and_encrypted_or_unsupported_archives(tmp_path: Path, monkeypatch):
@@ -831,25 +858,35 @@ def test_zip_size_limits_and_encrypted_or_unsupported_archives(tmp_path: Path, m
         validator.read_info(str(big_info_zip))
     monkeypatch.undo()
 
-    # Oversized locale total rejected cleanly
+    # Cumulative locale limit: two individually permitted files (~300 bytes each) exceed 512-byte total cap.
     big_loc_zip = _make_mod_zip(
         mdir,
         "bigloc",
         "1.0.0",
         files={
-            "locale/en/a.cfg": "[item-name]\n" + ("a=1\n" * 200),
-            "locale/en/b.cfg": "[item-name]\n" + ("b=2\n" * 200),
+            "locale/en/a.cfg": "[item-name]\n" + ("a=1\n" * 70),
+            "locale/en/b.cfg": "[item-name]\n" + ("b=2\n" * 70),
         },
     )
+    monkeypatch.setattr(validator, "MAX_ZIP_LOCALE_FILE_BYTES", 400)
     monkeypatch.setattr(validator, "MAX_ZIP_LOCALE_TOTAL_BYTES", 512)
-    with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+    with pytest.raises(ValueError, match="locale archive data exceeds maximum allowed size"):
+        validator.parse_locale_dir(str(big_loc_zip))
+    # Per-file locale limit: single ~300-byte file exceeds 200-byte per-file cap while under total cap.
+    monkeypatch.setattr(validator, "MAX_ZIP_LOCALE_FILE_BYTES", 200)
+    monkeypatch.setattr(validator, "MAX_ZIP_LOCALE_TOTAL_BYTES", 4096)
+    with pytest.raises(ValueError, match="zip member exceeds maximum allowed size"):
         validator.parse_locale_dir(str(big_loc_zip))
     monkeypatch.undo()
 
-    # Encrypted (RuntimeError) and unsupported compression (NotImplementedError) normalized to ValueError
-    # and skipped cleanly during index_mods_dir so valid candidates still resolve.
+    # Encrypted (RuntimeError), unsupported compression (NotImplementedError), truncated (EOFError),
+    # and corrupt LZMA (lzma.LZMAError) are normalized to ValueError and skipped cleanly during indexing.
+    import lzma
+
     enc_zip = _make_mod_zip(mdir, "enc", "1.0.0")
     unsup_zip = _make_mod_zip(mdir, "unsup", "1.0.0")
+    eof_zip = _make_mod_zip(mdir, "trunc", "1.0.0")
+    lzma_zip = _make_mod_zip(mdir, "badlzma", "1.0.0")
     orig_open = zipfile.ZipFile.open
 
     def fake_open(self, name, mode="r", pwd=None, *, force_zip64=False):
@@ -858,13 +895,16 @@ def test_zip_size_limits_and_encrypted_or_unsupported_archives(tmp_path: Path, m
             raise RuntimeError("File is encrypted, password required")
         if fname == str(unsup_zip):
             raise NotImplementedError("compression type 99 not supported")
+        if fname == str(eof_zip):
+            raise EOFError("truncated zip member")
+        if fname == str(lzma_zip):
+            raise lzma.LZMAError("corrupt lzma stream")
         return orig_open(self, name, mode=mode, pwd=pwd, force_zip64=force_zip64)
 
     monkeypatch.setattr(zipfile.ZipFile, "open", fake_open)
-    with pytest.raises(ValueError, match="unreadable zip archive"):
-        validator.read_info(str(enc_zip))
-    with pytest.raises(ValueError, match="unreadable zip archive"):
-        validator.read_info(str(unsup_zip))
+    for bad in (enc_zip, unsup_zip, eof_zip, lzma_zip):
+        with pytest.raises(ValueError, match="unreadable zip archive"):
+            validator.read_info(str(bad))
     res = deps.resolve_mod_dependencies(str(main), mods_dirs=[str(mdir)])
     assert res.resolved == {"good": "1.0.0"}
     assert os.path.realpath(res.mods["good"]) == os.path.realpath(str(good_zip))
@@ -889,7 +929,30 @@ def test_solver_budget_exhaustion_propagates_distinct_error(tmp_path: Path, monk
         deps.resolve_mod_dependencies(str(main), mods_dirs=[str(mdir)])
 
 
-def test_swap_mod_zip_transition_atomic_and_restores_on_publish_failure(tmp_path: Path, monkeypatch):
+def test_solver_mrv_avoids_exponential_blowup_with_many_independent_deps(tmp_path: Path):
+    """Main requires lib (2 versions), 14 independent 2-version deps, and peer (1 version) forcing lib < 2.0.0."""
+    mdir = tmp_path / "mods"
+    ind_deps = [f"ind-{i:02d} >= 1.0.0" for i in range(14)]
+    main = _make_mod_dir(
+        tmp_path,
+        "app-mrv",
+        "1.0.0",
+        dependencies=["base >= 2.1", "lib >= 1.0.0", *ind_deps, "peer >= 1.0.0"],
+    )
+    _make_mod_zip(mdir, "lib", "2.0.0", dependencies=["base >= 2.1"])
+    _make_mod_zip(mdir, "lib", "1.0.0", dependencies=["base >= 2.1"])
+    for i in range(14):
+        _make_mod_zip(mdir, f"ind-{i:02d}", "2.0.0", dependencies=["base >= 2.1"])
+        _make_mod_zip(mdir, f"ind-{i:02d}", "1.0.0", dependencies=["base >= 2.1"])
+    _make_mod_zip(mdir, "peer", "1.0.0", dependencies=["base >= 2.1", "lib < 2.0.0"])
+
+    res = deps.resolve_mod_dependencies(str(main), mods_dirs=[str(mdir)])
+    assert res.resolved["lib"] == "1.0.0"
+    assert res.resolved["peer"] == "1.0.0"
+    assert res.resolved["ind-00"] == "2.0.0"
+
+
+def test_swap_mod_zip_transition_atomic_and_restores_on_publish_and_cleanup_failure(tmp_path: Path, monkeypatch):
     fake_bin = tmp_path / "bin" / "x64" / "factorio"
     fake_bin.parent.mkdir(parents=True)
     fake_bin.write_text("", encoding="utf-8")
@@ -902,19 +965,26 @@ def test_swap_mod_zip_transition_atomic_and_restores_on_publish_failure(tmp_path
         new_dst = os.path.join(inst.mods, "dep_2.0.0.zip")
         assert os.path.lexists(old_dst)
 
-        # Simulate failure when publishing stage -> new_dst AFTER old_dst has been moved to backup.
+        # Simulate BOTH publish failure AND stage cleanup failure: backup MUST still be restored.
         orig_rename = os.rename
+        orig_remove = test_runner._remove_mod_entry
 
         def fail_on_publish(src, dst):
             if os.path.abspath(dst) == os.path.abspath(new_dst):
                 raise OSError("simulated publish failure")
             return orig_rename(src, dst)
 
+        def fail_on_stage_remove(path):
+            if ".lab-stage-" in os.path.basename(path):
+                raise OSError("simulated stage cleanup failure")
+            return orig_remove(path)
+
         monkeypatch.setattr(os, "rename", fail_on_publish)
+        monkeypatch.setattr(test_runner, "_remove_mod_entry", fail_on_stage_remove)
         with pytest.raises(OSError, match="simulated publish failure"):
             inst.swap_mod("dep", str(z2))
 
-        # Original version restored; new version not published; no stray stage/backup files left.
+        # Original version MUST be restored even though stage cleanup raised OSError.
         assert os.path.lexists(old_dst)
         assert not os.path.lexists(new_dst)
         assert inst._staged_paths["dep"] == old_dst

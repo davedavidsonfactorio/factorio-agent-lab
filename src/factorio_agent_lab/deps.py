@@ -220,6 +220,8 @@ def _candidate_from_path(path: str, is_zip: bool) -> ModCandidate | None:
         if not isinstance(ver_raw, str):
             return None
         ver_str = ver_raw.strip()
+        if not validator.VERSION_RE.match(ver_str):
+            return None
     try:
         vt = parse_version(ver_str)
     except ValueError:
@@ -279,9 +281,9 @@ def index_mods_dir(mods_dirs: list[str]) -> dict[str, list[ModCandidate]]:
 
 
 def _mod_deps(cand: ModCandidate) -> list[DependencySpec]:
-    raw_deps = cand.info.get("dependencies")
-    if raw_deps is None:
+    if "dependencies" not in cand.info:
         return []
+    raw_deps = cand.info["dependencies"]
     if not isinstance(raw_deps, list):
         raise DependencyResolutionError(f"'{cand.name}' ({cand.path}): info.json 'dependencies' must be a list")
     specs: list[DependencySpec] = []
@@ -363,8 +365,8 @@ def _load_pinned_candidate(path: str, expected_name: str | None = None) -> ModCa
             raise DependencyResolutionError(str(e)) from e
     else:
         ver_raw = info.get("version")
-        if not isinstance(ver_raw, str):
-            raise DependencyResolutionError(f"'{name}' ({path}): info.json needs a valid version (X.Y or X.Y.Z)")
+        if not isinstance(ver_raw, str) or not validator.VERSION_RE.match(ver_raw.strip()):
+            raise DependencyResolutionError(f"'{name}' ({path}): info.json needs a valid version (expected X.Y.Z)")
         ver_str = ver_raw.strip()
     try:
         vt = parse_version(ver_str)
@@ -570,24 +572,35 @@ def resolve_mod_dependencies(
         if not pending:
             return dict(selected), None
 
-        target_name = next(iter(pending))
-        reqs = pending[target_name]
-        constraints = all_constraints.get(target_name, reqs)
-
-        # Reject immediately if any selected mod is unconditionally incompatible with target_name.
+        # Check unconditional incompatibilities and compute matching candidates for every pending mod,
+        # picking the most constrained pending dependency first (MRV with deterministic name tie-break).
+        incompat_owners: dict[str, tuple[str, ModCandidate, DependencySpec]] = {}
         for mod_name, cand in selected.items():
             for dep in get_deps(cand):
-                if dep.kind == "incompatible" and dep.name == target_name:
-                    req_desc = "; ".join(f"'{r}' requires '{spec.raw}'" for r, spec in reqs)
-                    return None, f"{req_desc}, but '{mod_name}' ({cand.version}) declares '{dep.raw}'"
+                if dep.kind == "incompatible" and dep.name in pending and dep.name not in incompat_owners:
+                    incompat_owners[dep.name] = (mod_name, cand, dep)
 
-        compat = compat_candidates.get(target_name, [])
-        matching = [
-            c for c in compat
-            if all(version_satisfies(c.version_tuple, spec.op, spec.version) for _, spec in constraints)
-        ]
-        if not matching:
-            return None, format_missing_error(target_name, constraints)
+        best_choice: tuple[int, str, list[tuple[str, DependencySpec]], list[ModCandidate]] | None = None
+        for pname in sorted(pending):
+            reqs = pending[pname]
+            if pname in incompat_owners:
+                owner_name, owner_cand, incomp_dep = incompat_owners[pname]
+                req_desc = "; ".join(f"'{r}' requires '{spec.raw}'" for r, spec in reqs)
+                return None, f"{req_desc}, but '{owner_name}' ({owner_cand.version}) declares '{incomp_dep.raw}'"
+            constraints = all_constraints.get(pname, reqs)
+            compat = compat_candidates.get(pname, [])
+            matching = [
+                c for c in compat
+                if all(version_satisfies(c.version_tuple, spec.op, spec.version) for _, spec in constraints)
+            ]
+            if not matching:
+                return None, format_missing_error(pname, constraints)
+            choice = (len(matching), pname, constraints, matching)
+            if best_choice is None or choice[:2] < best_choice[:2]:
+                best_choice = choice
+
+        assert best_choice is not None
+        _, target_name, constraints, matching = best_choice
 
         first_err: str | None = None
         for cand in matching:

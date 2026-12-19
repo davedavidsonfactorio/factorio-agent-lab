@@ -10,6 +10,7 @@ import json
 import os
 
 from . import common
+import lzma
 import re
 import shutil
 import subprocess
@@ -603,7 +604,7 @@ MOD_SKIP_DIRS = {"__pycache__", "node_modules"}
 MAX_ZIP_INFO_BYTES = 1 * 1024 * 1024
 MAX_ZIP_LOCALE_FILE_BYTES = 4 * 1024 * 1024
 MAX_ZIP_LOCALE_TOTAL_BYTES = 16 * 1024 * 1024
-_ZIP_READ_ERRORS = (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError, zlib.error)
+_ZIP_READ_ERRORS = (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError, zlib.error, EOFError, lzma.LZMAError)
 
 
 def validate_zip_mod_metadata(info: dict, label: str, expected_name: str | None = None) -> tuple[str, str]:
