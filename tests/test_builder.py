@@ -154,3 +154,72 @@ def test_doctor_reports_tools(capsys):
     rc = lab.main(["doctor"])
     out = capsys.readouterr().out
     assert rc in (0, 1) and "python" in out and "luac" in out and out.strip().splitlines()[-1].startswith("doctor:")
+
+
+def test_scenario_image_copied_or_generated(tmp_path):
+    from PIL import Image
+
+    mod = mod_builder.build(str(tmp_path), include_test_assets=False)
+    for slug in ("one-chunk-rush", "pulse-forge", "ember-kiln"):
+        img_path = os.path.join(mod, "scenarios", slug, "image.png")
+        assert os.path.isfile(img_path), f"missing scenario image.png for {slug}"
+        with Image.open(img_path) as im:
+            assert im.mode == "RGB" and im.size == (960, 540)
+
+
+def test_explicit_scenario_image_preserved(tmp_path):
+    from PIL import Image
+
+    scen = tmp_path / "scenarios" / "custom-img"
+    scen.mkdir(parents=True)
+    (scen / "scenario.json").write_text(json.dumps({"title": "Custom", "author": "a", "summary": "s"}), encoding="utf-8")
+    (scen / "control.lua").write_text("", encoding="utf-8")
+    Image.new("RGB", (320, 180), (12, 34, 56)).save(scen / "image.png")
+    mod = mod_builder.build(str(tmp_path / "out"), slugs=["custom-img"], include_test_assets=False,
+                            scenarios_root=str(tmp_path / "scenarios"))
+    with Image.open(os.path.join(mod, "scenarios", "custom-img", "image.png")) as im:
+        assert im.size == (320, 180) and im.getpixel((0, 0)) == (12, 34, 56)
+
+
+def test_generated_scenario_image_downscales_oversized_sprite_and_falls_back(tmp_path):
+    from PIL import Image, ImageDraw
+
+    # 1) Oversized graphics/*-idle.png + *-shadow.png with bright border, transparent margins,
+    #    faint alpha-3 halo on left (must be clamped) and real alpha-180 shadow on right (must darken).
+    scen_big = tmp_path / "scenarios" / "big-sprite"
+    (scen_big / "graphics").mkdir(parents=True)
+    (scen_big / "scenario.json").write_text(json.dumps({"title": "Big", "author": "a", "summary": "s"}), encoding="utf-8")
+    (scen_big / "control.lua").write_text("", encoding="utf-8")
+    idle = Image.new("RGBA", (1200, 1200), (0, 0, 0, 0))
+    ImageDraw.Draw(idle).rectangle([200, 200, 999, 999], fill=(200, 40, 40, 255), outline=(240, 240, 40, 255), width=24)
+    idle.save(scen_big / "graphics" / "big-sprite-box-idle.png")
+    sh = Image.new("RGBA", (1200, 1200), (0, 0, 0, 0))
+    ImageDraw.Draw(sh).rectangle([0, 200, 199, 999], fill=(0, 0, 0, 3))
+    ImageDraw.Draw(sh).rectangle([1000, 200, 1199, 999], fill=(0, 0, 0, 180))
+    sh.save(scen_big / "graphics" / "big-sprite-box-shadow.png")
+
+    # 2) Fallback to preview/preview-idle.png when graphics/*-idle.png is absent.
+    scen_prev = tmp_path / "scenarios" / "prev-only"
+    (scen_prev / "preview").mkdir(parents=True)
+    (scen_prev / "scenario.json").write_text(json.dumps({"title": "Prev", "author": "a", "summary": "s"}), encoding="utf-8")
+    (scen_prev / "control.lua").write_text("", encoding="utf-8")
+    Image.new("RGBA", (300, 300), (40, 180, 220, 255)).save(scen_prev / "preview" / "preview-idle.png")
+
+    mod = mod_builder.build(str(tmp_path / "out"), slugs=["big-sprite", "prev-only"], include_test_assets=False,
+                            scenarios_root=str(tmp_path / "scenarios"))
+
+    with Image.open(os.path.join(mod, "scenarios", "big-sprite", "image.png")) as im:
+        assert im.mode == "RGB" and im.size == (960, 540)
+        # Center shows red body; outer canvas edge shows dark grass backdrop (sprite was scaled down, not cropped).
+        assert im.getpixel((480, 270))[0] > 180
+        assert im.getpixel((10, 10)) in ((58, 66, 40), (46, 54, 32))
+        # Yellow sprite border is visible inside the downscaled region (y around 129..138).
+        assert any(im.getpixel((480, y))[0] > 200 and im.getpixel((480, y))[1] > 200 for y in range(115, 155))
+        # Left margin had alpha=3 halo -> clamped to 0, so backdrop color is preserved.
+        assert im.getpixel((305, 270)) in ((58, 66, 40), (46, 54, 32))
+        # Right margin had alpha=180 shadow -> visibly darkened well below backdrop luminance.
+        assert im.getpixel((655, 270))[1] < 30
+
+    with Image.open(os.path.join(mod, "scenarios", "prev-only", "image.png")) as im:
+        assert im.mode == "RGB" and im.size == (960, 540)
+        assert im.getpixel((480, 270)) == (40, 180, 220)

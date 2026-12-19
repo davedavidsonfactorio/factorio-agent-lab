@@ -35,6 +35,83 @@ def load_meta(src: str) -> dict:
         return json.load(f)
 
 
+def _generate_scenario_image(src: str, dst: str) -> None:
+    """Create scenarios/<slug>/image.png for Factorio's Start New Game screen if not provided."""
+    out = os.path.join(dst, "image.png")
+    if os.path.isfile(out):
+        return
+
+    gfx_dir = os.path.join(src, "graphics")
+    idle_path = None
+    if os.path.isdir(gfx_dir):
+        idles = sorted(f for f in os.listdir(gfx_dir) if f.endswith("-idle.png"))
+        if idles:
+            idle_path = os.path.join(gfx_dir, idles[0])
+    prev_idle = os.path.join(src, "preview", "preview-idle.png")
+    if not idle_path and not os.path.isfile(prev_idle):
+        return
+
+    try:
+        from PIL import Image, ImageDraw, PngImagePlugin
+    except ImportError as e:
+        raise RuntimeError(f"Pillow is required to generate scenario preview image.png: {e}") from e
+
+    w, h = 960, 540
+    bg = (58, 66, 40)
+    grid = (46, 54, 32)
+
+    def _canvas():
+        im = Image.new("RGBA", (w, h), bg + (255,))
+        draw = ImageDraw.Draw(im)
+        step = 64
+        ox = (w // 2) % step
+        oy = (h // 2) % step
+        for x in range(ox, w, step):
+            draw.line([(x, 0), (x, h)], fill=grid + (255,), width=1)
+        for y in range(oy, h, step):
+            draw.line([(0, y), (w, y)], fill=grid + (255,), width=1)
+        return im
+
+    if idle_path:
+        shadow_path = idle_path[: -len("-idle.png")] + "-shadow.png"
+        canvas = _canvas()
+        with Image.open(idle_path) as raw_idle:
+            idle = raw_idle.convert("RGBA")
+        # Fit oversized sprites inside the frame and gently scale up small ones.
+        scale = min(1.5, (h * 0.78) / max(1, idle.height), (w * 0.78) / max(1, idle.width))
+        if scale < 1.0 or scale > 1.05:
+            nw = max(1, int(round(idle.width * scale)))
+            nh = max(1, int(round(idle.height * scale)))
+            idle = idle.resize((nw, nh), Image.LANCZOS)
+        else:
+            nw, nh = idle.size
+        px = (w - nw) // 2
+        py = (h - nh) // 2
+        if os.path.isfile(shadow_path):
+            with Image.open(shadow_path) as raw_sh:
+                sh = raw_sh.convert("RGBA")
+            if sh.size != (nw, nh):
+                sh = sh.resize((nw, nh), Image.LANCZOS)
+            # Suppress faint 1-4/255 Cycles shadow-catcher sky halo on the dark terrain backdrop.
+            r, g, b, a = sh.split()
+            a = a.point(lambda v: 0 if v <= 4 else v)
+            sh = Image.merge("RGBA", (r, g, b, a))
+            canvas.alpha_composite(sh, (px, py))
+        canvas.alpha_composite(idle, (px, py))
+        canvas.convert("RGB").save(out, pnginfo=PngImagePlugin.PngInfo(), optimize=True)
+        return
+
+    canvas = _canvas()
+    with Image.open(prev_idle) as raw_prev:
+        prev = raw_prev.convert("RGBA")
+    scale = min((w * 0.85) / max(1, prev.width), (h * 0.85) / max(1, prev.height), 1.0)
+    nw, nh = max(1, int(round(prev.width * scale))), max(1, int(round(prev.height * scale)))
+    if (nw, nh) != prev.size:
+        prev = prev.resize((nw, nh), Image.LANCZOS)
+    canvas.alpha_composite(prev, ((w - nw) // 2, (h - nh) // 2))
+    canvas.convert("RGB").save(out, pnginfo=PngImagePlugin.PngInfo(), optimize=True)
+
+
 def _copy_scenario(src: str, dst: str, slug: str, mod_dir: str, order: str) -> dict:
     meta = load_meta(src)
     for dirpath, dirnames, filenames in os.walk(src):
@@ -56,6 +133,7 @@ def _copy_scenario(src: str, dst: str, slug: str, mod_dir: str, order: str) -> d
             os.makedirs(os.path.dirname(out), exist_ok=True)
             shutil.copy2(s, out)
 
+    _generate_scenario_image(src, dst)
     with open(os.path.join(dst, "description.json"), "w", encoding="utf-8") as f:
         json.dump({"order": order, "multiplayer-compatible": bool(meta.get("multiplayer", False))}, f, indent=2)
     gen = os.path.join(dst, "locale", "en", "zz-lab.cfg")

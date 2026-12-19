@@ -242,7 +242,18 @@ def user_mods_dir() -> str:
     if system == "Windows":
         appdata = os.environ.get("APPDATA") or os.path.expanduser("~/AppData/Roaming")
         return os.path.join(appdata, "Factorio", "mods")
-    return os.path.expanduser("~/.factorio/mods")
+    candidates = [
+        os.path.expanduser("~/.factorio/mods"),
+        os.path.expanduser("~/snap/steam/common/.factorio/mods"),
+        os.path.expanduser("~/.var/app/com.valvesoftware.Steam/.factorio/mods"),
+    ]
+    for path in candidates:
+        if os.path.isfile(os.path.join(path, "mod-list.json")):
+            return path
+    for path in candidates:
+        if os.path.isdir(path):
+            return path
+    return candidates[0]
 
 
 def cmd_install(a) -> int:

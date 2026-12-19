@@ -362,3 +362,32 @@ def test_cross_platform_helpers(tmp_path, monkeypatch):
     assert cands[0].endswith(os.path.join("Blender 4.10", "blender.exe"))
     assert cands[1].endswith(os.path.join("Blender 4.2", "blender.exe"))
     assert cands[2].endswith(os.path.join("Blender 3.6", "blender.exe"))
+
+
+def test_user_mods_dir_detects_snap_and_flatpak_on_linux(tmp_path, monkeypatch):
+    from factorio_agent_lab.cli import sandbox
+
+    monkeypatch.setattr(sandbox.platform, "system", lambda: "Linux")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    # Default when nothing exists
+    assert sandbox.user_mods_dir() == str(tmp_path / ".factorio" / "mods")
+
+    # Empty ~/.factorio/mods without mod-list.json yields to Snap Steam with mod-list.json
+    (tmp_path / ".factorio" / "mods").mkdir(parents=True)
+    snap_mods = tmp_path / "snap" / "steam" / "common" / ".factorio" / "mods"
+    snap_mods.mkdir(parents=True)
+    (snap_mods / "mod-list.json").write_text('{"mods":[]}', encoding="utf-8")
+    assert sandbox.user_mods_dir() == str(snap_mods)
+
+    # Flatpak detected when Snap lacks mod-list.json
+    (snap_mods / "mod-list.json").unlink()
+    flatpak_mods = tmp_path / ".var" / "app" / "com.valvesoftware.Steam" / ".factorio" / "mods"
+    flatpak_mods.mkdir(parents=True)
+    (flatpak_mods / "mod-list.json").write_text('{"mods":[]}', encoding="utf-8")
+    assert sandbox.user_mods_dir() == str(flatpak_mods)
+
+    # Standard ~/.factorio/mods wins when it has mod-list.json
+    (tmp_path / ".factorio" / "mods" / "mod-list.json").write_text('{"mods":[]}', encoding="utf-8")
+    assert sandbox.user_mods_dir() == str(tmp_path / ".factorio" / "mods")
