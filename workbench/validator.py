@@ -254,6 +254,14 @@ def _png_metadata(im, rel: str, issues: list[Issue]) -> None:
             return
 
 
+def _safe_relpath(path: str, base: str) -> str:
+    """Relative path using '/' separators, falling back to abspath across Windows drives."""
+    try:
+        return os.path.relpath(path, base).replace(os.sep, "/")
+    except ValueError:
+        return os.path.abspath(path).replace(os.sep, "/")
+
+
 def _sprites(gfx_dir: str, rel_dir: str, issues: list[Issue]) -> None:
     try:
         from PIL import Image
@@ -264,7 +272,7 @@ def _sprites(gfx_dir: str, rel_dir: str, issues: list[Issue]) -> None:
     for dirpath, _, files in os.walk(gfx_dir):
         for fn in sorted(files):
             full = os.path.join(dirpath, fn)
-            rel = os.path.join(rel_dir, os.path.relpath(full, gfx_dir))
+            rel = os.path.join(rel_dir, _safe_relpath(full, gfx_dir))
             total += os.path.getsize(full)
             if fn.startswith("."):
                 continue
@@ -291,7 +299,7 @@ def _sprites(gfx_dir: str, rel_dir: str, issues: list[Issue]) -> None:
 
 def lint_scenario(sdir: str, slug: str | None = None) -> list[Issue]:
     slug = slug or os.path.basename(os.path.normpath(sdir))
-    rel_root = os.path.relpath(sdir, ROOT)
+    rel_root = _safe_relpath(sdir, ROOT)
     issues: list[Issue] = []
     if slug != TEMPLATE and not SLUG_RE.match(slug):
         issues.append(Issue("ERROR", "slug", rel_root, 0, f"'{slug}' must match {SLUG_RE.pattern} (lowercase kebab-case)"))
@@ -354,8 +362,8 @@ def lint_scenario(sdir: str, slug: str | None = None) -> list[Issue]:
         dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "__pycache__"]
         for fn in files:
             full = os.path.join(dirpath, fn)
-            rel = os.path.relpath(full, ROOT)
-            parts = os.path.relpath(full, sdir).split(os.sep)
+            rel = _safe_relpath(full, ROOT)
+            parts = _safe_relpath(full, sdir).split("/")
             if fn.endswith(".lua"):
                 lint_lua(full, rel, issues)
                 _assets(full, rel, slug, sdir, issues)
@@ -381,10 +389,10 @@ def lint_scenario(sdir: str, slug: str | None = None) -> list[Issue]:
 
     gfx = os.path.join(sdir, "graphics")
     if os.path.isdir(gfx):
-        _sprites(gfx, os.path.relpath(gfx, ROOT), issues)
+        _sprites(gfx, _safe_relpath(gfx, ROOT), issues)
         art = os.path.join(sdir, "art")
         if not (os.path.isdir(art) and any(f.endswith(".py") for f in os.listdir(art))):
-            issues.append(Issue("ERROR", "art-sources", os.path.relpath(gfx, ROOT), 0,
+            issues.append(Issue("ERROR", "art-sources", _safe_relpath(gfx, ROOT), 0,
                                 "graphics/ needs the Blender script(s) that made it in art/*.py"))
     return issues
 
@@ -395,10 +403,10 @@ def lint_host_mod() -> list[Issue]:
         for fn in files:
             full = os.path.join(dirpath, fn)
             if fn.endswith(".lua"):
-                lint_lua(full, os.path.relpath(full, ROOT), issues)
+                lint_lua(full, _safe_relpath(full, ROOT), issues)
             elif fn.endswith(".cfg"):
-                _locale(full, os.path.relpath(full, ROOT), issues, forbid_title_keys=False)
-    info = json.load(open(os.path.join(HOST_MOD, "info.json")))
+                _locale(full, _safe_relpath(full, ROOT), issues, forbid_title_keys=False)
+    info = json.load(open(os.path.join(HOST_MOD, "info.json"), encoding="utf-8"))
     if info.get("name") != MOD_NAME or info.get("factorio_version") != "2.1":
         issues.append(Issue("ERROR", "info-json", "sandbox/mod/info.json", 0, f"name must be {MOD_NAME}, factorio_version 2.1"))
     return issues
@@ -873,7 +881,7 @@ def lint_mod(mod_dir: str) -> list[Issue]:
     readable PNGs without local paths in their metadata. No sandbox contract (prefixes, scope, budgets)."""
     issues: list[Issue] = []
     rel_base = os.path.dirname(os.path.abspath(mod_dir))
-    info_rel = os.path.relpath(os.path.join(mod_dir, "info.json"), rel_base)
+    info_rel = _safe_relpath(os.path.join(mod_dir, "info.json"), rel_base)
     try:
         info = read_info(mod_dir)
     except (FileNotFoundError, ValueError) as e:
@@ -896,8 +904,8 @@ def lint_mod(mod_dir: str) -> list[Issue]:
         dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in MOD_SKIP_DIRS)
         for fn in sorted(files):
             full = os.path.join(dirpath, fn)
-            rel = os.path.relpath(full, rel_base)
-            parts = os.path.relpath(full, mod_dir).split(os.sep)
+            rel = _safe_relpath(full, rel_base)
+            parts = _safe_relpath(full, mod_dir).split("/")
             if fn.endswith(".lua"):
                 lint_lua(full, rel, issues, warn_rules=MOD_WARN_RULES)
                 _mod_assets(full, rel, info["name"], mod_dir, issues)

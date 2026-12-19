@@ -23,7 +23,7 @@ def normalise(cfg):
 
 
 def load(path=CAMERA_JSON, **overrides):
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
     cfg.update(overrides)
     return normalise(cfg)

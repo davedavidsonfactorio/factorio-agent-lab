@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -48,7 +49,7 @@ if os.path.join(HERE, "art") not in sys.path:
 import common  # noqa: E402
 import mod_builder  # noqa: E402
 from cli.doctor import cmd_doctor, register_doctor  # noqa: E402
-from cli.helpers import _md_row  # noqa: E402
+from cli.helpers import _cli_err, _md_row, prog_name  # noqa: E402
 from cli.mod_art import (  # noqa: E402
     cmd_mod_art_compare,
     cmd_mod_art_pack,
@@ -90,32 +91,48 @@ from cli.sandbox import (  # noqa: E402
 )
 
 
-def _add_mod_parsers(sub) -> None:
+def _add_mod_parsers(sub, parser_class=None) -> None:
     mod = sub.add_parser(
         "mod",
         help="your own mod: new, check, audit, inspect, test, bench, preview, render, art, agents (see lab mod -h)",
     )
-    msub = mod.add_subparsers(dest="mod_cmd", required=True)
+    sp_kw = {"parser_class": parser_class} if parser_class is not None else {}
+    msub = mod.add_subparsers(dest="mod_cmd", required=True, **sp_kw)
     register_mod_core(msub)
     register_mod_audit(msub)
     register_mod_test(msub)
-    register_mod_art(msub)
+    register_mod_art(msub, parser_class=parser_class)
 
 
 class _JsonArgumentParser(argparse.ArgumentParser):
-    """ArgumentParser subclass that emits JSON error envelopes when `--json` is requested."""
+    """ArgumentParser subclass with per-instance JSON error emission (no mutable class globals)."""
 
-    _json_mode: bool = False
+    def __init__(self, *args, json_mode: bool = False, **kwargs):
+        self._json_mode = json_mode
+        super().__init__(*args, **kwargs)
+
+    def _has_json_option(self) -> bool:
+        return any("--json" in act.option_strings for act in self._actions)
 
     def error(self, message: str):
-        if self._json_mode:
+        if self._json_mode and (self._has_json_option() or self._subparsers is not None):
             print(json.dumps({"ok": False, "error": message}, indent=2))
             raise SystemExit(2)
         super().error(message)
 
 
+def _has_json_flag_before_separator(argv: list[str]) -> bool:
+    for tok in argv:
+        if tok == "--":
+            return False
+        if tok == "--json":
+            return True
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    prog = prog_name()
     if argv[:1] and argv[0].startswith("--factorio="):
         argv = ["--factorio", argv[0].split("=", 1)[1]] + argv[1:]
     if argv[:1] == ["--factorio"] and len(argv) >= 3 and argv[2] in ("api", "pack"):
@@ -124,16 +141,29 @@ def main(argv: list[str] | None = None) -> int:
         argv = argv[2:]
     if argv[:1] == ["api"]:
         import api
-        return api.main(argv[1:], prog="lab.py api") or 0
+        return api.main(argv[1:], prog=f"{prog} api") or 0
     if argv[:1] == ["pack"]:
         import pack
-        return pack.main(argv[1:], prog="lab.py pack")
+        try:
+            return pack.main(argv[1:], prog=f"{prog} pack")
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            print(f"pack: {exc}")
+            return 2
 
-    _JsonArgumentParser._json_mode = "--json" in argv
-    ap = _JsonArgumentParser(prog="lab.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--factorio", help="Factorio binary (default: $FACTORIO_BIN, PATH, usual installs)")
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    _add_mod_parsers(sub)
+    json_requested = _has_json_flag_before_separator(argv)
+
+    def _parser_factory(*args, **kwargs):
+        return _JsonArgumentParser(*args, json_mode=json_requested, **kwargs)
+
+    ap = _JsonArgumentParser(
+        prog=prog,
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        json_mode=json_requested,
+    )
+    ap.add_argument("--factorio", default=None, help="Factorio binary (default: $FACTORIO_BIN, PATH, usual installs)")
+    sub = ap.add_subparsers(dest="cmd", required=True, parser_class=_parser_factory)
+    _add_mod_parsers(sub, parser_class=_parser_factory)
     register_sandbox(sub)
     register_doctor(sub)
     sub.add_parser("api", help="query the shipped Factorio API reference (see api.py --help)")
@@ -142,12 +172,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
-        if _JsonArgumentParser._json_mode and isinstance(e.code, int) and e.code != 0:
+        if json_requested and isinstance(e.code, int) and e.code != 0:
             return e.code
         raise
-    finally:
-        _JsonArgumentParser._json_mode = False
-    return a.fn(a)
+
+    json_out = bool(getattr(a, "json_out", False))
+    try:
+        return a.fn(a)
+    except (FileNotFoundError, ValueError, re.error) as exc:
+        return _cli_err(str(exc), json_out, code=2)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or str(exc)).strip()
+        return _cli_err(detail or str(exc), json_out, code=2)
 
 
 if __name__ == "__main__":

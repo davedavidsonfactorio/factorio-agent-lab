@@ -11,7 +11,16 @@ import common
 import mod_builder
 import validator
 
-from .helpers import _md_row, _print_issues, _read, _render_args, _resolve_script, _write, lab_attr
+from .helpers import (
+    _md_row,
+    _print_issues,
+    _read,
+    _render_args,
+    _resolve_script,
+    _write,
+    lab_attr,
+    make_factorio_parent,
+)
 from .mod_art import _render
 
 CORE_TRIGGERS = ("workbench/", "sandbox/mod/", ".github/workflows/", "tests/", "examples/", "bin/", "action.yml")
@@ -56,7 +65,7 @@ def cmd_new(a) -> int:
         _write(p, _read(p).replace("<slug>", slug).replace('"template.welcome"', f'"{slug}.welcome"'))
     cfg = os.path.join(loc, f"{slug}.cfg")
     _write(cfg, _read(cfg).replace("[template]", f"[{slug}]"))
-    print(f"created sandbox/scenarios/{slug}/ - edit control.lua and test.lua, then: python3 workbench/lab.py test {slug}")
+    print(f"created sandbox/scenarios/{slug}/ - edit control.lua and test.lua, then: lab test {slug}")
     print("before opening a PR, fill in scenario.json author, agent and summary (lint flags the template placeholders)")
     return 0
 
@@ -92,6 +101,9 @@ def _unknown_slugs(slugs) -> bool:
 def cmd_test(a) -> int:
     import test_runner
 
+    if a.ticks < 1 or a.runs < 1:
+        print("test: --ticks and --runs must be >= 1")
+        return 2
     if a.slugs and _unknown_slugs(a.slugs):
         return 2
     if a.all or not (a.slugs or a.changed_since):
@@ -150,7 +162,7 @@ def cmd_test(a) -> int:
     if a.summary:
         lo, hi = (f"{min(baselines):.3f}", f"{max(baselines):.3f}") if baselines else ("-", "-")
         sbase = lo if lo == hi else f"{lo} to {hi}"
-        with open(a.summary, "a") as f:
+        with open(a.summary, "a", encoding="utf-8") as f:
             f.write(f"### Scenario tests (Factorio headless)\n\nEmpty-map baseline: {sbase} ms/tick, measured "
                     f"in alternating rounds with each scenario; delta is the median per-round difference\n\n")
             f.write(_md_row("scenario", "result", "checks passed", "checks failed", "ms/tick", "delta", "budget", "note") + "\n")
@@ -162,6 +174,9 @@ def cmd_test(a) -> int:
 def cmd_bench(a) -> int:
     import test_runner
 
+    if a.ticks < 1 or a.runs < 1:
+        print("bench: --ticks and --runs must be >= 1")
+        return 2
     if _unknown_slugs([a.slug]):
         return 2
     mod = lab_attr("mod_builder", mod_builder).build(slugs=[a.slug], include_test_assets=True)
@@ -192,7 +207,8 @@ def user_mods_dir() -> str:
     if system == "Darwin":
         return os.path.expanduser("~/Library/Application Support/factorio/mods")
     if system == "Windows":
-        return os.path.join(os.environ.get("APPDATA", ""), "Factorio", "mods")
+        appdata = os.environ.get("APPDATA") or os.path.expanduser("~/AppData/Roaming")
+        return os.path.join(appdata, "Factorio", "mods")
     return os.path.expanduser("~/.factorio/mods")
 
 
@@ -235,7 +251,8 @@ def register_sandbox(sub) -> None:
     p.add_argument("--release", action="store_true", help="leave out _template and the UPS baseline")
     p.set_defaults(fn=cmd_build)
 
-    p = sub.add_parser("test", help="in-engine tests + UPS delta per scenario")
+    factorio_parent = make_factorio_parent()
+    p = sub.add_parser("test", parents=[factorio_parent], help="in-engine tests + UPS delta per scenario")
     p.add_argument("slugs", nargs="*")
     p.add_argument("--all", action="store_true")
     p.add_argument("--changed-since", help="git ref: test changed scenarios (all when shared code changed)")
@@ -245,7 +262,7 @@ def register_sandbox(sub) -> None:
     p.add_argument("--summary", help="append a markdown results table here (e.g. $GITHUB_STEP_SUMMARY)")
     p.set_defaults(fn=cmd_test)
 
-    p = sub.add_parser("bench", help="UPS benchmark of one scenario against the empty baseline")
+    p = sub.add_parser("bench", parents=[factorio_parent], help="UPS benchmark of one scenario against the empty baseline")
     p.add_argument("slug")
     p.add_argument("--ticks", type=int, default=600)
     p.add_argument("--runs", type=int, default=3)
@@ -263,5 +280,5 @@ def register_sandbox(sub) -> None:
 
     p = sub.add_parser("package", help="build the release zip")
     p.add_argument("--version")
-    p.add_argument("--out", default=os.path.join(common.ROOT, "dist"))
+    p.add_argument("--out", "--out-dir", dest="out", default=os.path.join(common.ROOT, "dist"))
     p.set_defaults(fn=cmd_package)

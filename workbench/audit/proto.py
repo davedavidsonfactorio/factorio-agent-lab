@@ -1,5 +1,6 @@
 """Prototype best-practices audit (from data-raw-dump.json)."""
 import os
+import re
 from pathlib import Path
 
 import validator
@@ -20,6 +21,34 @@ from .proto_helpers import (
     _tech_reachability,
     _uses_builtin_placeholder_art,
 )
+
+def _collect_runtime_lua(mod_dir: str | Path | None) -> str:
+    """Collect comment-stripped runtime Lua text (control.lua + scripts/script subdirs) for script-gate checks."""
+    if not mod_dir:
+        return ""
+    root = Path(mod_dir)
+    if not root.is_dir():
+        return ""
+    chunks: list[str] = []
+    candidates: list[Path] = []
+    ctrl = root / "control.lua"
+    if ctrl.is_file():
+        candidates.append(ctrl)
+    for sub_name in ("scripts", "script"):
+        sub_dir = root / sub_name
+        if sub_dir.is_dir():
+            for dp, _, fns in os.walk(sub_dir):
+                for fn in sorted(fns):
+                    if fn.endswith(".lua"):
+                        candidates.append(Path(dp) / fn)
+    for path in candidates:
+        try:
+            raw = path.read_text(encoding="utf-8-sig", errors="replace")
+            chunks.append(validator.strip_lua(raw, keep_strings=True))
+        except OSError:
+            continue
+    return "\n".join(chunks)
+
 
 def audit_prototypes(
     dump: dict,
@@ -230,6 +259,8 @@ def audit_prototypes(
                         visible_recipe_unlockers.setdefault(r, []).append(tname)
 
     has_control = bool(mod_dir and os.path.isfile(os.path.join(str(mod_dir), "control.lua")))
+    runtime_lua = _collect_runtime_lua(mod_dir) if has_control else ""
+    runtime_has_recipe_enable = bool(runtime_lua and "recipes" in runtime_lua and "enabled" in runtime_lua)
     reachable_techs, blocked_techs = _tech_reachability(all_techs, allow_script_disabled=has_control)
 
     # 3. Recipes: crafters, fluid-box capacity, icons, reachability, spoilage, subgroups & UI order
@@ -284,15 +315,28 @@ def audit_prototypes(
         if r.get("enabled", True) is False:
             unlockers = all_recipe_unlockers.get(rname, [])
             if not unlockers:
-                findings.append(
-                    Finding(
-                        "WARN",
-                        "recipe-unreachable",
-                        f"recipe/{rname}",
-                        "recipe has enabled=false and is not unlocked by any technology",
-                        "unlock it in a technology effect or set enabled=true / hidden=true",
+                if (
+                    runtime_has_recipe_enable
+                    and (f'"{rname}"' in runtime_lua or f"'{rname}'" in runtime_lua)
+                ):
+                    findings.append(
+                        Finding(
+                            "INFO",
+                            "recipe-script-gated",
+                            f"recipe/{rname}",
+                            "recipe has enabled=false with no tech unlocker, referenced in runtime Lua (assumed script-unlocked)",
+                        )
                     )
-                )
+                else:
+                    findings.append(
+                        Finding(
+                            "WARN",
+                            "recipe-unreachable",
+                            f"recipe/{rname}",
+                            "recipe has enabled=false and is not unlocked by any technology",
+                            "unlock it in a technology effect or set enabled=true / hidden=true",
+                        )
+                    )
             elif not any(t in reachable_techs for t in unlockers):
                 findings.append(
                     Finding(

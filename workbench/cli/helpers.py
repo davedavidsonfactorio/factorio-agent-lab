@@ -1,12 +1,30 @@
 """Shared CLI argument, formatting, and mod-loading helpers."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
 
 import common
 import validator
+
+
+def prog_name() -> str:
+    """Display name of the CLI executable (derived from sys.argv[0], defaulting to 'lab')."""
+    base = os.path.basename(sys.argv[0]) if sys.argv else ""
+    return base or "lab"
+
+
+def make_factorio_parent() -> argparse.ArgumentParser:
+    """Shared parent parser allowing `--factorio` on both root and Factorio-using subcommands."""
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument(
+        "--factorio",
+        default=argparse.SUPPRESS,
+        help="Factorio binary (default: $FACTORIO_BIN, PATH, usual installs)",
+    )
+    return p
 
 
 def lab_attr(name: str, default):

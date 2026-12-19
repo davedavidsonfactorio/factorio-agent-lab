@@ -198,7 +198,7 @@ class Instance:
             raise
         self.set_enabled({m: True for m in mods}, disabled if disabled is not None else DLC_MODS)
         self.config = os.path.join(self.work, "config.ini")
-        with open(self.config, "w") as f:
+        with open(self.config, "w", encoding="utf-8") as f:
             # Explicit read-data: the placeholder __PATH__system-read-data__ means /usr/share/factorio on Linux
             # unless the install's config-path.cfg says otherwise, which a -c config does not inherit.
             f.write(f"[path]\nread-data={os.path.join(factorio_root(self.factorio), 'data')}\nwrite-data={self.data}\n")
@@ -214,14 +214,14 @@ class Instance:
         entries = [{"name": "base", "enabled": True}]
         entries += [{"name": m, "enabled": bool(e)} for m, e in enabled.items()]
         entries += [{"name": m, "enabled": False} for m in (DLC_MODS if disabled is None else disabled) if m not in enabled]
-        with open(os.path.join(self.mods, "mod-list.json"), "w") as f:
+        with open(os.path.join(self.mods, "mod-list.json"), "w", encoding="utf-8") as f:
             json.dump({"mods": entries}, f)
 
     def run(self, args: list[str], timeout: int = 600) -> tuple[int, str]:
         cmd = [self.factorio, "-c", self.config, "--mod-directory", self.mods, *args]
         rc, out = run_process(cmd, timeout=timeout)
         logf = os.path.join(self.data, "factorio-current.log")
-        log = open(logf, errors="replace").read() if os.path.exists(logf) else ""
+        log = open(logf, encoding="utf-8", errors="replace").read() if os.path.exists(logf) else ""
         return rc, log + STDOUT_MARK + out
 
     def __enter__(self):

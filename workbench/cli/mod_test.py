@@ -18,6 +18,7 @@ from .helpers import (
     _mods_from,
     _settings_from,
     common_mod_args,
+    make_factorio_parent,
 )
 
 
@@ -63,6 +64,8 @@ def cmd_mod_test(a) -> int:
     import test_runner
 
     json_out = getattr(a, "json_out", False)
+    if a.ticks is not None and a.ticks < 1:
+        return _cli_err("mod test: --ticks must be >= 1", json_out, code=2)
     mods = _mods_from(a, json_out)
     if mods is None:
         return 2
@@ -231,7 +234,7 @@ def cmd_mod_test(a) -> int:
     finally:
         shutil.rmtree(work, ignore_errors=True)
     if a.summary:
-        with open(a.summary, "a") as f:
+        with open(a.summary, "a", encoding="utf-8") as f:
             f.write(f"### Mod tests: {', '.join(mods)} (Factorio headless)\n\n")
             f.write(_md_row("test", "result", "checks passed", "checks failed", "note") + "\n")
             f.write(_md_row(*["---"] * 5) + "\n" + "\n".join(rows) + "\n\n")
@@ -293,6 +296,8 @@ def cmd_mod_bench(a) -> int:
     import test_runner
 
     json_out = getattr(a, "json_out", False)
+    if a.ticks < 1 or a.runs < 1:
+        return _cli_err("mod bench: --ticks and --runs must be >= 1", json_out, code=2)
     mods = _mods_from(a, json_out)
     if mods is None:
         return 2
@@ -336,12 +341,12 @@ def cmd_mod_bench(a) -> int:
         shutil.rmtree(work, ignore_errors=True)
     if not r.ok:
         if json_out:
-            print(json.dumps({"ok": False, "mods": list(mods), "reason": r.reason}, indent=2))
+            print(json.dumps({"ok": False, "mods": list(mods), "error": r.reason, "reason": r.reason}, indent=2))
             return 1
         print(f"bench failed: {r.reason}\n{r.tail()}")
         return 1
     if a.summary:
-        with open(a.summary, "a") as f:
+        with open(a.summary, "a", encoding="utf-8") as f:
             f.write(f"### Mod UPS: {', '.join(mods)}\n\n")
             f.write(_md_row("ms/tick", "vanilla", "delta", "budget", "result") + "\n" + _md_row(*["---"] * 5) + "\n")
             f.write(_md_row(f"{r.ms_per_tick:.3f}",
@@ -414,7 +419,8 @@ def cmd_mod_bench(a) -> int:
 
 
 def register_mod_test(msub) -> None:
-    p = msub.add_parser("test", help="run every test scenario (and migration/upgrade/save tests) in a throwaway Factorio")
+    factorio_parent = make_factorio_parent()
+    p = msub.add_parser("test", parents=[factorio_parent], help="run every test scenario (and migration/upgrade/save tests) in a throwaway Factorio")
     common_mod_args(p)
     p.add_argument("--tests", help="folder of test-only scenarios (default: <dir>/lab-tests if it exists)")
     p.add_argument("--only", nargs="+", metavar="NAME", help="run only these tests")
@@ -429,7 +435,7 @@ def register_mod_test(msub) -> None:
     p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_mod_test)
 
-    p = msub.add_parser("bench", help="UPS cost over the same fixed-seed map (or --save) without your mod")
+    p = msub.add_parser("bench", parents=[factorio_parent], help="UPS cost over the same fixed-seed map (or --save) without your mod")
     common_mod_args(p)
     p.add_argument("--ticks", type=int, default=600)
     p.add_argument("--runs", type=int, default=3, help="alternating vanilla/mod rounds (median delta)")

@@ -19,24 +19,31 @@ from .helpers import (
     _print_issues,
     _settings_from,
     common_mod_args,
+    make_factorio_parent,
 )
 
 
 def cmd_mod_new(a) -> int:
     import own_mod
 
+    json_out = getattr(a, "json_out", False)
     name = a.name or os.path.basename(os.path.normpath(a.dir))
     if not validator.MOD_NAME_RE.match(name):
-        print(f"mod name '{name}' must match {validator.MOD_NAME_RE.pattern} (pass --name)")
-        return 2
+        return _cli_err(f"mod name '{name}' must match {validator.MOD_NAME_RE.pattern} (pass --name)", json_out, code=2)
     if name in common.RESERVED_MOD_NAMES:
-        print(f"mod name '{name}' is reserved (the game's or the engine's own mod); pass --name")
-        return 2
+        return _cli_err(f"mod name '{name}' is reserved (the game's or the engine's own mod); pass --name", json_out, code=2)
     try:
         files = own_mod.scaffold(a.dir, name, a.title, a.author or "you")
     except FileExistsError as e:
-        print(f"mod new: {e}")
-        return 2
+        return _cli_err(f"mod new: {e}", json_out, code=2)
+    if json_out:
+        print(json.dumps({
+            "ok": True,
+            "name": name,
+            "dir": os.path.abspath(a.dir),
+            "files": [os.path.join(a.dir, f) for f in files],
+        }, indent=2))
+        return 0
     for f in files:
         print(f"  {os.path.join(a.dir, f)}")
     print(f"created mod '{name}'. Next: lab mod test {a.dir}  (and point your agent at {os.path.join(a.dir, 'AGENTS.md')})")
@@ -321,7 +328,7 @@ def cmd_mod_preview(a) -> int:
         shutil.rmtree(work, ignore_errors=True)
     if not r.ok:
         if json_out:
-            print(json.dumps({"ok": False, "mods": list(mods), "reason": r.reason}, indent=2))
+            print(json.dumps({"ok": False, "mods": list(mods), "error": r.reason, "reason": r.reason}, indent=2))
             return 1
         print(f"preview failed: {r.reason}\n{r.tail(30)}")
         return 1
@@ -347,17 +354,19 @@ def cmd_mod_preview(a) -> int:
 
 
 def register_mod_core(msub) -> None:
+    factorio_parent = make_factorio_parent()
     p = msub.add_parser("new", help="scaffold a 2.1 mod with a test scenario and an AGENTS.md block")
     p.add_argument("dir")
     p.add_argument("--name", help="mod name (default: the folder name)")
     p.add_argument("--title")
     p.add_argument("--author")
+    p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_mod_new)
 
     p = msub.add_parser("agents", help="print the AGENTS.md block that tells your agent how to use the engine")
     p.set_defaults(fn=cmd_mod_agents)
 
-    p = msub.add_parser("check", help="static checks, load in headless Factorio, sprite specs vs PNGs, unused data")
+    p = msub.add_parser("check", parents=[factorio_parent], help="static checks, load in headless Factorio, sprite specs vs PNGs, unused data")
     common_mod_args(p)
     p.add_argument("--strict", action="store_true", help="treat warnings as errors")
     p.add_argument("--locale", action="store_true",
@@ -366,17 +375,18 @@ def register_mod_core(msub) -> None:
     p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_mod_check)
 
-    p = msub.add_parser("inspect", help="inspect resolved data.raw prototypes or diff against vanilla")
+    p = msub.add_parser("inspect", parents=[factorio_parent], help="inspect resolved data.raw prototypes or diff against vanilla")
     common_mod_args(p)
     p.add_argument("target", nargs="?", help="prototype type/name (or bare name); omit to list all changes vs vanilla")
     p.add_argument("--diff", metavar="BASE",
                    help="diff target against 'vanilla' (same prototype in vanilla) or another prototype ([type/]name)")
-    p.add_argument("--filter", help="regex filter on prototype names or field paths")
+    p.add_argument("--filter", "-f", help="regex filter on prototype names or field paths")
     p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_mod_inspect)
 
     p = msub.add_parser(
         "preview",
+        parents=[factorio_parent],
         help="render a headless mapgen PNG preview and optional entity/resource quantities",
         description=(
             "Render a headless mapgen PNG preview and optional entity/resource quantities via Factorio's "

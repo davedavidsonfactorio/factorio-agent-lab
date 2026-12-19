@@ -29,31 +29,46 @@ def _render(
     import pack
     import test_runner
 
+    json_out = getattr(a, "json_out", False)
+    try:
+        footprint = pack.parse_footprint(a.footprint)
+    except ValueError as exc:
+        return _cli_err(f"render: {exc}", json_out, code=2)
+    if getattr(a, "line_length", 8) < 1:
+        return _cli_err("render: --line-length must be >= 1", json_out, code=2)
+
+    blender_bin = common.find_blender(a.blender)
     out = tempfile.mkdtemp(prefix=f"lab-render-{name}-")
     art_dir = os.path.join(common.WORKBENCH, "art")
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(
         p for p in (art_dir, os.environ.get("PYTHONPATH")) if p))
     # Blender ignores PYTHONPATH without --python-use-system-env; inject workbench/art explicitly before -P.
-    cmd = [common.find_blender(a.blender), "-b", "--factory-startup",
+    cmd = [blender_bin, "-b", "--factory-startup", "--python-exit-code", "1",
            "--python-expr", f"import sys; sys.path.insert(0, {art_dir!r})",
            "-P", script, "--", out] + (["--quick"] if a.quick else [])
-    print("render:", " ".join(cmd))
+    if not json_out:
+        print("render:", " ".join(cmd))
     t0 = time.monotonic()
     rc, output = test_runner.run_process(cmd, timeout=None, env=env)
     elapsed = time.monotonic() - t0
     device = re.findall(r"cycles device: (\S+)", output)
     if rc != 0 or not os.path.isfile(os.path.join(out, "idle.png")):
+        if not a.keep:
+            shutil.rmtree(out, ignore_errors=True)
+        if json_out:
+            return _cli_err(f"render failed (exit {rc}, {elapsed:.1f}s)", json_out, code=1)
         print(output[-4000:])
         print(f"render failed (exit {rc}, {elapsed:.1f}s)")
         return 1
-    print(f"rendered with {device[0] if device else '?'} in {elapsed:.1f}s ({out})")
+    if not json_out:
+        print(f"rendered with {device[0] if device else '?'} in {elapsed:.1f}s ({out})")
     try:
         info = pack.pack(
             out,
             gfx_dir,
             preview_dir,
             name=name,
-            footprint=pack.parse_footprint(a.footprint),
+            footprint=footprint,
             line_length=a.line_length,
             shadow_boost=a.shadow_boost,
             sharpen=getattr(a, "sharpen", 0.0),
@@ -62,31 +77,56 @@ def _render(
             validate=getattr(a, "validate", False),
         )
     except (FileNotFoundError, OSError, ValueError) as exc:
+        if not a.keep:
+            shutil.rmtree(out, ignore_errors=True)
+        if json_out:
+            return _cli_err(f"pack failed: {exc}", json_out, code=1)
         print(f"pack failed: {exc}")
         return 1
-    print(f"packed {info['frames']} frames of {info['frame'][0]}x{info['frame'][1]} into {gfx_dir}; "
-          f"previews in {preview_dir}")
-    if a.emit_lua:
-        print(pack.lua_snippet_from_info(info, asset_dir))
+    snippet = pack.lua_snippet_from_info(info, asset_dir) if a.emit_lua else None
     if not a.keep:
         shutil.rmtree(out, ignore_errors=True)
+    if json_out:
+        payload = {
+            "ok": True,
+            "name": info["name"],
+            "device": device[0] if device else None,
+            "elapsed_s": round(elapsed, 3),
+            "gfx_dir": os.path.abspath(gfx_dir),
+            "preview_dir": os.path.abspath(preview_dir),
+            "frame": list(info["frame"]),
+            "frames": info["frames"],
+            "sheet": list(info["sheet"]),
+            "info_lua": info["info_lua"],
+            "outputs": info["outputs"],
+        }
+        if snippet is not None:
+            payload["lua_snippet"] = snippet
+        print(json.dumps(payload, indent=2))
+        return 0
+    print(f"packed {info['frames']} frames of {info['frame'][0]}x{info['frame'][1]} into {gfx_dir}; "
+          f"previews in {preview_dir}")
+    if snippet is not None:
+        print(snippet)
     return 0
 
 
 def cmd_mod_render(a) -> int:
+    json_out = getattr(a, "json_out", False)
     try:
         info = validator.read_info(a.dir)
     except (FileNotFoundError, ValueError) as e:
-        print(f"mod: {e}")
-        return 2
+        return _cli_err(f"mod: {e}", json_out, code=2)
     script = _resolve_script(a.dir, a.script)
     if not script:
-        print(f"no such Blender script: {a.script}")
-        return 2
+        return _cli_err(f"no such Blender script: {a.script}", json_out, code=2)
     name = a.name or f"{info['name']}-{os.path.splitext(os.path.basename(script))[0]}"
     gfx_dir = a.gfx_dir or os.path.join(a.dir, "graphics")
     preview = a.preview_dir or os.path.join(a.dir, "lab-preview")
-    rel_gfx = os.path.relpath(os.path.abspath(gfx_dir), os.path.abspath(a.dir)).replace(os.sep, "/")
+    try:
+        rel_gfx = os.path.relpath(os.path.abspath(gfx_dir), os.path.abspath(a.dir)).replace(os.sep, "/")
+    except ValueError:
+        rel_gfx = ".."
     asset_dir = f"__{info['name']}__/{rel_gfx}" if not rel_gfx.startswith("..") else f"__{info['name']}__/graphics"
     # Shared <dir>/graphics holds multiple entities: scope metadata filename by entity prefix unless using a
     # dedicated per-entity --gfx-dir (whose basename matches the entity name).
@@ -215,7 +255,7 @@ def cmd_mod_art_compare(a) -> int:
     return 0
 
 
-def register_mod_art(msub) -> None:
+def register_mod_art(msub, parser_class=None) -> None:
     p = msub.add_parser("render", help="run a Blender art script, pack sprites into <dir>/graphics")
     p.add_argument("dir")
     p.add_argument("script", help="Blender script, relative to the mod dir (e.g. art/machine.py)")
@@ -223,10 +263,12 @@ def register_mod_art(msub) -> None:
     p.add_argument("--preview-dir", help="where contact sheet and GIF go (default: <dir>/lab-preview)")
     p.add_argument("--no-info-lua", action="store_true", help="do not emit info.lua in the graphics directory")
     _render_args(p)
+    p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_mod_render)
 
     art_p = msub.add_parser("art", help="pack, validate, or compare rendered sprites against vanilla")
-    asub = art_p.add_subparsers(dest="art_cmd", required=True)
+    sp_kw = {"parser_class": parser_class} if parser_class is not None else {}
+    asub = art_p.add_subparsers(dest="art_cmd", required=True, **sp_kw)
 
     ap_pack = asub.add_parser("pack", help="pack 2x Blender renders into Factorio HR sprites, info.lua, and previews")
     ap_pack.add_argument("render_dir")

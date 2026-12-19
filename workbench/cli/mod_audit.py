@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict
 
-from .helpers import _cli_err, _disabled, _mods_from, _settings_from, common_mod_args
+import common
+from .helpers import _cli_err, _disabled, _md_row, _mods_from, _settings_from, common_mod_args, make_factorio_parent
 
 _AUDIT_FLAG_SPECS = (
     ("prefix", "--prefix", lambda a: getattr(a, "prefix", None) is not None),
@@ -27,6 +29,91 @@ _AUDIT_MODE_ALLOWED = {
     "live": frozenset({"prefix", "ticks", "with_mods", "space_age", "settings", "setting"}),
     "all": frozenset({"prefix", "verify_prefix", "all_mods", "prefix_only", "ticks", "with_mods", "space_age", "settings", "setting"}),
 }
+
+
+def _escape_md_cell(text: str) -> str:
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _write_audit_summary(path: str, mode: str, ok: bool, errors: int, warnings: int, infos: int,
+                         findings: list, zip_path: str | None) -> None:
+    status = "PASS" if ok else "FAIL"
+    lines = [
+        f"### Mod audit ({mode}): {status}",
+        "",
+        f"Errors: **{errors}** | Warnings: **{warnings}** | Info: **{infos}**",
+    ]
+    if zip_path:
+        lines.append(f"Package: `{os.path.basename(zip_path)}`")
+    lines.append("")
+    if findings:
+        lines.append(_md_row("severity", "rule", "subject", "message"))
+        lines.append(_md_row("---", "---", "---", "---"))
+        for f in findings[:50]:
+            msg = f"{f.message} ({f.hint})" if f.hint else f.message
+            lines.append(_md_row(f.severity, f.rule, _escape_md_cell(f.subject), _escape_md_cell(msg)))
+        if len(findings) > 50:
+            lines.append("")
+            lines.append(f"_Showing 50 of {len(findings)} findings._")
+        lines.append("")
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
+def _write_audit_sarif(path: str, mode: str, findings: list) -> None:
+    level_map = {"ERROR": "error", "WARN": "warning", "INFO": "note"}
+    rules_seen: dict[str, dict] = {}
+    results: list[dict] = []
+    for f in findings:
+        if f.rule not in rules_seen:
+            rules_seen[f.rule] = {"id": f.rule, "shortDescription": {"text": f.rule}}
+        msg = f"{f.message} ({f.hint})" if f.hint else f.message
+        res: dict = {
+            "ruleId": f.rule,
+            "level": level_map.get(f.severity, "note"),
+            "message": {"text": f"{f.subject}: {msg}" if f.subject else msg},
+        }
+        # Extract file:line when subject looks like a relative Lua/config path
+        subj = f.subject or ""
+        parts = subj.rsplit(":", 1)
+        if len(parts) == 2 and parts[1].isdigit() and ("." in parts[0] or "/" in parts[0]):
+            res["locations"] = [{
+                "physicalLocation": {
+                    "artifactLocation": {"uri": parts[0].replace("\\", "/")},
+                    "region": {"startLine": max(1, int(parts[1]))},
+                }
+            }]
+        elif "." in subj and "/" not in subj.split(":")[0] or subj.endswith((".lua", ".json", ".txt", ".cfg", ".png")):
+            if not subj.startswith(("recipe/", "item/", "entity/", "tech/", "tile/", "fluid/")):
+                res["locations"] = [{
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": subj.replace("\\", "/")},
+                    }
+                }]
+        results.append(res)
+
+    sarif = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "factorio-agent-lab",
+                    "informationUri": "https://github.com/davedavidsonfactorio/factorio-agent-lab",
+                    "version": f"api-{common.ENGINE_API_VERSION}",
+                    "rules": list(rules_seen.values()),
+                }
+            },
+            "automationDetails": {"id": f"factorio-agent-lab/audit/{mode}"},
+            "results": results,
+        }],
+    }
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(sarif, fh, indent=2)
+        fh.write("\n")
 
 
 def cmd_mod_audit(a) -> int:
@@ -146,6 +233,10 @@ def cmd_mod_audit(a) -> int:
     warnings = sum(f.severity == "WARN" for f in findings)
     infos = sum(f.severity == "INFO" for f in findings)
     ok = not errors and not (a.strict and warnings)
+    if getattr(a, "summary", None):
+        _write_audit_summary(a.summary, a.mode, ok, errors, warnings, infos, findings, zip_path)
+    if getattr(a, "sarif", None):
+        _write_audit_sarif(a.sarif, a.mode, findings)
     if json_out:
         payload = dict(ok=ok, mode=a.mode, errors=errors, warnings=warnings, infos=infos,
                        findings=[asdict(f) for f in findings])
@@ -161,7 +252,11 @@ def cmd_mod_audit(a) -> int:
 
 
 def register_mod_audit(msub) -> None:
-    p = msub.add_parser("audit", help="best-practices audit (all|static|proto|engine|live) and clean Mod Portal packaging")
+    p = msub.add_parser(
+        "audit",
+        parents=[make_factorio_parent()],
+        help="best-practices audit (all|static|proto|engine|live) and clean Mod Portal packaging",
+    )
     common_mod_args(p)
     p.add_argument("mode", nargs="?", default="all", choices=["all", "static", "proto", "engine", "live", "package"],
                    help="audit mode (default: all = static + proto + engine + live)")
@@ -174,8 +269,12 @@ def register_mod_audit(msub) -> None:
                    help="engine/all mode: only report unused prototype properties matching --prefix / owned prototypes")
     p.add_argument("--ticks", type=int, default=None,
                    help="live/all mode: simulation ticks for consistency benchmark and player GUI probe (default: 130)")
-    p.add_argument("--out", metavar="DIR",
+    p.add_argument("--out", "--out-dir", dest="out", metavar="DIR",
                    help="package mode: output directory for <name>_<version>.zip (default: <mod-parent>/dist)")
+    p.add_argument("--summary", metavar="FILE",
+                   help="append a markdown findings summary table here (e.g. $GITHUB_STEP_SUMMARY)")
+    p.add_argument("--sarif", metavar="FILE",
+                   help="write SARIF 2.1.0 findings report here (for GitHub Code Scanning)")
     p.add_argument("--strict", action="store_true", help="treat warnings as errors")
     p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_mod_audit)

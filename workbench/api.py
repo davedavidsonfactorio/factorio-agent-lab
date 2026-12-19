@@ -339,9 +339,13 @@ def cmd_concept(args) -> int:
         print(f"  {c['description'].strip()[:500]}")
     t = c.get("type")
     if isinstance(t, dict) and t.get("complex_type") == "table":
-        for p in sorted(t.get("parameters", []), key=lambda x: x.get("order", 0)):
+        params = sorted(t.get("parameters", []), key=lambda x: x.get("order", 0))
+        limit = getattr(args, "limit", 60)
+        for p in params[:limit]:
             opt = "?" if p.get("optional") else "!"
             print(f"  {opt} {p['name']}: {fmt_type(p.get('type'))} — {short_desc(p.get('description', ''), 90)}")
+        if len(params) > limit:
+            print(f"  ... ({len(params) - limit} more; pass --limit)")
     return 0
 
 
@@ -387,14 +391,18 @@ def cmd_define(args) -> int:
     print(f"defines.{'.'.join(parts)}")
     if cur.get("description"):
         print(f"  {short_desc(cur['description'], 160)}")
+    filt = re.compile(args.filter, re.I) if getattr(args, "filter", None) else None
     if cur.get("subkeys"):
-        print("Subkeys: " + ", ".join(s["name"] for s in cur["subkeys"]))
+        subkeys = [s["name"] for s in cur["subkeys"] if not filt or filt.search(s["name"])]
+        if subkeys:
+            print("Subkeys: " + ", ".join(subkeys))
     if cur.get("values"):
-        for v in cur["values"][: args.limit]:
+        vals = [v for v in cur["values"] if not filt or filt.search(v["name"])]
+        for v in vals[: args.limit]:
             desc = short_desc(v.get("description", ""), 90)
             print(f"  .{v['name']}" + (f" — {desc}" if desc else ""))
-        if len(cur["values"]) > args.limit:
-            print(f"  ... ({len(cur['values']) - args.limit} more)")
+        if len(vals) > args.limit:
+            print(f"  ... ({len(vals) - args.limit} more; pass --filter or --limit)")
     return 0
 
 
@@ -431,7 +439,7 @@ def cmd_search(args) -> int:
             hits.append(f"[pt:type]  {t['name']}")
 
     if not hits:
-        print(f"No matches for /{args.pattern}/.")
+        print(f"No matches for /{args.pattern}/.", file=sys.stderr)
         return 1
     for h in hits[: args.limit]:
         print(h)
@@ -468,7 +476,7 @@ def cmd_vanilla(args) -> int:
             for fn in sorted(files):
                 if not fn.endswith(".lua"):
                     continue
-                for m in name_re.finditer(open(os.path.join(root, fn), errors="replace").read()):
+                for m in name_re.finditer(open(os.path.join(root, fn), encoding="utf-8", errors="replace").read()):
                     if sub in m.group(1).lower():
                         near.append(m.group(1))
         print(f"Vanilla prototype '{args.name}' not found.", file=sys.stderr)
@@ -492,48 +500,60 @@ def cmd_vanilla(args) -> int:
 
 
 def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog=prog, description="Query shipped Factorio 2.1 API docs and vanilla prototypes.")
+    factorio_parent = argparse.ArgumentParser(add_help=False)
+    factorio_parent.add_argument(
+        "--factorio",
+        default=argparse.SUPPRESS,
+        help="Factorio binary (default: $FACTORIO_BIN, PATH, usual installs)",
+    )
+    p = argparse.ArgumentParser(
+        prog=prog,
+        description="Query shipped Factorio 2.1 API docs and vanilla prototypes.",
+        parents=[factorio_parent],
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    c = sub.add_parser("class", help="Inspect a runtime LuaClass or one member")
+    c = sub.add_parser("class", help="Inspect a runtime LuaClass or one member", parents=[factorio_parent])
     c.add_argument("name")
     c.add_argument("member", nargs="?")
     c.add_argument("--filter", "-f", help="Regex filter for member names")
     c.add_argument("--limit", type=int, default=60)
     c.set_defaults(fn=cmd_class)
 
-    pr = sub.add_parser("proto", help="Inspect a prototype class (or typename like 'assembling-machine')")
+    pr = sub.add_parser("proto", help="Inspect a prototype class (or typename like 'assembling-machine')", parents=[factorio_parent])
     pr.add_argument("name")
     pr.add_argument("prop", nargs="?")
     pr.add_argument("--filter", "-f", help="Regex filter for property names")
     pr.add_argument("--limit", type=int, default=60)
     pr.set_defaults(fn=cmd_proto)
 
-    ty = sub.add_parser("type", help="Inspect a prototype-stage Type")
+    ty = sub.add_parser("type", help="Inspect a prototype-stage Type", parents=[factorio_parent])
     ty.add_argument("name")
     ty.add_argument("--limit", type=int, default=60)
     ty.set_defaults(fn=cmd_type)
 
-    co = sub.add_parser("concept", help="Inspect a runtime Concept")
+    co = sub.add_parser("concept", help="Inspect a runtime Concept", parents=[factorio_parent])
     co.add_argument("name")
+    co.add_argument("--limit", type=int, default=60)
     co.set_defaults(fn=cmd_concept)
 
-    ev = sub.add_parser("event", help="Search or inspect runtime events")
+    ev = sub.add_parser("event", help="Search or inspect runtime events", parents=[factorio_parent])
     ev.add_argument("pattern")
     ev.add_argument("--limit", type=int, default=40)
     ev.set_defaults(fn=cmd_event)
 
-    df = sub.add_parser("define", help="Inspect defines.* (e.g. 'direction', 'events')")
+    df = sub.add_parser("define", help="Inspect defines.* (e.g. 'direction', 'events')", parents=[factorio_parent])
     df.add_argument("path")
+    df.add_argument("--filter", "-f", help="Regex filter for define values and subkeys")
     df.add_argument("--limit", type=int, default=60)
     df.set_defaults(fn=cmd_define)
 
-    sr = sub.add_parser("search", help="Search across runtime and prototype APIs")
+    sr = sub.add_parser("search", help="Search across runtime and prototype APIs", parents=[factorio_parent])
     sr.add_argument("pattern")
     sr.add_argument("--limit", type=int, default=40)
     sr.set_defaults(fn=cmd_search)
 
-    va = sub.add_parser("vanilla", help="Inspect a vanilla prototype in data/base/prototypes/")
+    va = sub.add_parser("vanilla", help="Inspect a vanilla prototype in data/base/prototypes/", parents=[factorio_parent])
     va.add_argument("name")
     va.add_argument("--in", dest="subdir", help="Filter prototype files by path substring (e.g. entity, tile, fluid)")
     va.add_argument("--lines", type=int, default=60)
@@ -544,10 +564,18 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None, prog: str | None = None) -> int:
     args = build_parser(prog).parse_args(argv)
+    explicit_factorio = getattr(args, "factorio", None)
+    if explicit_factorio:
+        os.environ["FACTORIO_BIN"] = explicit_factorio
+        os.environ.pop("FACTORIO_ROOT", None)
+        load_api.cache_clear()
     try:
         return args.fn(args)
     except FileNotFoundError as e:
         print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    except re.error as e:
+        print(f"ERROR: invalid regex: {e}", file=sys.stderr)
         return 2
 
 

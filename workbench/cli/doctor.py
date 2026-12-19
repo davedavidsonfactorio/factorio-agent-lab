@@ -11,7 +11,7 @@ import sys
 import common
 import validator
 
-from .helpers import lab_attr
+from .helpers import lab_attr, make_factorio_parent
 
 
 def cmd_doctor(a) -> int:
@@ -47,7 +47,7 @@ def cmd_doctor(a) -> int:
         info["api_docs"] = {"ok": has_docs, "path": docs}
         if not json_out:
             print(f"factorio {ver} ({fbin})")
-            print(f"api docs {'found' if has_docs else 'MISSING (lab.py api needs ' + docs + ')'}")
+            print(f"api docs {'found' if has_docs else 'MISSING (lab api needs ' + docs + ')'}")
     except FileNotFoundError as e:
         ok = False
         info["factorio"] = {"ok": False, "error": str(e)}
@@ -62,11 +62,12 @@ def cmd_doctor(a) -> int:
         bbin = common.find_blender(getattr(a, "blender", None))
         info["blender"] = {"ok": True, "path": bbin}
         if not json_out:
-            print(f"blender  {bbin} (only for lab.py render)")
+            print(f"blender  {bbin} (only for lab render)")
     except FileNotFoundError:
         info["blender"] = {"ok": False, "path": None}
         if not json_out:
-            print("blender  not found (only needed for lab.py render; set BLENDER_BIN)")
+            print("blender  not found (only needed for lab render; set BLENDER_BIN)")
+    info["ok"] = ok
     info["ready"] = ok
     if json_out:
         print(json.dumps(info, indent=2))
@@ -76,7 +77,11 @@ def cmd_doctor(a) -> int:
 
 
 def register_doctor(sub) -> None:
-    p = sub.add_parser("doctor", help="show which Factorio, Python, Pillow, luac and Blender the workbench uses")
+    p = sub.add_parser(
+        "doctor",
+        parents=[make_factorio_parent()],
+        help="show which Factorio, Python, Pillow, luac and Blender the workbench uses",
+    )
     p.add_argument("--blender", help="Blender binary (default: $BLENDER_BIN, PATH, usual installs)")
     p.add_argument("--json", dest="json_out", action="store_true", help="machine-readable JSON output")
     p.set_defaults(fn=cmd_doctor)

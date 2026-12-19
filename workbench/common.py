@@ -1,6 +1,7 @@
 """Shared paths and Factorio/Blender discovery for the workbench (macOS, Linux, Windows)."""
 from __future__ import annotations
 
+import glob
 import os
 import platform
 import re
@@ -36,6 +37,24 @@ DLC_MODS = ["space-age", "quality", "elevated-rails", "recycler"]
 RESERVED_MOD_NAMES = frozenset({HARNESS_NAME, TESTS_MOD_NAME, SETTINGS_MOD_NAME, AUDIT_PROBE_MOD_NAME, "base", "core", *DLC_MODS})
 
 
+def _windows_steam_libraries() -> list[str]:
+    """Parse Steam libraryfolders.vdf on Windows to find additional Steam library paths."""
+    pf86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
+    vdf = os.path.join(pf86, "Steam", "steamapps", "libraryfolders.vdf")
+    libs: list[str] = []
+    if not os.path.isfile(vdf):
+        return libs
+    try:
+        text = open(vdf, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return libs
+    for m in re.finditer(r'"path"\s+"([^"]+)"', text):
+        p = m.group(1).replace("\\\\", "\\")
+        if p and p not in libs:
+            libs.append(p)
+    return libs
+
+
 def _candidates() -> list[str]:
     home = os.path.expanduser("~")
     system = platform.system()
@@ -45,10 +64,18 @@ def _candidates() -> list[str]:
             "/Applications/factorio.app/Contents/MacOS/factorio",
         ]
     if system == "Windows":
-        return [
-            r"C:\Program Files (x86)\Steam\steamapps\common\Factorio\bin\x64\factorio.exe",
-            r"C:\Program Files\Factorio\bin\x64\factorio.exe",
+        pf86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
+        pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        local = os.environ.get("LOCALAPPDATA") or ""
+        cands = [
+            os.path.join(pf86, "Steam", "steamapps", "common", "Factorio", "bin", "x64", "factorio.exe"),
+            os.path.join(pf, "Factorio", "bin", "x64", "factorio.exe"),
         ]
+        if local:
+            cands.append(os.path.join(local, "Programs", "Factorio", "bin", "x64", "factorio.exe"))
+        for lib in _windows_steam_libraries():
+            cands.append(os.path.join(lib, "steamapps", "common", "Factorio", "bin", "x64", "factorio.exe"))
+        return cands
     return [
         "/opt/factorio/bin/x64/factorio",
         f"{home}/.local/opt/factorio/bin/x64/factorio",
@@ -77,14 +104,37 @@ def factorio_root(binary: str) -> str:
     return os.path.dirname(os.path.dirname(os.path.dirname(b)))  # <root>/bin/x64/factorio
 
 
+def _blender_version_key(path: str) -> tuple[int, ...]:
+    nums = [int(n) for n in re.findall(r"\d+", os.path.basename(os.path.dirname(path)))]
+    return tuple(nums) if nums else (0,)
+
+
+def _windows_blender_candidates() -> list[str]:
+    pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+    local = os.environ.get("LOCALAPPDATA") or ""
+    roots = [os.path.join(pf, "Blender Foundation")]
+    if local:
+        roots.append(os.path.join(local, "Programs", "Blender Foundation"))
+    found: list[str] = []
+    for root in roots:
+        if os.path.isdir(root):
+            found.extend(glob.glob(os.path.join(root, "Blender*", "blender.exe")))
+    found.sort(key=_blender_version_key, reverse=True)
+    found.append(r"C:\Program Files\Blender Foundation\Blender\blender.exe")
+    return found
+
+
 def find_blender(explicit: str | None = None) -> str:
     cands = [
         explicit,
         os.environ.get("BLENDER_BIN"),
         shutil.which("blender"),
         "/Applications/Blender.app/Contents/MacOS/Blender",
-        r"C:\Program Files\Blender Foundation\Blender\blender.exe",
     ]
+    if platform.system() == "Windows":
+        cands.extend(_windows_blender_candidates())
+    else:
+        cands.append(r"C:\Program Files\Blender Foundation\Blender\blender.exe")
     for c in cands:
         if c and os.path.isfile(os.path.expanduser(c)):
             return os.path.expanduser(c)
