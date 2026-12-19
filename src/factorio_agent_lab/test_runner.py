@@ -162,19 +162,8 @@ def _validate_mod_spec(name: str, src: str, files: dict[str, str] | None = None)
         if files:
             raise ValueError(f"mod_files: cannot inject files into zipped mod '{name}' ({src})")
         info = validator.read_info(src)
-        info_name = info.get("name")
-        if not isinstance(info_name, str) or info_name != name:
-            raise ValueError(
-                f"zipped mod {src}: info.json name {info_name!r} does not match expected mod name {name!r}"
-            )
-        if not validator.MOD_NAME_RE.match(info_name):
-            raise ValueError(
-                f"zipped mod {src}: invalid mod name {info_name!r} (must match {validator.MOD_NAME_RE.pattern})"
-            )
+        info_name, version = validator.validate_zip_mod_metadata(info, f"zipped mod {src}", expected_name=name)
         _validate_mod_name(info_name)
-        version = info.get("version")
-        if not isinstance(version, str) or not validator.VERSION_RE.match(version):
-            raise ValueError(f"zipped mod {src}: invalid version {version!r} (expected X.Y.Z)")
         dest_name = f"{info_name}_{version}.zip"
         _validate_mod_name(dest_name)
         return dest_name, True
@@ -256,8 +245,9 @@ class Instance:
     def swap_mod(self, name: str, src: str, files: dict[str, str] | None = None) -> None:
         """Replace or add `name` inside this throwaway mods/ directory without modifying any source checkout.
 
-        Validates replacement metadata before mutating any existing entry and stages via a sibling path
-        so failures preserve any previously working staged mod."""
+        Validates replacement metadata before mutating any existing entry, moves any prior entry (same
+        path or different dir/zip version) to a backup before publishing, and restores the backup if
+        publication fails so two versions are never left installed simultaneously."""
         dest_name, is_zip = _validate_mod_spec(name, src, files)
         dst = _mod_dest(self.mods, dest_name)
         old_dst = self._staged_paths.get(name)
@@ -269,29 +259,44 @@ class Instance:
             if os.path.lexists(stage_path):
                 _remove_mod_entry(stage_path)
             raise
-        backup_path: str | None = None
+
+        # Move both any colliding `dst` and any distinct `old_dst` (e.g. dir<->zip or zip version bump)
+        # to temporary backups BEFORE publishing `stage_path -> dst`.
+        backups: list[tuple[str, str]] = []  # (original_path, backup_path)
+        to_backup: list[str] = []
         if os.path.lexists(dst):
-            backup_path = os.path.join(mods_real, f".lab-backup-{uuid.uuid4().hex}")
-            try:
-                os.rename(dst, backup_path)
-            except Exception:
-                _remove_mod_entry(stage_path)
-                raise
+            to_backup.append(dst)
+        if old_dst and os.path.abspath(old_dst) != os.path.abspath(dst) and os.path.lexists(old_dst):
+            to_backup.append(old_dst)
+
+        def _restore_backups() -> None:
+            for orig, bak in reversed(backups):
+                if os.path.lexists(bak) and not os.path.lexists(orig):
+                    os.rename(bak, orig)
+
         try:
+            for orig in to_backup:
+                bak = os.path.join(mods_real, f".lab-backup-{uuid.uuid4().hex}")
+                os.rename(orig, bak)
+                backups.append((orig, bak))
             os.rename(stage_path, dst)
         except Exception:
             if os.path.lexists(stage_path):
                 _remove_mod_entry(stage_path)
-            if backup_path and os.path.lexists(backup_path):
-                os.rename(backup_path, dst)
+            _restore_backups()
             raise
+
         self._staged_paths[name] = dst
         if name not in self._mod_names:
             self._mod_names.append(name)
-        if backup_path and os.path.lexists(backup_path):
-            _remove_mod_entry(backup_path)
-        if old_dst and os.path.abspath(old_dst) != os.path.abspath(dst) and os.path.lexists(old_dst):
-            _remove_mod_entry(old_dst)
+
+        # Best-effort cleanup of dot-prefixed backup entries after atomic swap; never leave two live versions.
+        for _, bak in backups:
+            if os.path.lexists(bak):
+                try:
+                    _remove_mod_entry(bak)
+                except OSError:
+                    pass
 
     def set_enabled(self, enabled: dict[str, bool], disabled: list[str] | None = None) -> None:
         entries = [{"name": "base", "enabled": True}]

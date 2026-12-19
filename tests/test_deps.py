@@ -766,3 +766,159 @@ def test_engine_negative_parity_incompatible_optional_version(tmp_path: Path):
     # Bypass resolver and load directly in Factorio 2.1.28
     load = test_runner.load_data_stage({"neg-opt": str(main), "opt-ver": str(opt)}, check_unused=False)
     assert not load.ok, f"Expected Factorio to reject incompatible optional version:\n{load.tail(30)}"
+
+
+# ---------------------------------------------------------------- code review regressions
+
+
+def test_malformed_candidate_deps_backtracks_and_skips_optional(tmp_path: Path):
+    mdir = tmp_path / "mods"
+    main = _make_mod_dir(
+        tmp_path,
+        "app",
+        "1.0.0",
+        dependencies=["base >= 2.1", "lib >= 1.0.0", "? broken-opt >= 1.0.0"],
+    )
+    # lib 2.0.0 has malformed dependencies (not a list); lib 1.0.0 is valid -> must backtrack to 1.0.0.
+    bad_lib = mdir / "lib_2.0.0"
+    bad_lib.mkdir(parents=True)
+    (bad_lib / "info.json").write_text(
+        json.dumps({"name": "lib", "version": "2.0.0", "factorio_version": "2.1", "dependencies": "not-a-list"}),
+        encoding="utf-8",
+    )
+    _make_mod_dir(mdir, "lib_1.0.0", "1.0.0", dependencies=["base >= 2.1"])
+    (mdir / "lib_1.0.0" / "info.json").write_text(
+        json.dumps({"name": "lib", "version": "1.0.0", "factorio_version": "2.1", "dependencies": ["base >= 2.1"]}),
+        encoding="utf-8",
+    )
+    # broken-opt has malformed dependency string -> optional branch skips cleanly with note.
+    _make_mod_dir(mdir, "broken-opt", "1.0.0", dependencies=[""])
+
+    res = deps.resolve_mod_dependencies(str(main), mods_dirs=[str(mdir)])
+    assert res.resolved == {"lib": "1.0.0"}
+    assert "broken-opt" not in res.mods
+    assert any("broken-opt" in s and "invalid dependency entry" in s for s in res.skipped_optional)
+
+
+def test_zip_two_part_version_rejected_by_indexer_and_pinning(tmp_path: Path):
+    mdir = tmp_path / "mods"
+    mdir.mkdir()
+    main = _make_mod_dir(tmp_path, "app", "1.0.0", dependencies=["base >= 2.1", "lib >= 1.0.0"])
+    # Zip declaring 2-part version "2.0" is invalid for Factorio zip staging; must be skipped for 1.9.0.
+    bad_zip = _make_mod_zip(mdir, "lib", "2.0", dependencies=["base >= 2.1"])
+    _make_mod_zip(mdir, "lib", "1.9.0", dependencies=["base >= 2.1"])
+
+    res = deps.resolve_mod_dependencies(str(main), mods_dirs=[str(mdir)])
+    assert res.resolved == {"lib": "1.9.0"}
+
+    # Explicitly pinning a 2-part version zip fails early in resolver too.
+    with pytest.raises(deps.DependencyResolutionError, match="expected X.Y.Z"):
+        deps.resolve_mod_dependencies(str(main), explicit_with={"lib": str(bad_zip)})
+
+
+def test_zip_size_limits_and_encrypted_or_unsupported_archives(tmp_path: Path, monkeypatch):
+    mdir = tmp_path / "mods"
+    mdir.mkdir()
+    main = _make_mod_dir(tmp_path, "app", "1.0.0", dependencies=["base >= 2.1", "good >= 1.0.0"])
+    good_zip = _make_mod_zip(mdir, "good", "1.0.0", files={"locale/en/g.cfg": "[item-name]\ng-x=X\n"})
+
+    # Oversized info.json rejected cleanly
+    big_info_zip = mdir / "big_1.0.0.zip"
+    with zipfile.ZipFile(big_info_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("big_1.0.0/info.json", json.dumps({"name": "big", "version": "1.0.0", "pad": "x" * 2048}))
+    monkeypatch.setattr(validator, "MAX_ZIP_INFO_BYTES", 512)
+    with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+        validator.read_info(str(big_info_zip))
+    monkeypatch.undo()
+
+    # Oversized locale total rejected cleanly
+    big_loc_zip = _make_mod_zip(
+        mdir,
+        "bigloc",
+        "1.0.0",
+        files={
+            "locale/en/a.cfg": "[item-name]\n" + ("a=1\n" * 200),
+            "locale/en/b.cfg": "[item-name]\n" + ("b=2\n" * 200),
+        },
+    )
+    monkeypatch.setattr(validator, "MAX_ZIP_LOCALE_TOTAL_BYTES", 512)
+    with pytest.raises(ValueError, match="exceeds maximum allowed size"):
+        validator.parse_locale_dir(str(big_loc_zip))
+    monkeypatch.undo()
+
+    # Encrypted (RuntimeError) and unsupported compression (NotImplementedError) normalized to ValueError
+    # and skipped cleanly during index_mods_dir so valid candidates still resolve.
+    enc_zip = _make_mod_zip(mdir, "enc", "1.0.0")
+    unsup_zip = _make_mod_zip(mdir, "unsup", "1.0.0")
+    orig_open = zipfile.ZipFile.open
+
+    def fake_open(self, name, mode="r", pwd=None, *, force_zip64=False):
+        fname = str(getattr(self, "filename", ""))
+        if fname == str(enc_zip):
+            raise RuntimeError("File is encrypted, password required")
+        if fname == str(unsup_zip):
+            raise NotImplementedError("compression type 99 not supported")
+        return orig_open(self, name, mode=mode, pwd=pwd, force_zip64=force_zip64)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", fake_open)
+    with pytest.raises(ValueError, match="unreadable zip archive"):
+        validator.read_info(str(enc_zip))
+    with pytest.raises(ValueError, match="unreadable zip archive"):
+        validator.read_info(str(unsup_zip))
+    res = deps.resolve_mod_dependencies(str(main), mods_dirs=[str(mdir)])
+    assert res.resolved == {"good": "1.0.0"}
+    assert os.path.realpath(res.mods["good"]) == os.path.realpath(str(good_zip))
+
+
+def test_solver_budget_exhaustion_propagates_distinct_error(tmp_path: Path, monkeypatch):
+    mdir = tmp_path / "mods"
+    main = _make_mod_dir(tmp_path, "app", "1.0.0", dependencies=["base >= 2.1", "a >= 1.0.0"])
+    _make_mod_dir(mdir, "a_2", "2.0.0", dependencies=["base >= 2.1", "missing-dep >= 1.0.0"])
+    (mdir / "a_2" / "info.json").write_text(
+        json.dumps({"name": "a", "version": "2.0.0", "factorio_version": "2.1", "dependencies": ["base >= 2.1", "missing-dep >= 1.0.0"]}),
+        encoding="utf-8",
+    )
+    _make_mod_dir(mdir, "a_1", "1.0.0", dependencies=["base >= 2.1"])
+    (mdir / "a_1" / "info.json").write_text(
+        json.dumps({"name": "a", "version": "1.0.0", "factorio_version": "2.1", "dependencies": ["base >= 2.1"]}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(deps, "_MAX_SOLVER_STEPS", 2)
+    with pytest.raises(deps.DependencyResolutionError, match="backtracking limit"):
+        deps.resolve_mod_dependencies(str(main), mods_dirs=[str(mdir)])
+
+
+def test_swap_mod_zip_transition_atomic_and_restores_on_publish_failure(tmp_path: Path, monkeypatch):
+    fake_bin = tmp_path / "bin" / "x64" / "factorio"
+    fake_bin.parent.mkdir(parents=True)
+    fake_bin.write_text("", encoding="utf-8")
+
+    z1 = _make_mod_zip(tmp_path, "dep", "1.0.0")
+    z2 = _make_mod_zip(tmp_path, "dep", "2.0.0")
+    inst = test_runner.Instance({"dep": str(z1)}, factorio=str(fake_bin))
+    try:
+        old_dst = os.path.join(inst.mods, "dep_1.0.0.zip")
+        new_dst = os.path.join(inst.mods, "dep_2.0.0.zip")
+        assert os.path.lexists(old_dst)
+
+        # Simulate failure when publishing stage -> new_dst AFTER old_dst has been moved to backup.
+        orig_rename = os.rename
+
+        def fail_on_publish(src, dst):
+            if os.path.abspath(dst) == os.path.abspath(new_dst):
+                raise OSError("simulated publish failure")
+            return orig_rename(src, dst)
+
+        monkeypatch.setattr(os, "rename", fail_on_publish)
+        with pytest.raises(OSError, match="simulated publish failure"):
+            inst.swap_mod("dep", str(z2))
+
+        # Original version restored; new version not published; no stray stage/backup files left.
+        assert os.path.lexists(old_dst)
+        assert not os.path.lexists(new_dst)
+        assert inst._staged_paths["dep"] == old_dst
+        live_zips = [e for e in os.listdir(inst.mods) if e.endswith(".zip")]
+        assert live_zips == ["dep_1.0.0.zip"]
+    finally:
+        shutil.rmtree(inst.work, ignore_errors=True)

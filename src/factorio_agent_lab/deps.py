@@ -31,6 +31,10 @@ class DependencyResolutionError(ValueError):
     """Raised when info.json mod dependencies cannot be satisfied."""
 
 
+class _SolverBudgetExceeded(DependencyResolutionError):
+    """Internal sentinel raised immediately when backtracking exceeds _MAX_SOLVER_STEPS."""
+
+
 @dataclass(frozen=True)
 class DependencySpec:
     raw: str
@@ -207,17 +211,24 @@ def _candidate_from_path(path: str, is_zip: bool) -> ModCandidate | None:
     ver_raw = info.get("version")
     if not isinstance(name, str) or name in common.RESERVED_MOD_NAMES:
         return None
-    if not isinstance(ver_raw, str):
-        return None
+    if is_zip:
+        try:
+            name, ver_str = validator.validate_zip_mod_metadata(info, f"zipped mod {path}")
+        except ValueError:
+            return None
+    else:
+        if not isinstance(ver_raw, str):
+            return None
+        ver_str = ver_raw.strip()
     try:
-        vt = parse_version(ver_raw)
+        vt = parse_version(ver_str)
     except ValueError:
         return None
     fv_raw = info.get("factorio_version")
     fv = fv_raw.strip() if isinstance(fv_raw, str) and fv_raw.strip() else None
     return ModCandidate(
         name=name,
-        version=ver_raw.strip(),
+        version=ver_str,
         version_tuple=vt,
         factorio_version=fv,
         path=os.path.abspath(path),
@@ -345,18 +356,25 @@ def _load_pinned_candidate(path: str, expected_name: str | None = None) -> ModCa
     name = info["name"]
     if expected_name is not None and name != expected_name:
         raise DependencyResolutionError(f"{path}: info.json name '{name}' does not match '{expected_name}'")
-    ver_raw = info.get("version")
-    if not isinstance(ver_raw, str):
-        raise DependencyResolutionError(f"'{name}' ({path}): info.json needs a valid version (X.Y or X.Y.Z)")
+    if is_zip:
+        try:
+            name, ver_str = validator.validate_zip_mod_metadata(info, f"zipped mod {path}", expected_name=expected_name)
+        except ValueError as e:
+            raise DependencyResolutionError(str(e)) from e
+    else:
+        ver_raw = info.get("version")
+        if not isinstance(ver_raw, str):
+            raise DependencyResolutionError(f"'{name}' ({path}): info.json needs a valid version (X.Y or X.Y.Z)")
+        ver_str = ver_raw.strip()
     try:
-        vt = parse_version(ver_raw)
+        vt = parse_version(ver_str)
     except ValueError as e:
         raise DependencyResolutionError(f"'{name}' ({path}): {e}") from e
     fv_raw = info.get("factorio_version")
     fv = fv_raw.strip() if isinstance(fv_raw, str) and fv_raw.strip() else None
     return ModCandidate(
         name=name,
-        version=ver_raw.strip(),
+        version=ver_str,
         version_tuple=vt,
         factorio_version=fv,
         path=os.path.abspath(path),
@@ -441,8 +459,17 @@ def resolve_mod_dependencies(
             deps_by_path[key] = _mod_deps(cand)
         return deps_by_path[key]
 
+    # Validate pinned mods' dependency metadata up front (invalid pinned metadata is fatal).
+    for pcand in pinned.values():
+        get_deps(pcand)
+
     def check_branch(selected: dict[str, ModCandidate]) -> str | None:
-        deps_map = {name: get_deps(cand) for name, cand in selected.items()}
+        deps_map: dict[str, list[DependencySpec]] = {}
+        for name, cand in selected.items():
+            try:
+                deps_map[name] = get_deps(cand)
+            except DependencyResolutionError as e:
+                return str(e)
         for mod_name, cand in selected.items():
             for dep in deps_map[mod_name]:
                 if dep.kind == "incompatible":
@@ -522,7 +549,7 @@ def resolve_mod_dependencies(
     def solve_required(selected: dict[str, ModCandidate]) -> tuple[dict[str, ModCandidate] | None, str | None]:
         steps[0] += 1
         if steps[0] > _MAX_SOLVER_STEPS:
-            return None, "dependency resolution exceeded backtracking limit"
+            raise _SolverBudgetExceeded("dependency resolution exceeded backtracking limit")
 
         err = check_branch(selected)
         if err is not None:

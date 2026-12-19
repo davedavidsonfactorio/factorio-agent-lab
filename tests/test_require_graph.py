@@ -416,7 +416,7 @@ def test_proto_audit_detects_script_gated_recipe_in_backend_module(tmp_path):
         "technology": {},
     }
     mod_dump = json.loads(json.dumps(base))
-    for rname in ("dm-backend-gated", "dm-orphan", "dm-symlink-escape"):
+    for rname in ("dm-backend-gated", "dm-orphan", "dm-symlink-escape", "dm-unused-script-gated"):
         mod_dump["recipe"][rname] = {
             "name": rname,
             "enabled": False,
@@ -447,9 +447,13 @@ def test_proto_audit_detects_script_gated_recipe_in_backend_module(tmp_path):
                 "end\n"
                 "return M\n"
             ),
+            "scripts/unused.lua": (
+                'game.forces.player.recipes["dm-unused-script-gated"].enabled = true\n'
+            ),
             "locale/en/dm.cfg": (
                 "[item-name]\ndm-out=Out\n"
-                "[recipe-name]\ndm-backend-gated=Gated\ndm-orphan=Orphan\ndm-symlink-escape=Esc\n"
+                "[recipe-name]\ndm-backend-gated=Gated\ndm-orphan=Orphan\n"
+                "dm-symlink-escape=Esc\ndm-unused-script-gated=Unused\n"
             ),
         },
         name="dm",
@@ -462,6 +466,7 @@ def test_proto_audit_detects_script_gated_recipe_in_backend_module(tmp_path):
     assert ("recipe-unreachable", "recipe/dm-backend-gated") not in by_rule
     assert by_rule.get(("recipe-unreachable", "recipe/dm-orphan")) == "WARN"
     assert by_rule.get(("recipe-unreachable", "recipe/dm-symlink-escape")) == "WARN"
+    assert by_rule.get(("recipe-unreachable", "recipe/dm-unused-script-gated")) == "WARN"
 
 
 @pytest.mark.engine

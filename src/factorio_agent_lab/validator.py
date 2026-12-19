@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import zipfile
+import zlib
 from dataclasses import dataclass
 
 from .common import HOST_MOD, MOD_NAME, ROOT, SCENARIOS, SLUG_RE, TEMPLATE, list_scenarios
@@ -599,6 +600,39 @@ def check_unused_prototype_data(log: str) -> list[Issue]:
 MOD_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 MOD_SKIP_DIRS = {"__pycache__", "node_modules"}
+MAX_ZIP_INFO_BYTES = 1 * 1024 * 1024
+MAX_ZIP_LOCALE_FILE_BYTES = 4 * 1024 * 1024
+MAX_ZIP_LOCALE_TOTAL_BYTES = 16 * 1024 * 1024
+_ZIP_READ_ERRORS = (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError, zlib.error)
+
+
+def validate_zip_mod_metadata(info: dict, label: str, expected_name: str | None = None) -> tuple[str, str]:
+    """Validate zipped mod info.json name and 3-part X.Y.Z version shared by resolver & throwaway staging."""
+    info_name = info.get("name")
+    if not isinstance(info_name, str) or not MOD_NAME_RE.match(info_name):
+        raise ValueError(
+            f"{label}: invalid mod name {info_name!r} (must match {MOD_NAME_RE.pattern})"
+        )
+    if expected_name is not None and info_name != expected_name:
+        raise ValueError(
+            f"{label}: info.json name {info_name!r} does not match expected mod name {expected_name!r}"
+        )
+    version = info.get("version")
+    if not isinstance(version, str) or not VERSION_RE.match(version):
+        raise ValueError(f"{label}: invalid version {version!r} (expected X.Y.Z)")
+    return info_name, version
+
+
+def _read_zip_member_bounded(zf: zipfile.ZipFile, member: zipfile.ZipInfo | str, max_bytes: int, label: str) -> bytes:
+    """Read a zip member with strict uncompressed size bounds (resists zip bombs and spoofed headers)."""
+    zi = zf.getinfo(member) if isinstance(member, str) else member
+    if zi.file_size > max_bytes:
+        raise ValueError(f"{label}: zip member exceeds maximum allowed size ({zi.file_size} > {max_bytes} bytes)")
+    with zf.open(zi, "r") as stream:
+        data = stream.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"{label}: zip member exceeds maximum allowed size (> {max_bytes} bytes)")
+    return data
 
 
 def _is_zip_mod(path: str) -> bool:
@@ -664,8 +698,10 @@ def read_info(mod_path: str) -> dict:
         try:
             with zipfile.ZipFile(mod_path, "r") as zf:
                 _, info_member = _inspect_mod_zip(zf, mod_path)
-                raw_bytes = zf.read(info_member)
-        except (zipfile.BadZipFile, OSError) as e:
+                raw_bytes = _read_zip_member_bounded(
+                    zf, info_member, MAX_ZIP_INFO_BYTES, f"{mod_path}!{info_member}"
+                )
+        except _ZIP_READ_ERRORS as e:
             raise ValueError(f"{mod_path}: unreadable zip archive: {e}") from e
         try:
             text = raw_bytes.decode("utf-8-sig")
@@ -828,10 +864,19 @@ def parse_locale_dir(mod_path: str, lang: str = "en") -> dict[str, set[str]]:
                     if len(parts) == 4 and parts[0] == top_dir and parts[1] == "locale" and parts[2] == lang and parts[3].endswith(".cfg"):
                         cfg_members.append((parts[3], zi))
                 cfg_members.sort(key=lambda item: item[0])
+                total_bytes = 0
                 for _, zi in cfg_members:
-                    text = zf.read(zi).decode("utf-8-sig", errors="replace")
+                    remaining = MAX_ZIP_LOCALE_TOTAL_BYTES - total_bytes
+                    if remaining <= 0 or zi.file_size > remaining:
+                        raise ValueError(
+                            f"{mod_path}: locale archive data exceeds maximum allowed size ({MAX_ZIP_LOCALE_TOTAL_BYTES} bytes)"
+                        )
+                    cap = min(MAX_ZIP_LOCALE_FILE_BYTES, remaining)
+                    raw_cfg = _read_zip_member_bounded(zf, zi, cap, f"{mod_path}!{zi.filename}")
+                    total_bytes += len(raw_cfg)
+                    text = raw_cfg.decode("utf-8-sig", errors="replace")
                     _parse_locale_lines(text.splitlines(), sections)
-        except (zipfile.BadZipFile, OSError) as e:
+        except _ZIP_READ_ERRORS as e:
             raise ValueError(f"{mod_path}: unreadable zip archive: {e}") from e
         return sections
 

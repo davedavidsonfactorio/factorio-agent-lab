@@ -68,17 +68,6 @@ def _collect_script_enabled_recipes(mod_dir: str | Path | None) -> set[str]:
         return set()
 
     candidates: list[Path] = list(discover_control_lua_files(mod_real))
-    ctrl = root / "control.lua"
-    if os.path.lexists(ctrl):
-        candidates.append(ctrl)
-    for sub_name in ("scripts", "script"):
-        sub_dir = root / sub_name
-        if sub_dir.is_dir() and not sub_dir.is_symlink():
-            for dp, dns, fns in os.walk(sub_dir, followlinks=False):
-                dns[:] = sorted(d for d in dns if not os.path.islink(os.path.join(dp, d)))
-                for fn in sorted(fns):
-                    if fn.endswith(".lua"):
-                        candidates.append(Path(dp) / fn)
 
     enabled: set[str] = set()
     seen: set[Path] = set()
