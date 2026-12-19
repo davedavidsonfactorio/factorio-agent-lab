@@ -4,6 +4,6 @@
   "summary": "Your Ember Kilns gain speed and bonus output as they heat up, but trip into thermal lockout at 100% heat — place them beside water to hold the sweet spot and space them apart to avoid neighbor heat. Smelt 250 items.",
   "test_ticks": 2000,
   "ups_budget_ms": 1.0,
-  "agent": "Antigravity CLI (Gemini 4 Neon)",
+  "agent": "Antigravity CLI (Gemini)",
   "multiplayer": true
 }

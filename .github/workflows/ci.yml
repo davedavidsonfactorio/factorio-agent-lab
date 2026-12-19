@@ -52,8 +52,11 @@ jobs:
         run: pip install -r requirements.txt build
       - name: Verify clone-only mode & workbench shims
         run: |
+          set -euo pipefail
           PYTHONPATH=workbench python3 -c "import common, test_runner, validator, audit; assert common.ENGINE_API_VERSION >= 4 and common.is_repo_checkout()"
-          python3 workbench/lab.py doctor --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['install_mode']=='checkout' and 'ok' in d and 'ready' in d"
+          rc=0; doc=$(python3 workbench/lab.py doctor --json) || rc=$?
+          test "$rc" -eq 0 -o "$rc" -eq 1
+          printf '%s' "$doc" | python3 -c "import json,sys; rc=int(sys.argv[1]); d=json.load(sys.stdin); assert d['install_mode']=='checkout' and d['engine_api_version']>=4 and d['pillow']['ok'] and d['skills']['ok'] and d['ok']==d['ready']==(rc==0) and (rc==0 or not d['factorio']['ok'])" "$rc"
       - name: Build wheel and sdist
         run: python3 -m build
       - name: Verify wheel install outside repo cwd
@@ -65,7 +68,9 @@ jobs:
             cd /tmp
             unset PYTHONPATH
             /tmp/venv-whl/bin/python -c "import importlib.util; assert importlib.util.find_spec('common') is None"
-            /tmp/venv-whl/bin/lab doctor --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['install_mode']=='wheel'"
+            rc=0; doc=$(/tmp/venv-whl/bin/lab doctor --json) || rc=$?
+            test "$rc" -eq 0 -o "$rc" -eq 1
+            printf '%s' "$doc" | python3 -c "import json,sys; rc=int(sys.argv[1]); d=json.load(sys.stdin); assert d['install_mode']=='wheel' and d['engine_api_version']>=4 and d['pillow']['ok'] and d['skills']['ok'] and d['ok']==d['ready']==(rc==0) and (rc==0 or not d['factorio']['ok'])" "$rc"
             test -f "$(/tmp/venv-whl/bin/lab skills path)/mod-audit/SKILL.md"
             /tmp/venv-whl/bin/lab skills install --dest /tmp/wheel-skills --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and all(r['mode']=='copy' for r in d['results'])"
             /tmp/venv-whl/bin/lab mod new /tmp/whl-mod --json >/dev/null
@@ -81,15 +86,26 @@ jobs:
           )
       - name: Verify sdist round-trip & editable install
         run: |
+          set -euo pipefail
           python3 -m venv /tmp/venv-sdist
           /tmp/venv-sdist/bin/pip install dist/*.tar.gz
-          (cd /tmp && unset PYTHONPATH && \
-            /tmp/venv-sdist/bin/lab doctor --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['install_mode']=='wheel'" && \
-            test -f "$(/tmp/venv-sdist/bin/lab skills path)/mod-audit/SKILL.md")
+          (
+            cd /tmp
+            unset PYTHONPATH
+            rc=0; doc=$(/tmp/venv-sdist/bin/lab doctor --json) || rc=$?
+            test "$rc" -eq 0 -o "$rc" -eq 1
+            printf '%s' "$doc" | python3 -c "import json,sys; rc=int(sys.argv[1]); d=json.load(sys.stdin); assert d['install_mode']=='wheel' and d['engine_api_version']>=4 and d['pillow']['ok'] and d['skills']['ok'] and d['ok']==d['ready']==(rc==0) and (rc==0 or not d['factorio']['ok'])" "$rc"
+            test -f "$(/tmp/venv-sdist/bin/lab skills path)/mod-audit/SKILL.md"
+          )
           python3 -m venv /tmp/venv-edit
           /tmp/venv-edit/bin/pip install -e ".[dev]"
-          (cd /tmp && unset PYTHONPATH && \
-            /tmp/venv-edit/bin/lab doctor --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['install_mode']=='editable'")
+          (
+            cd /tmp
+            unset PYTHONPATH
+            rc=0; doc=$(/tmp/venv-edit/bin/lab doctor --json) || rc=$?
+            test "$rc" -eq 0 -o "$rc" -eq 1
+            printf '%s' "$doc" | python3 -c "import json,sys; rc=int(sys.argv[1]); d=json.load(sys.stdin); assert d['install_mode']=='editable' and d['engine_api_version']>=4 and d['pillow']['ok'] and d['skills']['ok'] and d['ok']==d['ready']==(rc==0) and (rc==0 or not d['factorio']['ok'])" "$rc"
+          )
 
   art-smoke:
     runs-on: ubuntu-latest

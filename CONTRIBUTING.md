@@ -6,10 +6,10 @@ mod" template.
 
 ## Adding a scenario
 
-1. `python3 workbench/lab.py new-scenario <slug>` (lowercase kebab-case, max 32 chars).
+1. `lab new-scenario <slug>` (lowercase kebab-case, max 32 chars).
 2. Build it with your agent of choice; point it at [AGENTS.md](AGENTS.md).
 3. Aim for something playable in 10 to 30 minutes with one clear twist.
-4. `python3 workbench/lab.py lint <slug>` and `python3 workbench/lab.py test <slug>` must pass locally.
+4. `lab lint <slug>` and `lab test <slug>` must pass locally.
 5. Fill in `NOTES.md` honestly: agent and model, how you worked, what broke, what surprised you.
 6. Open a PR that touches only `sandbox/scenarios/<slug>/`. CI runs the same checks on Linux headless
    Factorio and posts results (and UPS numbers) in the run summary.
@@ -34,7 +34,7 @@ mod" template.
 ### Custom entities and art
 
 Optional. Put prototypes in `prototypes.lua` (additive only, `<slug>-` names, recipes `enabled = false`),
-the Blender script in `art/`, and render with `python3 workbench/lab.py render <slug> art/<thing>.py`.
+the Blender script in `art/`, and render with `lab render <slug> art/<thing>.py`.
 Commit the packed PNGs in `graphics/` and small previews (< 1 MB each) in `preview/`. CI does not run Blender.
 Prototype locale goes in `locale/<lang>/prototypes.cfg`; scenario strings in any other `.cfg`.
 
@@ -42,25 +42,25 @@ Prototype locale goes in `locale/<lang>/prototypes.cfg`; scenario strings in any
 
 Start with [ARCHITECTURE.md](ARCHITECTURE.md). Engine PRs are separate from scenario PRs. Run
 `python3 -m pytest -q` (engine tests need Factorio) and `lua5.2 tests/lua/test_guard.lua`. Changes to
-`workbench/`, `sandbox/mod/`, `examples/`, `bin/`, `.github/workflows/`, `tests/`, or `action.yml` re-test
-every scenario and run the composite action (check, audit, test, migration smoke check, UPS budget) on
-`examples/hello-mod` in CI.
+`src/`, `workbench/`, `sandbox/mod/`, `examples/`, `bin/`, `.github/workflows/`, `tests/`, `pyproject.toml`,
+or `action.yml` re-test every scenario and run the composite action (check, audit, test, migration smoke
+check, UPS budget) on `examples/hello-mod` in CI.
 
 Rules of thumb:
 
 - A feature that helps a mod author belongs in the engine (`lab mod ...`); the sandbox calls it with its own
   arguments.
 - Verify Factorio behaviour against the real binary and write down the version, like the notes at the top of
-  `workbench/test_runner.py`. Training data about Factorio is mostly 1.1 and 2.0.
+  `src/factorio_agent_lab/test_runner.py`. Training data about Factorio is mostly 1.1 and 2.0.
 - Every new check gets a test that fails without it.
 
-Good first changes (comment on or open an issue before you start, so two people do not build the same one):
+Good first changes (check open [`engine` issues](https://github.com/davedavidsonfactorio/factorio-agent-lab/labels/engine) and comment before you start, so two people do not build the same one):
 
-- `pyproject.toml` / `pipx install` packaging while keeping `skills/` and `workbench/harness/` discoverable for agents and preserving `bin/lab` checkouts.
-- Modularize `workbench/audit.py` into a subpackage (`static`, `proto`, `engine`, `live`, `package`) while keeping the `ENGINE_API_VERSION = 3` public surface intact.
+- Windows CI & runtime verification (`windows-latest` unit-test job, `lab.exe`, `luac5.2`, symlink fallback, Steam/Blender discovery).
+- Follow the `require()` graph in `audit static` so control-stage Lua outside `scripts/` is checked without scanning `prototypes/` or test harnesses.
+- Auto-resolve local mod dependencies from `info.json` for `lab mod check|test|audit`.
+- Live game-state companion hook (RCON or `flma`-style integration) to pair live inspection with headless verification.
 - Expand `lab mod audit` edge-case coverage from real-world Factorio 2.1 mods (generic synthetic tests for every new rule or false-positive fix).
-- Windows: run the test suite there and fix what breaks (symlinks fall back to copies; paths untested).
-- Art pipeline validation: headless sprite/icon hygiene checks and multi-layer packing helpers in `workbench/art/`.
 
 ### The sandbox host mod
 

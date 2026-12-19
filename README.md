@@ -79,8 +79,10 @@ engine re-tests all of them in CI against the real Factorio 2.1 headless server.
 |---|---|---|
 | [One-chunk rush](sandbox/scenarios/one-chunk-rush/) | Your whole factory fits inside one 32x32 chunk. Make 100 electronic circuits, fast. | pure script |
 | [Pulse forge](sandbox/scenarios/pulse-forge/) | Anvils that need no power but only work while the pulse is on. Forge 200 items. | custom entity + Blender sprites |
+| [Ember kiln](sandbox/scenarios/ember-kiln/) | Burner kilns that gain speed and productivity as they heat up, or lock out at 100%. Place beside water to hold the sweet spot. Smelt 250 items. | custom entity + Blender sprites |
 
 ![Pulse forge anvil](sandbox/scenarios/pulse-forge/preview/preview-working.gif)
+![Ember kiln hearth](sandbox/scenarios/ember-kiln/preview/preview-working.gif)
 
 **Play:** download `factorio-agent-lab_<version>.zip` from [Releases](https://github.com/davedavidsonfactorio/factorio-agent-lab/releases), drop it in your
 Factorio `mods` folder (or run `lab install`), then **Play > Scenarios**. Needs Factorio 2.1, base game only.

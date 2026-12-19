@@ -2,7 +2,7 @@
 -- The recipe starts disabled; control.lua enables it inside this scenario only.
 
 local GFX = "__factorio-agent-lab__/scenarios/pulse-forge/graphics/pulse-forge-anvil"
-local FRAME = 384 -- px, from `lab.py render ... --emit-lua`
+local FRAME = 384 -- px, from `lab render ... --emit-lua`
 local FRAMES = 16
 
 local function layer(file, extra)

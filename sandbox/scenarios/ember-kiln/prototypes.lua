@@ -2,7 +2,7 @@
 -- The recipe starts disabled; control.lua enables it inside this scenario only.
 
 local GFX = "__factorio-agent-lab__/scenarios/ember-kiln/graphics/ember-kiln-hearth"
-local FRAME = 448 -- px, from `lab.py render ... --emit-lua`
+local FRAME = 448 -- px, from `lab render ... --emit-lua`
 local FRAMES = 16
 
 local function layer(file, extra)
