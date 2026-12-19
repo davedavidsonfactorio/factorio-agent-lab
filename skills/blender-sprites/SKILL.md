@@ -12,15 +12,23 @@ Art is a Python script run by Blender, so anyone can re-render or remix it. Star
 
 ```bash
 # your own mod: sheets into my-mod/graphics/, previews into my-mod/lab-preview/
-lab mod render my-mod art/<thing>.py --footprint 2x2 --quick --emit-lua
+lab mod render my-mod art/<thing>.py --footprint 2x2 --quick --validate --emit-lua
+# pack, validate, or compare an existing render/graphics folder against vanilla (64 + 32 px/tile)
+lab mod art pack <render_dir> <gfx_dir> <preview_dir> --name <thing> --footprint 3x3 --sharpen 0.6 --validate
+lab mod art validate <gfx_dir> <thing>
+lab mod art compare <gfx_dir> <thing> --out <preview_dir>/<thing>-compare.png --footprint 3x3
 # a sandbox scenario: sheets into sandbox/scenarios/<slug>/graphics/, previews into .../preview/
-lab render <slug> art/<thing>.py --name <slug>-<thing> --footprint 2x2 --quick --emit-lua
+lab render <slug> art/<thing>.py --name <slug>-<thing> --footprint 2x2 --quick --validate --emit-lua
 # look at contact.png in the preview folder, iterate, then the full render without --quick
 ```
 
-It runs `blender -b -P art/<thing>.py -- <out_dir> [--quick]`, which writes `idle.png`, `working_NN.png` and
-`shadow.png` at 2x, then packs `graphics/<name>-{idle,working,shadow,icon}.png` and
-`preview/{preview-idle.png,preview-working.gif,contact.png}`. `--emit-lua` prints a `graphics_set` to paste.
+It runs `blender -b -P art/<thing>.py -- <out_dir> [--quick]`, which writes `idle.png`, `working_NN.png`,
+`shadow.png`, and optional synchronized `glow.png` / `glow_NN.png` / `glow_working_NN.png` / `tint.png` /
+`tint_NN.png` passes at 2x, then packs `graphics/<name>-{idle,working,shadow,icon,...}.png`, `info.lua`
+(for own mods; omitted for sandbox scenarios where `graphics/` is PNG-only), and
+`preview/{preview-idle.png,preview-working.gif,contact.png}`. Pass `--sharpen [AMT]` for alpha-aware post-downscale
+sharpening, `--shadow-boost F` to scale shadow opacity, `--validate` to enforce RGBA/even-dim/edge-clip/grid rules,
+and `--emit-lua` to print a `graphics_set` snippet.
 
 ## Camera and light contract (workbench/art/camera.json)
 
@@ -53,5 +61,11 @@ glass/alpha). The render log prints `cycles device: <name>` and elapsed time. Fo
   `__factorio-agent-lab__/scenarios/<slug>/graphics/...` only.
 - Idle layers need `repeat_count = <frames>` to match the working animation.
 - Shadow layers get `draw_as_shadow = true`.
+- `lab mod art validate <gfx_dir> <name>` checks RGBA mode, even dimensions (`scale = 0.5`), non-empty alpha,
+  canvas-edge clipping on idle/shadow/working/auxiliary frames, 64x64 RGBA icon, and exact sheet grid alignment.
+- `lab mod art compare <gfx_dir> <name> --out compare.png` composites `<name>` next to vanilla reference entities
+  at both 64 px/tile (HR) and 32 px/tile (in-game 1x). Vanilla discovery (`validate.find_vanilla_entities`) skips
+  headless Factorio's empty `data/base/graphics/entity` directory and falls through to Steam installs or
+  `$FACTORIO_VANILLA_ENT`.
 - `lab mod check` (and `lab test` for scenarios) checks every sprite spec against its PNG via a data dump;
   headless Factorio itself never does.

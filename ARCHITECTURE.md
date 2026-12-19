@@ -28,7 +28,7 @@ arguments, not the other way round.
 | `workbench/own_mod.py` | your-mod helpers: test discovery (`test.json`), generated `agent-lab-tests` & `agent-lab-settings` mods, prototype inspection/diffing, `lab mod new` scaffold | own mod |
 | `workbench/harness/` | the in-game test kit, as its own mod `agent-lab-harness`; enabled in every test instance | both |
 | `workbench/api.py` | `lab api`: queries the API reference (`doc-html/`, JSON) and vanilla Lua that ship with the game | both |
-| `workbench/art/` | Blender pipeline: camera, materials, GPU backend, `pack.py` (sheets, shadow, icon, previews) | both |
+| `workbench/art/` | Blender pipeline: camera, materials, GPU backend, `render.py` (multi-pass), `pack.py` (sheets, auxiliary glow/tint passes, shadow, icon, `info.lua`, previews), `validate.py` (sprite checks, vanilla discovery, 64+32 px/tile comparison sheets) | both |
 | `workbench/common.py` | paths, names, Factorio/Blender discovery | both |
 | `workbench/mod_builder.py` | stages `sandbox/` into the anthology mod, packages the release zip | sandbox |
 | `workbench/baseline/` | the empty `lab-baseline` scenario, the anthology's UPS reference | sandbox |
@@ -70,9 +70,9 @@ The Factorio behaviours this relies on are listed, with the version they were ve
 | Piece | Status |
 |---|---|
 | `lab test`, `lab lint`, `lab render`, `lab api`, the harness API (`at`, `check`, `done`, `player`) | stable |
-| `lab mod check/audit/inspect/test/bench/preview/new/render/agents`, `agent-lab-harness` mod name, `lab-tests/` convention | new in 0.2, may still change |
+| `lab mod check/audit/inspect/test/bench/preview/new/render/art/agents`, `agent-lab-harness` mod name, `lab-tests/` convention | new in 0.2, may still change |
 | `run_mod`, `benchmark_scenario` (Python only) | kept for scripts and overhaul pytest suites |
-| Documented Python surface (`common.ENGINE_API_VERSION`, `test_runner.{Instance,Result,PairedResult,PreviewResult,load_data_stage,run_mod,test_scenario,test_save,benchmark_mod,benchmark_paired,benchmark_configs,generate_map_preview,parse_verbose_timings,top_subsystem_deltas,parse_quantities}`, `validator.{lint_mod,check_sprite_specs,derive_proto_categories,lint_locale_against_dump}`, `audit.{Finding,PrototypeOwnership,resolve_prototype_ownership,audit_static,audit_prototypes,audit_engine,audit_live,audit_all,package_mod}`) | versioned via `ENGINE_API_VERSION` (currently `3`) for external pytest suites |
+| Documented Python surface (`common.ENGINE_API_VERSION`, `test_runner.{Instance,Result,PairedResult,PreviewResult,load_data_stage,run_mod,test_scenario,test_save,benchmark_mod,benchmark_paired,benchmark_configs,generate_map_preview,parse_verbose_timings,top_subsystem_deltas,parse_quantities}`, `validator.{lint_mod,check_sprite_specs,derive_proto_categories,lint_locale_against_dump}`, `audit.{Finding,PrototypeOwnership,resolve_prototype_ownership,audit_static,audit_prototypes,audit_engine,audit_live,audit_all,package_mod}`, `art.pack.{TILE,SHADOW_FLOOR,SHARPEN,parse_footprint,ground_shift,crisp,lua_snippet,pack}`, `art.validate.{_has_vanilla_sprites,find_vanilla_entities,validate_sprite_dir,compare_against_vanilla}`, `art.render.{render_machine}`) | versioned via `ENGINE_API_VERSION` (currently `4`) for external pytest suites |
 | Other `validator`/`test_runner` helpers | internal: callable, but no promise yet |
 
 ## Tests

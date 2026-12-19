@@ -1545,7 +1545,7 @@ def test_package_mod_clean_zip_exclusions_and_validation(tmp_path, capsys):
     import zipfile
     import common
 
-    assert common.ENGINE_API_VERSION == 3
+    assert common.ENGINE_API_VERSION >= 3
 
     mod_dir = _mk_mod(tmp_path / "pkg", {
         "info.json": json.dumps({

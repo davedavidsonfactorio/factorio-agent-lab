@@ -16,9 +16,16 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 
 
 def vanilla_dir():
+    sys.path.insert(0, HERE)
     sys.path.insert(0, os.path.dirname(HERE))
-    from common import factorio_root, find_blender, find_factorio  # noqa: F401
-    return os.path.join(factorio_root(find_factorio()), "data", "base", "graphics", "entity")
+    import validate
+    found, searched = validate.find_vanilla_entities()
+    if not found:
+        raise FileNotFoundError(
+            "Vanilla entity sprites not found (headless installs omit graphics). "
+            f"Set FACTORIO_VANILLA_ENT or install the graphical client. Searched: {', '.join(searched)}"
+        )
+    return found
 
 
 def render_mode(out_dir, tilt, square, size):

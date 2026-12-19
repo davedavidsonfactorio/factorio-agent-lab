@@ -69,8 +69,10 @@ for s in ~/factorio-agent-lab/skills/*/; do ln -s "$s" ~/.claude/skills/; done
    before `--ticks` (default 3600) ran out.
 4. `lab mod bench my-mod --budget-ms 1.0`: fails when your mod costs more than 1 ms/tick over vanilla on the
    same fixed-seed fresh map. `--with` mods are off in the vanilla runs too, so their cost counts in the delta.
-5. Art, optional: `lab mod render my-mod art/thing.py --footprint 2x2 --quick --emit-lua`, look at
-   `my-mod/lab-preview/contact.png`, paste the printed Lua. See `skills/blender-sprites`.
+5. Art, optional: `lab mod render my-mod art/thing.py --footprint 2x2 --quick --validate --emit-lua`, look at
+   `my-mod/lab-preview/contact.png`, paste the printed Lua, or use `lab mod art pack|validate|compare` for
+   multi-pass packing (`glow`, `glow-working`, `tint`, `info.lua`), sprite validation, and 64+32 px/tile
+   vanilla comparison sheets. See `skills/blender-sprites`.
 
 When you zip the mod for the portal, run `lab mod audit my-mod package` to validate release metadata and
 build a clean `<name>_<version>.zip` automatically without `lab-tests/`, `lab-preview/`, `art/`, or dotfiles.
@@ -113,7 +115,7 @@ build a clean `<name>_<version>.zip` automatically without `lab-tests/`, `lab-pr
   `control.lua` `on_init` terrain/map edits are not executed (important for skyblock or scenario mods that
   stamp starting zones at runtime).
 - **Machine-readable output (`--json`)**: supported on `lab doctor`, `lab mod check`, `lab mod audit`, `lab mod inspect`,
-  `lab mod test`, `lab mod bench`, and `lab mod preview` for automated agent loops and workflows.
+  `lab mod test`, `lab mod bench`, `lab mod preview`, and `lab mod art pack|validate|compare` for automated agent loops and workflows.
 - `--with ../other-mod`: enable another mod alongside (a dependency, or a companion test mod); repeatable.
 - `--space-age`: load the DLC mods too. Local only: the free headless server CI uses is base game only.
 - `lab mod test my-mod --only smoke --keep`: one test, and keep the throwaway instance for its log.
@@ -121,8 +123,8 @@ build a clean `<name>_<version>.zip` automatically without `lab-tests/`, `lab-pr
 
 ## Advanced: Python / pytest suites for overhaul mods
 
-Large mods with Python-level assertions can import `workbench.test_runner` and `workbench.audit` directly (versioned via
-`common.ENGINE_API_VERSION`, currently `3`):
+Large mods with Python-level assertions can import `workbench.test_runner`, `workbench.audit`, and `workbench.art` directly (versioned via
+`common.ENGINE_API_VERSION`, currently `4`):
 
 - `test_runner.run_mod(mod_dirs, ticks=..., player=True, require_finish=None, added_later=[...], phase2_mods={...}, mod_files={...}, result_prefix="LAB-TEST")`:
   - `player=True` runs Phase 2 via `--test-save` so `game.players[1]` joins (`on_player_created`, GUI, translations). Requires `script.finish_test(true)` by default so timed-out tests cannot falsely pass; pass `require_finish=False` for fixed-duration runs that do not call `script.finish_test`.
@@ -132,6 +134,10 @@ Large mods with Python-level assertions can import `workbench.test_runner` and `
   - Balanced **AB / BA** paired benchmark (`2 * blocks` pairs) comparing two configs (`settings`, `mod_files`, `mod_dirs`, or `save`), returning median `delta_ms`, `iqr_ms`, `min_delta_ms`, `max_delta_ms`, and optional `subsystem_deltas_ms`.
 - `test_runner.generate_map_preview(mod_dirs, out_path, size=512, seed=..., planet=..., quantities=[...])`:
   - Returns `PreviewResult(ok, out_path, quantities)`.
+- `art.pack.pack(src, gfx, prev, name=..., footprint=..., line_length=8, shadow_boost=1.0, sharpen=0.0, emit_info_lua=True)`:
+  - Synchronized multi-frame packing for `idle`, `working`, `shadow`, `icon`, and optional `glow`, `glow-working`, `tint` sheets with strict frame-sequence gap & dimension checks (`ValueError`), shadow alpha noise flooring, optional alpha-aware `--sharpen` (`crisp`), and `info.lua` emission.
+- `art.validate.{find_vanilla_entities, _has_vanilla_sprites, validate_sprite_dir, compare_against_vanilla}`:
+  - Discovers graphical vanilla entity sprites (skipping headless Factorio's empty `data/base/graphics/entity` dir cleanly), validates packed sheets (RGBA, even dims, non-empty alpha, canvas-edge clipping, 64x64 icon, grid alignment), and renders 64 px/tile + 32 px/tile side-by-side comparison contact sheets.
 
 ## In CI (GitHub Actions)
 
